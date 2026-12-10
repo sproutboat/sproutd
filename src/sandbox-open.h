@@ -20,6 +20,9 @@
 // What it refuses to start with (the engine would otherwise ignore them without a word): `uids`, `cgroup on`, `disk-quota`, `ship-group`,
 // `assets-views`, and the data helper (admin `data-exec`): each is what only the hardened provider gives.
 //
+// The notice at the start (the open provider's rlimits-only line) is printed unless `startup_quiet` is set, which src/native-host.cpp declares before it
+// includes this header: `sproutd serve` is quiet unless it was run with --verbose. Refusals are always printed.
+//
 // Header-only and included once, by src/native-host.cpp, like src/sandbox-hardened.h.
 #pragma once
 #include "sandbox-provider.h"
@@ -68,7 +71,7 @@ static int host_check(const SproutSandboxConfig* c){
   if(c->serve && c->disk_quota)return refuse("disk-quota");
   if(c->ship_gid>=0)return refuse("ship-group");
   if(c->assets_views && *c->assets_views)return refuse("assets-views");
-  if(c->final_pass)fprintf(stderr,"sandbox: open provider: per-worker rlimits only; no Landlock, seccomp, per-app uid or cgroup: apps run as this user and reach what this user reaches\n");
+  if(c->final_pass && !startup_quiet)fprintf(stderr,"sandbox: open provider: per-worker rlimits only; no Landlock, seccomp, per-app uid or cgroup: apps run as this user and reach what this user reaches\n");
   return 0;
 }
 

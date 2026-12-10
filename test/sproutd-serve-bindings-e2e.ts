@@ -51,7 +51,7 @@ const q = (s: string) => encodeURIComponent(s);
 type Running = { pid: number; stderr: () => string; stop: () => Promise<number> };
 async function start(): Promise<Running> {
   port = 20000 + Math.floor(Math.random() * 20000);
-  const child = spawn(sproutd, ["serve", app, "--state", state, "--runtime", hostDir, "--listen", `127.0.0.1:${port}`, "--experimental", "--shutdown-delay-ms", "0", "--reap-ms", "2000", "--rescan-ms", "200", "--memory-mb", "64"], { stdio: ["ignore", "ignore", "pipe"], env: { PATH: process.env.PATH ?? "" } });
+  const child = spawn(sproutd, ["serve", app, "--verbose", "--state", state, "--runtime", hostDir, "--listen", `127.0.0.1:${port}`, "--experimental", "--shutdown-delay-ms", "0", "--reap-ms", "2000", "--rescan-ms", "200", "--memory-mb", "64"], { stdio: ["ignore", "ignore", "pipe"], env: { PATH: process.env.PATH ?? "" } });
   let text = "";
   child.stderr!.on("data", (d) => (text += d));
   let exited: number | null = null;

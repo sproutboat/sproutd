@@ -6,7 +6,9 @@
 // fails alone, the per-request CPU budget, sleeping apps, hot deploys under load with no failed request (a rename over the module, a folder swap, a symlink swap),
 // an app added and removed while serving, the admin socket's permissions, and (section 11) the workerd-shaped front door: -h and its field list, unknown
 // wrangler fields, --experimental, -s http=ADDR and --data-dir, the default state directory, /ready and the polite stop; section 12: static assets (wrangler `assets`
-// served by the frontend: routing, HTML handling, not-found handling, run_worker_first, conditional and range requests, large files, live edits, hostile paths).
+// served by the frontend: routing, HTML handling, not-found handling, run_worker_first, conditional and range requests, large files, live edits, hostile paths);
+// section 13: the quiet output (the serving line and one line per app by default; --verbose and SPROUTD_VERBOSE=1 bring the rest back; no colour).
+// The runs of the other sections pass --verbose, so what they read from stderr (the notes, the isolation report, the admin API line) is there.
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
@@ -82,18 +84,21 @@ function drop(root: string, folder: string, text: string) {
   renameSync(tmp, join(root, folder, "module.so"));
 }
 
+// serve() adds --verbose unless the arguments hold --default-output (a run with the default output, which waits for the serving line only).
 type Running = { port: number; stderr: () => string; stop: () => Promise<number>; pid: number; state: string };
 let counter = 0;
 async function serve(args: string[], root: string, env: Record<string, string> = {}, stateDir?: string): Promise<Running> {
   const port = 20000 + Math.floor(Math.random() * 12000);
   const state = stateDir ?? join(scratch, `state-${counter++}`);
-  const child = Bun.spawn([sproutd, "serve", root, "--runtime", runtime, "--state", state, "--listen", args.includes("--wide") ? `0.0.0.0:${port}` : `127.0.0.1:${port}`, ...(args.includes("--shutdown-delay-ms") ? [] : ["--shutdown-delay-ms", "0"]), ...args.filter((a) => a !== "--wide")], {
+  const child = Bun.spawn([sproutd, "serve", root, "--runtime", runtime, "--state", state, "--listen", args.includes("--wide") ? `0.0.0.0:${port}` : `127.0.0.1:${port}`, ...(args.includes("--shutdown-delay-ms") ? [] : ["--shutdown-delay-ms", "0"]), ...(args.includes("--default-output") ? [] : ["--verbose"]), ...args.filter((a) => a !== "--wide" && a !== "--default-output")], {
     stdout: "ignore", stderr: "pipe", env: { PATH: process.env.PATH ?? "", ...env },
   });
   let text = "";
   (async () => { const reader = child.stderr.getReader(); for (;;) { const { value, done } = await reader.read(); if (done) break; text += new TextDecoder().decode(value); } })();
-  const ready = await until("serving", () => text.includes("admin API") || child.exitCode !== null, 30000);
+  const defaultOutput = args.includes("--default-output");
+  const ready = await until("serving", () => (defaultOutput ? /serving \d+ app\(s\) on http/.test(text) : text.includes("admin API")) || child.exitCode !== null, 30000);
   if (!ready || child.exitCode !== null) throw new Error(`sproutd did not start: ${text.slice(0, 800)}`);
+  if (defaultOutput) await sleep(700);  // the lines after the serving line, and anything else the start would print
   return {
     port, state, pid: child.pid, stderr: () => text,
     stop: async () => { child.kill("SIGTERM"); const t = setTimeout(() => child.kill("SIGKILL"), 20000); const code = await child.exited; clearTimeout(t); return code; },
@@ -366,9 +371,9 @@ try {
 
 // ---- 11. the workerd-shaped front door: help, fields, --experimental, aliases, default state, /ready and the polite stop ----
 {
-  // Exactly these arguments (no --listen, no --state added); waits for "admin API" in stderr.
+  // Exactly these arguments (no --listen, no --state added) and --verbose; waits for "admin API" in stderr.
   const spawnServe = async (argv: string[], opts: { cwd?: string; env?: Record<string, string> } = {}) => {
-    const child = Bun.spawn([sproutd, "serve", ...argv], { stdout: "ignore", stderr: "pipe", cwd: opts.cwd, env: { PATH: process.env.PATH ?? "", ...(opts.env ?? {}) } });
+    const child = Bun.spawn([sproutd, "serve", "--verbose", ...argv], { stdout: "ignore", stderr: "pipe", cwd: opts.cwd, env: { PATH: process.env.PATH ?? "", ...(opts.env ?? {}) } });
     let text = "";
     (async () => { const reader = child.stderr.getReader(); for (;;) { const { value, done } = await reader.read(); if (done) break; text += new TextDecoder().decode(value); } })();
     const up = await until("serving", () => text.includes("admin API") || child.exitCode !== null, 30000);
@@ -706,6 +711,51 @@ try {
     const hardenedAssets = spawnSync(join(dir, "native-host"), ["serve", cfg], { encoding: "utf8", timeout: 20000 });
     check("the daemon's default (hardened) provider refuses an assets line", hardenedAssets.status !== 0 && /needs `sandbox open`/.test(hardenedAssets.stderr), `${hardenedAssets.status} ${hardenedAssets.stderr.slice(0, 300)}`);
   } else missingClosed("src/sandbox-hardened.h", "the hardened assets check");
+}
+
+// ---- 13. the quiet output: what `sproutd serve` prints by default, and what --verbose brings back ----
+{
+  const root = join(scratch, "apps-quiet");
+  app(root, "hello", "hello v1", `{"name": "hello", "routes": ["hello.test/*"]}`);
+  app(root, "plain", "plain v1");  // no wrangler file and no build.json: each has a note, which only --verbose prints
+  const noColour = (text: string) => !text.includes("\x1b");
+  const q = await serve(["--default-output", "--rescan-ms", "200"], root);
+  try {
+    const lines = q.stderr().split("\n").filter(Boolean);
+    check("the default output is the serving line and one line per app, and nothing else",
+      lines.length === 3 && /^sproutd: serving 2 app\(s\) on http:\/\/127\.0\.0\.1:\d+$/.test(lines[0]) && /^sproutd: {3}hello <- \S/.test(lines[1]) && /^sproutd: {3}plain <- \S/.test(lines[2]), JSON.stringify(lines));
+    check("the default output has no isolation report, no admin API line, no provider notice and no notes",
+      !/isolation|admin API|sandbox:|open provider|build\.json|state /.test(q.stderr()), q.stderr().slice(0, 400));
+    check("the output has no colour", noColour(q.stderr()));
+    check("the app still answers, and the admin socket is there", (await get(q.port, "hello.test", "/")).body === "hello v1" && existsSync(join(q.state, "admin.path")));
+    check("the isolation is still asked for with the admin verb", /isolation shared-uid/.test(cli(q.state, "isolation").stdout), cli(q.state, "isolation").stdout);
+  } finally { await q.stop().catch(() => 0); }
+
+  const v = await serve(["--rescan-ms", "200"], root);  // serve() adds --verbose
+  try {
+    const text = v.stderr();
+    check("--verbose brings back the admin API line and the state directory", /^sproutd: admin API \S+ \(mode 0600; a bearer token from \S+ is required\); state \S+$/m.test(text), text.slice(0, 500));
+    check("--verbose brings back the isolation report (in the serving line and from the daemon) and the open provider's notice",
+      /^sproutd: serving 2 app\(s\) on http:\/\/127\.0\.0\.1:\d+ \(isolation shared-uid missing=/m.test(text) && /^isolation: shared-uid/m.test(text) && /^sandbox: open provider: per-worker rlimits only/m.test(text), text.slice(0, 700));
+    check("--verbose brings back the notes of each app", /^sproutd: plain: no build\.json beside the module/m.test(text), text.slice(0, 500));
+    check("the verbose output has no colour either", noColour(text));
+  } finally { await v.stop().catch(() => 0); }
+
+  const e = await serve(["--default-output", "--rescan-ms", "200"], root, { SPROUTD_VERBOSE: "1" });
+  try {
+    check("SPROUTD_VERBOSE=1 is --verbose", e.stderr().includes("sproutd: admin API") && /^isolation: shared-uid/m.test(e.stderr()) && e.stderr().includes("sandbox: open provider"), e.stderr().slice(0, 400));
+  } finally { await e.stop().catch(() => 0); }
+
+  // Errors are printed without --verbose: an app that is refused, and an isolation pin the open provider cannot meet.
+  app(root, "typo", "typo v1", `{"name": "typo", "compatability_date": "2026-11-18"}`);
+  const r = await serve(["--default-output", "--rescan-ms", "200"], root);
+  try {
+    check("an error is printed by default, with what the default output shows beside it", r.stderr().includes('unknown field "compatability_date" (did you mean "compatibility_date"?)') && /^sproutd: serving 2 app\(s\)/m.test(r.stderr()), r.stderr().slice(0, 500));
+  } finally { await r.stop().catch(() => 0); }
+  const pin = spawnSync(sproutd, ["serve", root, "--runtime", runtime, "--state", join(scratch, "state-quiet-pin"), "--listen", "127.0.0.1:0"], { encoding: "utf8", timeout: 30000, env: { PATH: process.env.PATH ?? "", SPROUTD_ISOLATION: "full" } });
+  check("the isolation pin's refusal is printed without --verbose", pin.status !== 0 && /pinned to full/.test(pin.stderr) && /shared-uid/.test(pin.stderr) && !pin.stderr.includes("\x1b"), `${pin.status} ${pin.stderr.slice(0, 400)}`);
+  const bad = spawnSync(sproutd, ["serve", root, "--runtime", runtime, "--bogus"], { encoding: "utf8", timeout: 20000 });
+  check("a bad option is refused as before, and --verbose is a known option", bad.status === 2 && bad.stderr.includes("unknown option --bogus") && /--verbose/.test(spawnSync(sproutd, ["serve", "-h"], { encoding: "utf8", timeout: 20000 }).stdout), bad.stderr.slice(0, 200));
 }
 
 rmSync(scratch, { recursive: true, force: true });

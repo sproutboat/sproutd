@@ -6,6 +6,7 @@
 #   sproutd serve ./apps              a folder of projects: compile each one that changed, serve them all
 #   sproutd serve ./release           apps compiled already (module.so, wrangler.jsonc, build.json): serve, no Bun needed
 #   sproutd serve --watch ./my-app    also recompile on save; the daemon swaps the new module in between requests
+#   sproutd serve --verbose ...       also print what a start knows (SPROUTD_VERBOSE=1 does the same; see sproutd serve --help)
 #   sproutd build ./my-app [--out DIR]   compile only (for CI): DIR gets module.so, wrangler.jsonc and build.json
 #   sproutd --version (or -V)        the release version
 #   sproutd status | list | logs | tail | ...   the daemon's own commands, unchanged
@@ -25,6 +26,11 @@ BUN_MIN=1.4.5
 HASH_FORMAT=1
 
 say() { printf '%s\n' "$*" >&2; }
+# Output is quiet, as workerd's is: serve prints a line per compiled app, and errors. --verbose (or SPROUTD_VERBOSE=1) also prints the compile
+# line before the wait, "is up to date", the kit's notes, and the watch loop's progress. build prints them always.
+VERBOSE=${SPROUTD_VERBOSE:-0}
+verbose() { [ "$VERBOSE" = 1 ]; }
+vsay() { if verbose; then say "$@"; fi; }
 die() { printf 'sproutd: %s\n' "$*" >&2; exit 1; }
 
 # This script's own directory, through any chain of symlinks (~/.local/bin/sproutd is one).
@@ -201,14 +207,14 @@ compile_to_cache() {
   # This runs in a subshell: an interrupted compile leaves no half-written build behind.
   trap 'rm -rf "$work"' EXIT
   trap 'exit 130' INT TERM HUP
-  say "sproutd: compiling $name ..."
+  vsay "sproutd: compiling $name ..."
   t0=$(date +%s)
   # The kit's own cache (the pinned Zig, BearSSL headers, admission results) lives beside the builds, per kit, so a
   # re-run of the installer (which replaces the kit directory) does not download Zig again.
   kitcache=$(cache_root)/kit-$(sha_in < "$KIT/manifest.json" | cut -c1-16)
   if "$BUN" "$KIT/compile" --wrangler "$wrangler" --out "$work/out" --cache "$kitcache" > "$work/stdout" 2> "$work/stderr"; then
-    # The kit's notes (a raised compatibility_date, and the like) are worth seeing on success too.
-    [ -s "$work/stderr" ] && sed 's/^/  /' "$work/stderr" >&2
+    # The kit's notes (a raised compatibility_date, and the like) are printed on success with --verbose.
+    if verbose && [ -s "$work/stderr" ]; then sed 's/^/  /' "$work/stderr" >&2; fi
     # Another sproutd may have finished the same build meanwhile: keep the first.
     if [ -f "$dest/module.so" ]; then rm -rf "$work"; else rm -rf "$dest"; mv "$work/out" "$dest"; rm -rf "$work"; fi
     say "sproutd: compiled $name in $(($(date +%s) - t0)) s"
@@ -242,7 +248,7 @@ ensure_built() {
   need_kit "$(app_name "$dir")"
   hash=$(source_hash "$dir" "$KIT")
   if [ -f "$bout/module.so" ] && [ -f "$bout/source.sha256" ] && [ "$(cat "$bout/source.sha256")" = "$hash" ]; then
-    say "sproutd: $(app_name "$dir") is up to date"
+    vsay "sproutd: $(app_name "$dir") is up to date"
     return 0
   fi
   from=$(compile_to_cache "$dir" "$wrangler" "$hash") || return $?
@@ -300,6 +306,7 @@ cmd_serve() {
     case $a in
       -w | --watch) watch=1; continue ;;
       --use-system-bun) USE_SYSTEM_BUN=1; continue ;;
+      --verbose) VERBOSE=1 ;;
       -h | --help) help=1 ;;
     esac
     if takes_value "$a" && [ "$n" -gt 0 ]; then
@@ -318,6 +325,7 @@ cmd_serve() {
   source changed is compiled first (with sproutd's own Bun), into PROJECT/.sproutboat/build/sproutd/. Apps compiled
   already (module.so, wrangler.jsonc, build.json) are served as they are.
   -w, --watch                    Recompile a project when its source changes; a failed compile keeps the last build serving
+  --verbose                      With the daemon's --verbose (above): also print a line before each compile and the kit's notes
   --use-system-bun               Compile with the bun on PATH (Bun $BUN_MIN or later) instead of sproutd's own
   sproutd build TARGET [--out DIR]   Compile only; with --out, DIR gets the compiled app (a folder of projects: DIR/NAME each)"
     exit 0
@@ -373,7 +381,7 @@ watch_loop() {
   state=$(mktemp -d "${TMPDIR:-/tmp}/sproutd-watch.XXXXXX") || exit 1
   trap 'rm -rf "$state"' EXIT
   trap 'exit 0' TERM INT HUP
-  say "sproutd: watching the source for changes"
+  vsay "sproutd: watching the source for changes"
   while kill -0 "$parent" 2>/dev/null; do
     sleep 1
     projects=
@@ -391,9 +399,9 @@ watch_loop() {
       if [ "$hash" = "$built" ] || [ "$hash" = "$tried" ]; then continue; fi
       [ "$hash" = "$seen" ] || continue
       printf '%s\n' "$hash" > "$key.tried"
-      say "sproutd: $(app_name "$dir") changed"
+      vsay "sproutd: $(app_name "$dir") changed"
       if ( ensure_built "$dir" "$wrangler" ); then
-        say "sproutd: $(app_name "$dir") rebuilt; the daemon swaps it in"
+        vsay "sproutd: $(app_name "$dir") rebuilt; the daemon swaps it in"
       else
         say "sproutd: $(app_name "$dir") still serves its last build"
       fi
@@ -404,6 +412,7 @@ EOF
 }
 
 cmd_build() {
+  VERBOSE=1  # a build is run to see it: its output is the compile line, the kit's notes and where the build went
   out='' targets=''
   nl='
 '
@@ -465,13 +474,10 @@ release_version() {
   case $top in [0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9]) printf '%s\n' "$top" ;; *) printf 'unknown\n' ;; esac
 }
 
-# The daemon's help, as this command runs it: the daemon never compiles, and its help says so of `sproutd serve`, but
-# `sproutd serve` run through this command compiles a project whose source changed. The sentence is changed in the
-# output; the daemon binary is pinned by its generation, so its text changes with the next one.
+# The daemon's help.
 daemon_help() {
   [ -x "$DAEMON" ] || die "the daemon is not at $DAEMON (SPROUTD_DAEMON=PATH names it)"
-  out=$("$DAEMON" "$@") || { code=$?; printf '%s\n' "$out"; return "$code"; }
-  printf '%s\n' "$out" | sed "s/'sproutboat build --target sproutd'); sproutd serve never compiles\./'sproutd build'). sproutd serve compiles a project first when its source changed./"
+  "$DAEMON" "$@"
 }
 
 main() {

@@ -9,8 +9,8 @@ measurement, and every "not supported" row names the reason an app is refused or
 differently. Anything not checked against the source or a measurement is marked "unverified".
 
 "Open mode" is the daemon as it ships in this repo: one process per app, rlimits only, no per-app
-uid, cgroup, Landlock or seccomp. Apps are trusted code. Compatibility does not depend on the
-sandbox.
+uid, cgroup, Landlock or seccomp. `sproutd serve` is not a sandbox: apps run as your user, so serve only
+code you trust. Compatibility does not depend on the sandbox.
 
 [PARITY.md](PARITY.md) is the companion scorecard: the same gaps, tracked against the project's
 own work items.
