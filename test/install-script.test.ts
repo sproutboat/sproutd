@@ -36,8 +36,8 @@ test("refuses a platform other than Linux x86-64", () => {
   expect(r.err).toContain("Linux x86-64 only");
 });
 
-test("refuses a version that is not YYYY.MM.DD, before any URL is built", () => {
-  for (const v of ["../../etc", "2026.12", "v2026.12.10", "abc"]) {
+test("refuses a version that is not YYYY.MM.DD or YYYY.MM.DD.N, before any URL is built", () => {
+  for (const v of ["../../etc", "2026.12", "v2026.12.10", "abc", "2026.12.10.0", "2026.12.10.x", "2026.12.10.1.2", "2026.12.10.100"]) {
     const r = run({ SPROUTD_VERSION: v });
     expect(r.code).toBe(1);
     expect(r.err).toContain("is not a sproutd version");
@@ -74,6 +74,13 @@ test("refuses a musl system (Alpine) or one without the glibc loader, before any
   expect(r.err).toContain("NixOS without nix-ld");
   expect(r.err).not.toContain("could not download");
   expect(Bun.spawnSync(["test", "-e", r.home]).exitCode).toBe(1);
+});
+
+test("accepts a later release of the same day (YYYY.MM.DD.N) and goes on to the download", () => {
+  for (const v of ["2026.12.10.1", "2026.12.10.12"]) {
+    const r = run({ SPROUTD_VERSION: v, SPROUTD_DOWNLOAD_BASE: "https://127.0.0.1:1/x" });
+    expect(r.err).not.toContain("is not a sproutd version");
+  }
 });
 
 test("--no-bun is an option (serve-only), and a plain http Bun mirror is refused like the release one", () => {

@@ -15,7 +15,7 @@
 # Needs curl, tar and unzip (not unzip with --no-bun). No sudo, no telemetry. Nothing is written outside PREFIX and a
 # temp directory.
 #
-#   SPROUTD_VERSION=<YYYY.MM.DD>|latest  release to install (default: the pinned version below)
+#   SPROUTD_VERSION=<YYYY.MM.DD[.N]>|latest  release to install (default: the pinned version below)
 #   SPROUTD_DOWNLOAD_BASE=<url>           directory that holds the release files, for a mirror (default: the
 #                                         GitHub release download URL of the version)
 #   SPROUTD_NO_BUN=1                      same as --no-bun: no Bun, so no compiling; apps compiled already still serve
@@ -81,7 +81,8 @@ main() {
     ver=$(curl -fsSL --proto '=https' --proto-redir '=https' "https://api.github.com/repos/$REPO/releases/latest" |
       tr ',' '\n' | sed -n 's/.*"tag_name" *: *"v\{0,1\}\([^"]*\)".*/\1/p' | head -n 1) || ver=
   fi
-  case $ver in [0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9]) ;; *) die "'$ver' is not a sproutd version (expected YYYY.MM.DD)" ;; esac
+  # A version is the UTC date it shipped, plus .N for a later release on the same day (RELEASING.md).
+  case $ver in [0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9] | [0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[1-9] | [0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[1-9][0-9]) ;; *) die "'$ver' is not a sproutd version (expected YYYY.MM.DD or YYYY.MM.DD.N)" ;; esac
 
   base=${SPROUTD_DOWNLOAD_BASE:-https://github.com/$REPO/releases/download/v$ver}; base=${base%/}; proto='=https'
   case $base in
