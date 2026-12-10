@@ -245,6 +245,12 @@ If you cannot trust the code, run sproutd inside a VM or container of its own.
 | `conformance/` | JavaScript conformance cases compared with workerd |
 | `inputs/`, `vendor/` | Pinned inputs, with origins in `inputs/PROVENANCE.md` |
 
+## Getting help
+
+Questions go to [Discussions](https://github.com/sproutboat/sproutd/discussions). Bugs go to
+[Issues](https://github.com/sproutboat/sproutd/issues). Report security problems privately, as
+[SECURITY.md](SECURITY.md) describes.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). sproutd is licensed under Apache-2.0. See
