@@ -200,7 +200,7 @@ bun build/kit.ts out/ci 2026.12.22                 # sproutd-kit-2026.12.22.tar.
 
 `build/kit.ts` refuses a generation whose four digests differ from
 `inputs/expected.json` (`--allow-new` packs an unqualified one, as `bun run build`
-needs it), refuses a version that is not `YYYY.MM.DD`, and lists every file it
+needs it), refuses a version that is not `YYYY.MM.DD` or `YYYY.MM.DD.N`, and lists every file it
 put in the tarball in `manifest.json`. `LICENSE` (the Apache-2.0 text) and
 `NOTICE` (the third-party notices the MIT files in the kit require) are packed
 at the root, and `compile` re-hashes both like every other file.

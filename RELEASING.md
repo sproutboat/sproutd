@@ -9,6 +9,7 @@ GitHub release with one asset per platform (today, Linux x86-64 only).
 - A release tag is `vYYYY.MM.DD`, for example `v2026.12.15`.
 - The release is named `sproutd YYYY.MM.DD` and the tarball
   `sproutd-YYYY.MM.DD-linux-x64.tar.gz`.
+- The version is the UTC date the release ships. The first release of a day is the plain date (`v2026.12.10`); a later release on the same day adds `.1`, `.2` and so on (`v2026.12.10.1`). `sort -V` orders them: 2026.12.10 < 2026.12.10.1 < 2026.12.11.
 - Tags are immutable: once a release is published it is never edited or replaced.
   A change is a new date, so a new tag.
 

@@ -412,6 +412,16 @@ test("--version in a tarball unpacked by hand reads the folder's name", () => {
   expect(p.stdout.toString()).toBe("sproutd 2026.12.10\n");
 });
 
+test("--version reads a later release of the same day from the folder name (2026.12.10.1)", () => {
+  const dir = join(root, `t${n++}`);
+  const top = join(dir, "sproutd-2026.12.10.1-linux-x64");
+  mkdirSync(join(top, "bin"), { recursive: true });
+  writeFileSync(join(top, "bin/sproutd"), readFileSync(script));
+  chmodSync(join(top, "bin/sproutd"), 0o755);
+  const p = Bun.spawnSync([join(top, "bin/sproutd"), "--version"], { env: { PATH: "/usr/bin:/bin", HOME: dir }, stdout: "pipe" });
+  expect(p.stdout.toString()).toBe("sproutd 2026.12.10.1\n");
+});
+
 test("--help is the daemon's own text, passed through; the front command adds its options, --verbose among them", () => {
   const l = layout(false);
   const daemon = join(l.dir, "share/sproutd/2026.12.10/daemon/sproutd");
