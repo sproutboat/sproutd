@@ -37,7 +37,7 @@ test("refuses a platform other than Linux x86-64", () => {
 });
 
 test("refuses a version that is not YYYY.MM.DD or YYYY.MM.DD.N, before any URL is built", () => {
-  for (const v of ["../../etc", "2026.12", "v2026.12.10", "abc", "2026.12.10.0", "2026.12.10.x", "2026.12.10.1.2", "2026.12.10.100"]) {
+  for (const v of ["../../etc", "2026.12", "v2026.12.10", "abc", "2026.12.10.0", "2026.12.10.01", "2026.12.10.x", "2026.12.10.1x", "2026.12.10.1.2"]) {
     const r = run({ SPROUTD_VERSION: v });
     expect(r.code).toBe(1);
     expect(r.err).toContain("is not a sproutd version");
@@ -77,7 +77,7 @@ test("refuses a musl system (Alpine) or one without the glibc loader, before any
 });
 
 test("accepts a later release of the same day (YYYY.MM.DD.N) and goes on to the download", () => {
-  for (const v of ["2026.12.10.1", "2026.12.10.12"]) {
+  for (const v of ["2026.12.10.1", "2026.12.10.12", "2026.12.10.100", "2026.12.10.1000"]) {
     const r = run({ SPROUTD_VERSION: v, SPROUTD_DOWNLOAD_BASE: "https://127.0.0.1:1/x" });
     expect(r.err).not.toContain("is not a sproutd version");
   }

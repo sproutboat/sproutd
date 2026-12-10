@@ -32,6 +32,15 @@ BUN_ZIP=bun-linux-x64.zip
 BUN_SHA256=94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb
 
 die() { printf 'sproutd install: %s\n' "$*" >&2; exit 1; }
+# A version is the UTC date it shipped, plus .N (N = 1, 2, ...) for a later release on the same day: YYYY.MM.DD or YYYY.MM.DD.N.
+date_version() {
+  case $1 in
+    [0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9]) return 0 ;;
+    [0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[1-9]*) case ${1#????.??.??.} in *[!0-9]*) return 1 ;; esac; return 0 ;;
+  esac
+  return 1
+}
+
 say() { printf '%s\n' "$*"; }
 
 # How to install unzip here, by /etc/os-release ID and ID_LIKE (SPROUTD_OS_RELEASE: TEST HATCH, another os-release file).
@@ -81,8 +90,7 @@ main() {
     ver=$(curl -fsSL --proto '=https' --proto-redir '=https' "https://api.github.com/repos/$REPO/releases/latest" |
       tr ',' '\n' | sed -n 's/.*"tag_name" *: *"v\{0,1\}\([^"]*\)".*/\1/p' | head -n 1) || ver=
   fi
-  # A version is the UTC date it shipped, plus .N for a later release on the same day (RELEASING.md).
-  case $ver in [0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9] | [0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[1-9] | [0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[1-9][0-9]) ;; *) die "'$ver' is not a sproutd version (expected YYYY.MM.DD or YYYY.MM.DD.N)" ;; esac
+  date_version "$ver" || die "'$ver' is not a sproutd version (expected YYYY.MM.DD or YYYY.MM.DD.N)"
 
   base=${SPROUTD_DOWNLOAD_BASE:-https://github.com/$REPO/releases/download/v$ver}; base=${base%/}; proto='=https'
   case $base in

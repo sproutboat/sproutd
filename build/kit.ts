@@ -432,7 +432,7 @@ export async function pack(options: PackOptions) {
   const given = resolve(options.generation);
   const generation = existsSync(join(given, "generation/manifest.json")) ? join(given, "generation") : given;
   const version = options.version;
-  if (!/^\d{4}\.\d{2}\.\d{2}(\.[1-9]\d?)?$/.test(version)) throw new Error(`version "${version}" is not a date version (YYYY.MM.DD or YYYY.MM.DD.N)`);
+  if (!/^\d{4}\.\d{2}\.\d{2}(\.[1-9]\d*)?$/.test(version)) throw new Error(`version "${version}" is not a date version (YYYY.MM.DD or YYYY.MM.DD.N)`);
   const outDir = resolve(options.outDir ?? process.cwd());
   const name = `sproutd-kit-${version}`;
   const { got, matchesExpected } = generationDigests(generation, undefined, options.allowNew === true);
