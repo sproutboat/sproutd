@@ -75,6 +75,17 @@ Watch the `release` run at
 `https://github.com/sproutboat/sproutd/actions/workflows/release.yml`. When it
 finishes, the release is at `https://github.com/sproutboat/sproutd/releases`.
 
+Before the website or the docs point at the new version, re-test it on a fresh Linux x86-64 machine. Installing is not enough: the
+re-test must compile and serve a real app and answer requests.
+
+- Install it: `curl -fsSL https://sproutboat.com/sproutd/install.sh | SPROUTD_VERSION=${VERSION} sh`.
+- Check `sproutd --version` prints `sproutd ${VERSION}`.
+- Write a Worker with a KV binding (a `wrangler.jsonc` and a fetch handler that counts visits in KV), run `sproutd serve ./app`, and
+  `curl` it twice: the count goes up.
+- Only then move the website installer's `DEFAULT_VERSION`, `scripts/install.sh` and the docs to the new version.
+- If the re-test fails, the release stays where it is (tags are immutable): mark it a pre-release, put "Do not use" and the
+  reason at the top of its notes, so GitHub's latest stays on the last good release, and ship a fixed one as the next version.
+
 ## Verifying a download
 
 ```sh
