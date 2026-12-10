@@ -46,6 +46,8 @@ TEMPLATES_REPO=https://github.com/cloudflare/templates
 TEMPLATES_SHA=9674298a122ac464f8d4d8d2b38c3491d6b35d18
 HONO_REPO=https://github.com/honojs/examples
 HONO_SHA=3b0b62875a0e1265763fea1c6388866d5697ef81
+# The example has no lockfile (its package.json asks for hono ^4.2.4): the gate pins the version, so the gate is the same every run.
+HONO_VERSION=4.13.24
 
 if [[ ${GATE_DRY_RUN:-} = 1 ]]; then
   cat <<EOF
@@ -200,8 +202,8 @@ prepare_examples() {
   step "durable-objects: its dependencies, and the wrangler.jsonc that stands for its wrangler.toml"
   (
     cd "$WORK/apps/durable-objects-counter"
-    # No lockfile upstream, so hono resolves to the newest 4.x. Only hono is needed to bundle the worker.
-    npm install --omit=dev --ignore-scripts --no-audit --no-fund
+    # No lockfile upstream: hono is pinned to HONO_VERSION (inside the example's ^4.2.4 range) without editing its package.json.
+    npm install --omit=dev --ignore-scripts --no-audit --no-fund --no-save "hono@${HONO_VERSION}"
     cat > wrangler.jsonc <<'EOF'
 {
   "name": "durable-objects-counter",

@@ -331,3 +331,24 @@ jobs:
           # The installer is fetched from the tagged commit, not from main or from the site.
           GATE_REF: ${{ github.sha }}
         run: bash test/release-gate.sh "${TAG#v}"
+
+  # A final release whose gate failed stays published (tags are immutable), but must not stay "latest": mark it a pre-release and
+  # put "Do not use" with the gate run at the top of its notes, so GitHub's latest falls back to the last good release. A candidate
+  # is a pre-release already. This is the only job here with write access, and it runs only after a failed gate on a final tag.
+  mark-failed-final:
+    needs: gate
+    if: ${{ always() && needs.gate.result == 'failure' && !contains(github.ref_name, '-rc.') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Mark the release a pre-release, with "Do not use" at the top of its notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -eu
+          notes=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json body -q .body)
+          printf '%s\n\n%s\n' "Do not use: the release gate failed ($RUN_URL). Use the latest release instead." "$notes" > notes.md
+          gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --prerelease --latest=false --notes-file notes.md

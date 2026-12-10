@@ -12,7 +12,7 @@ GitHub release with one asset per platform (today, Linux x86-64 only).
 - The version is the UTC date the release ships. The first release of a day is the plain date (`v2026.12.10`); a later release on the same day adds `.1`, `.2` and so on (`v2026.12.10.1`). `sort -V` orders final releases: 2026.12.10 < 2026.12.10.1 < 2026.12.11.
 - A release candidate adds `-rc.K` to the version it is a candidate for: `v2026.12.10-rc.1`, `v2026.12.10.3-rc.2`. K is a positive integer without leading zeros, and only the lower-case `-rc.` is a candidate (`-rc.0`, `-rc.01`, `-rc`, `-RC.1`, `-rc.1.2` and `-beta.1` are not versions). A candidate sorts before its own final release, as a semver pre-release does: 2026.12.10-rc.1 < 2026.12.10-rc.2 < 2026.12.10 < 2026.12.10.1-rc.1 < 2026.12.10.1. Do not use `sort -V` to order candidates: it does not implement pre-release ordering.
 - A candidate is a GitHub **pre-release** and is never "latest": `SPROUTD_VERSION=latest` and the releases page's latest badge never point at one, and the installer refuses a `latest` that is a candidate. Installing one takes its version, `SPROUTD_VERSION=2026.12.10-rc.1`. Files are named as for a final release (`sproutd-2026.12.10-rc.1-linux-x64.tar.gz`).
-- The final release of a candidate has the same version without the suffix and is tagged on the **same commit** as its last candidate. The tarballs are not the same bytes (the version is inside them), so the final is built again and the gate runs again on its assets. Everything the release needs, the CHANGELOG entry included, is on that commit before `-rc.1` is tagged.
+- The final release of a candidate is tagged on the **same commit** as its last candidate, with the version of the UTC day it ships: the candidate's version without the suffix when it ships the same day (`v2026.12.12-rc.1` -> `v2026.12.12`), the ship date when it is promoted on a later day (`v2026.12.12-rc.1` promoted on 12-13 -> `v2026.12.13`). The tarballs are not the same bytes (the version is inside them), so the final is built again and the gate runs again on its assets. Everything the release needs, the CHANGELOG entry included, is on that commit before `-rc.1` is tagged.
 - Tags are immutable: once a release is published it is never edited or replaced.
   A change is a new date, so a new tag.
 
@@ -110,6 +110,8 @@ re-test must compile and serve a real app and answer requests. The gate does thi
 - Only then move the website installer's `DEFAULT_VERSION`, `scripts/install.sh` and the docs to the new version.
 - If the re-test fails, the release stays where it is (tags are immutable): mark it a pre-release, put "Do not use" and the
   reason at the top of its notes, so GitHub's latest stays on the last good release, and ship a fixed one as the next version.
+  For a final release the `mark-failed-final` job does this by itself when the gate fails; check it ran, then fix and cut the next
+  candidate.
 
 ## Verifying a download
 
