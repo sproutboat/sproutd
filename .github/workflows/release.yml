@@ -93,6 +93,7 @@ jobs:
           mkdir "${DIR}/bin"
           cp scripts/sproutd "${DIR}/bin/sproutd"
           chmod 755 "${DIR}/bin/sproutd"
+          printf '%s\n' "${VERSION}" > "${DIR}/VERSION"   # what `sproutd --version` prints
           cp out/ci/generation/native-host/module-a.so \
              out/ci/generation/native-host/module-b.so \
              out/ci/generation/native-host/libsprout-native.so \
@@ -159,6 +160,7 @@ jobs:
           test -x "${DIR}/native-host"
           test -x "${DIR}/bin/sproutd"     # the front command
           sh -n "${DIR}/bin/sproutd"
+          test "$("${DIR}/bin/sproutd" --version)" = "sproutd ${VERSION}"
           test -f "${DIR}/module-a.so"
           test -f "${DIR}/module-b.so"
           test -f "${DIR}/libsprout-native.so"

@@ -337,3 +337,24 @@ test('a project served as "." is named by its directory (messages and the build 
   expect(r.stderr.toString()).toContain("compiling visits");
   expect(readdirSync(join(l.dir, "home/.cache/sproutd/apps")).filter((f) => !f.startsWith("."))[0]).toMatch(/^visits-[0-9a-f]{16}$/);
 });
+
+test("--version, -V and version print the release version from the VERSION file, else the install folder's name", () => {
+  const l = layout(false);
+  for (const a of ["--version", "-V", "version"]) {
+    const r = run(l, [a]);
+    expect(r.code).toBe(0);
+    expect(r.out).toBe("sproutd 2026.12.10\n");
+  }
+  writeFileSync(join(l.dir, "share/sproutd/2026.12.10/daemon/VERSION"), "2026.12.15\n");
+  expect(run(l, ["--version"]).out).toBe("sproutd 2026.12.15\n");
+});
+
+test("--version in a tarball unpacked by hand reads the folder's name", () => {
+  const dir = join(root, `t${n++}`);
+  const top = join(dir, "sproutd-2026.12.10-linux-x64");
+  mkdirSync(join(top, "bin"), { recursive: true });
+  writeFileSync(join(top, "bin/sproutd"), readFileSync(script));
+  chmodSync(join(top, "bin/sproutd"), 0o755);
+  const p = Bun.spawnSync([join(top, "bin/sproutd"), "--version"], { env: { PATH: "/usr/bin:/bin", HOME: dir }, stdout: "pipe" });
+  expect(p.stdout.toString()).toBe("sproutd 2026.12.10\n");
+});
