@@ -12,7 +12,7 @@ sproutd-kit-<version>.tar.gz
 sproutd-kit-<version>.tar.gz.sha256     # sha256sum format, as the binary tarball has
 ```
 
-`<version>` is the release's date version (`2026.12.22` for tag `v2026.12.22`),
+`<version>` is the release's date version (`2026.12.22` for tag `v2026.12.22`; a release candidate is `2026.12.22-rc.1`),
 the same version as `sproutd-<version>-linux-x64.tar.gz`. The kit is built by
 `.github/workflows/release.yml` from the same generation as the binary, so a
 module compiled with a release's kit matches the daemon in that release.
@@ -200,7 +200,7 @@ bun build/kit.ts out/ci 2026.12.22                 # sproutd-kit-2026.12.22.tar.
 
 `build/kit.ts` refuses a generation whose four digests differ from
 `inputs/expected.json` (`--allow-new` packs an unqualified one, as `bun run build`
-needs it), refuses a version that is not `YYYY.MM.DD` or `YYYY.MM.DD.N`, and lists every file it
+needs it), refuses a version that is not `YYYY.MM.DD[.N][-rc.K]` (a release candidate adds `-rc.K`), and lists every file it
 put in the tarball in `manifest.json`. `LICENSE` (the Apache-2.0 text) and
 `NOTICE` (the third-party notices the MIT files in the kit require) are packed
 at the root, and `compile` re-hashes both like every other file.

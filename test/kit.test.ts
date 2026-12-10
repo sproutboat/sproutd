@@ -11,7 +11,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PORFFOR_PACKAGES_COMMIT } from "../build/deps";
-import { FORBIDDEN, RUNTIME_WRAP, generationFile, generationFiles, buildPathsIn, normaliseBuildDetail } from "../build/kit";
+import { FORBIDDEN, RUNTIME_WRAP, pack, generationFile, generationFiles, buildPathsIn, normaliseBuildDetail } from "../build/kit";
 import {
   CompileRefusal,
   buildInfo,
@@ -335,6 +335,34 @@ describe("the kit checks its own files", () => {
       write(join(root, "manifest.json"), JSON.stringify({ ...m, version }));
       expect(refusal(() => checkKit(root)).refusals[0]!.reason).toMatch(/not a date version/);
     }
+  });
+
+  test("a release candidate (YYYY.MM.DD[.N]-rc.K) passes; -rc.0, -rc.01, -rc, -RC.1, -rc.1.2 and -beta.1 are refused", () => {
+    for (const version of ["2026.12.10-rc.1", "2026.12.10.2-rc.12", "2026.12.10.1-rc.1000"]) {
+      const root = fakeKit();
+      const m = JSON.parse(readFileSync(join(root, "manifest.json"), "utf8"));
+      write(join(root, "manifest.json"), JSON.stringify({ ...m, version }));
+      expect(checkKit(root).version).toBe(version);
+    }
+    for (const version of ["2026.12.10-rc.0", "2026.12.10-rc.01", "2026.12.10-rc", "2026.12.10-rc.", "2026.12.10-RC.1", "2026.12.10-rc.1.2", "2026.12.10-beta.1", "2026.12.10.0-rc.1", "2026.12.10-rc.1-rc.2", "-rc.1"]) {
+      const root = fakeKit();
+      const m = JSON.parse(readFileSync(join(root, "manifest.json"), "utf8"));
+      write(join(root, "manifest.json"), JSON.stringify({ ...m, version }));
+      expect(refusal(() => checkKit(root)).refusals[0]!.reason).toMatch(/not a date version/);
+    }
+  });
+
+  test("the packer takes the same versions (the check comes before it reads the generation)", async () => {
+    const message = async (version: string) => {
+      try {
+        await pack({ generation: join(scratch(), "no-generation"), version });
+      } catch (error) {
+        return String(error);
+      }
+      return "";
+    };
+    for (const version of ["2026.12.10", "2026.12.10.1", "2026.12.10-rc.1", "2026.12.10.2-rc.12"]) expect(await message(version)).not.toMatch(/not a date version/);
+    for (const version of ["2026.12.10-rc.0", "2026.12.10-rc.01", "2026.12.10-rc", "2026.12.10-RC.1", "2026.12.10-rc.1.2", "2026.12.10-beta.1"]) expect(await message(version)).toMatch(/not a date version/);
   });
 
   test("a changed file is refused", () => {

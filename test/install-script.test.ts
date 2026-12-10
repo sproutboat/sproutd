@@ -44,6 +44,30 @@ test("refuses a version that is not YYYY.MM.DD or YYYY.MM.DD.N, before any URL i
   }
 });
 
+test("accepts a release candidate (-rc.K) and goes on to the download", () => {
+  for (const v of ["2026.12.10-rc.1", "2026.12.10.2-rc.12", "2026.12.10.1-rc.100"]) {
+    const r = run({ SPROUTD_VERSION: v, SPROUTD_DOWNLOAD_BASE: "https://127.0.0.1:1/x" });
+    expect(r.err).not.toContain("is not a sproutd version");
+  }
+});
+
+test("refuses -rc.0, -rc.01, -rc, -RC.1, -rc.1.2, -beta.1 and a second suffix, before any URL is built", () => {
+  for (const v of ["2026.12.10-rc.0", "2026.12.10-rc.01", "2026.12.10-rc", "2026.12.10-rc.", "2026.12.10-RC.1", "2026.12.10-rc.1.2", "2026.12.10-beta.1", "2026.12.10-rc.1-rc.2", "2026.12.10.0-rc.1", "-rc.1", "v2026.12.10-rc.1"]) {
+    const r = run({ SPROUTD_VERSION: v });
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("is not a sproutd version");
+  }
+});
+
+test("latest never installs a release candidate", () => {
+  // A fake curl that answers the latest-release lookup with a candidate: the installer refuses it before any download.
+  const r = run({ SPROUTD_VERSION: "latest" }, [], "x86_64", {
+    curl: '#!/bin/sh\necho \'{"tag_name": "v2026.12.10-rc.1"}\'\n',
+  });
+  expect(r.code).toBe(1);
+  expect(r.err).toContain("a release candidate");
+});
+
 test("refuses a plain http download URL unless the test hatch is set with a custom base", () => {
   const r = run({ SPROUTD_DOWNLOAD_BASE: "http://127.0.0.1:1/x" });
   expect(r.code).toBe(1);

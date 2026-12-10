@@ -9,14 +9,17 @@ GitHub release with one asset per platform (today, Linux x86-64 only).
 - A release tag is `vYYYY.MM.DD`, for example `v2026.12.15`.
 - The release is named `sproutd YYYY.MM.DD` and the tarball
   `sproutd-YYYY.MM.DD-linux-x64.tar.gz`.
-- The version is the UTC date the release ships. The first release of a day is the plain date (`v2026.12.10`); a later release on the same day adds `.1`, `.2` and so on (`v2026.12.10.1`). `sort -V` orders them: 2026.12.10 < 2026.12.10.1 < 2026.12.11.
+- The version is the UTC date the release ships. The first release of a day is the plain date (`v2026.12.10`); a later release on the same day adds `.1`, `.2` and so on (`v2026.12.10.1`). `sort -V` orders final releases: 2026.12.10 < 2026.12.10.1 < 2026.12.11.
+- A release candidate adds `-rc.K` to the version it is a candidate for: `v2026.12.10-rc.1`, `v2026.12.10.3-rc.2`. K is a positive integer without leading zeros, and only the lower-case `-rc.` is a candidate (`-rc.0`, `-rc.01`, `-rc`, `-RC.1`, `-rc.1.2` and `-beta.1` are not versions). A candidate sorts before its own final release, as a semver pre-release does: 2026.12.10-rc.1 < 2026.12.10-rc.2 < 2026.12.10 < 2026.12.10.1-rc.1 < 2026.12.10.1. Do not use `sort -V` to order candidates: it does not implement pre-release ordering.
+- A candidate is a GitHub **pre-release** and is never "latest": `SPROUTD_VERSION=latest` and the releases page's latest badge never point at one, and the installer refuses a `latest` that is a candidate. Installing one takes its version, `SPROUTD_VERSION=2026.12.10-rc.1`. Files are named as for a final release (`sproutd-2026.12.10-rc.1-linux-x64.tar.gz`).
+- The final release of a candidate is tagged on the **same commit** as its last candidate, with the version of the UTC day it ships: the candidate's version without the suffix when it ships the same day (`v2026.12.12-rc.1` -> `v2026.12.12`), the ship date when it is promoted on a later day (`v2026.12.12-rc.1` promoted on 12-13 -> `v2026.12.13`). The tarballs are not the same bytes (the version is inside them), so the final is built again and the gate runs again on its assets. Everything the release needs, the CHANGELOG entry included, is on that commit before `-rc.1` is tagged.
 - Tags are immutable: once a release is published it is never edited or replaced.
   A change is a new date, so a new tag.
 
 ## How a release is made
 
-Pushing a tag that matches `vYYYY.MM.DD` runs `.github/workflows/release.yml`,
-which does this automatically:
+Pushing a tag that matches `vYYYY.MM.DD[.N][-rc.K]` runs `.github/workflows/release.yml`,
+which does this automatically, for a candidate and for a final release alike:
 
 1. Builds the open-mode `sproutd` binary for Linux x86-64 on a GitHub-hosted
    runner (`ubuntu-latest`), from the pinned toolchain (the same build `ci.yml`
@@ -30,11 +33,13 @@ which does this automatically:
 5. Writes `sproutd-VERSION-checksums.json`: the SHA-256 and size of both tarballs,
    which `scripts/install.sh` checks each download against.
 6. Publishes the GitHub release with the two tarballs, their `.sha256` files and
-   the checksums file as its assets.
+   the checksums file as its assets. A candidate is published with `--prerelease --latest=false`; a final release as a normal release.
 7. Records a SLSA provenance attestation over the tarballs
    (`actions/attest-build-provenance`) in a job of its own. On a private
    repository this job skips the attestation; re-run the job once the repository
    is public.
+8. The release gate, in a job of its own on a clean GitHub-hosted Linux x86-64 runner, after the release is published
+   (`test/release-gate.sh`, below). It installs the release from its public assets and compiles and serves real apps. A failure fails the run.
 
 The workflow is triggered only by a pushed tag and never by `pull_request`, so a
 fork's code cannot run it. It uses the automatic `GITHUB_TOKEN` and one
@@ -60,23 +65,43 @@ The compile-kit check in `release.yml` reads a list of names that must not appea
 `env:` in the public log, and only a secret is masked. The check prints `file:line` only, never the matched text.
 A fork has no such secret, so the release workflow fails there by design.
 
-From a clean `main` that you have verified:
+From a clean `main` that you have verified, tag the commit as the first candidate and push it. The push triggers the workflow:
 
 ```sh
-# 1. Pick today's date as the version.
-VERSION=2026.12.15
-
-# 2. Tag the commit you are releasing and push it. The push triggers the workflow.
-git tag "v${VERSION}"
-git push origin "v${VERSION}"
+VERSION=2026.12.15                    # today's UTC date; .N after it for a later release the same day
+git tag "v${VERSION}-rc.1"
+git push origin "v${VERSION}-rc.1"
 ```
 
 Watch the `release` run at
 `https://github.com/sproutboat/sproutd/actions/workflows/release.yml`. When it
 finishes, the release is at `https://github.com/sproutboat/sproutd/releases`.
 
-Before the website or the docs point at the new version, re-test it on a fresh Linux x86-64 machine. Installing is not enough: the
-re-test must compile and serve a real app and answer requests.
+The flow, one candidate at a time:
+
+- Cut `v${VERSION}-rc.1`. The workflow builds it and publishes a pre-release, then the gate (below) runs on the published assets.
+- If the gate fails, nothing points at the candidate and nothing needs undoing. Fix on `main`, tag `v${VERSION}-rc.2` on the fixed commit, and read the gate again. A fix is a new commit, so the candidate number goes up; a candidate tag is never moved or re-used.
+- When a candidate passes, tag the final release, `v${VERSION}`, on **the same commit** as that candidate, and push it:
+  `git tag "v${VERSION}" "v${VERSION}-rc.K^{commit}"`. Do not add commits between the candidate and the final.
+- The workflow builds the final release again from that commit (it is not the same files: the version is inside them) and the gate runs again on the final release's assets.
+- Only when the gate has passed on the final release's assets: move the website installer's `DEFAULT_VERSION`, `scripts/install.sh` and the docs to the new version.
+
+A final release is published as the latest release when its build finishes, before its gate has run. If the gate fails on a final release, mark it a do-not-use pre-release (the last bullet below) before anyone installs it.
+
+### The release gate
+
+`test/release-gate.sh VERSION` is the re-test, automated. It needs a clean Linux x86-64 machine with `curl`, `git`, Node 22 and `npm`; `release.yml` runs it on a GitHub-hosted runner in the `gate` job. It writes nothing outside a scratch directory and runs with a fresh `HOME`. In order:
+
+- It downloads `scripts/install.sh` from the tagged commit and runs it as a user does, with `SPROUTD_VERSION` set to the tag's version. That downloads the public release assets and checks them.
+- It checks `sproutd --version` prints `sproutd VERSION`.
+- `visits`: a Worker with a KV binding. `sproutd serve` compiles and serves it, and two requests answer `Visit 1.` and `Visit 2.`.
+- Three examples at pinned commits, fetched and not edited: `vite-react-template` and `durable-chat-template` from `cloudflare/templates`, and `durable-objects` from `honojs/examples`. Their UIs are built with their own commands (`npm ci && npm run build`; the esbuild command in `wrangler.json` plus `--minify`). `durable-objects` ships only a `wrangler.toml`, so the equivalent `wrangler.jsonc` is written for it. They are served as one folder with `sproutd serve --experimental`, and each is requested by its `NAME.localhost:8787` host: `GET /api/` on the first answers `{"name":"Cloudflare"}`, `GET /` on the second is the chat page and a WebSocket on `/parties/chat/ROOM` echoes a message, and `/increment?name=A` on the third answers count 1, then count 2.
+- Any failure fails the script, the job and the run, and prints the tail of the server logs.
+
+By hand, on such a machine, against a published version: `bash test/release-gate.sh 2026.12.15-rc.1`. `GATE_REF` picks the ref the installer is fetched from, `GATE_KEEP=1` keeps the scratch directory, `GATE_DRY_RUN=1` only checks the version and prints the plan, and `GATE_PREPARE_ONLY=1` fetches and builds the apps on any machine and stops. The gate comes from the tagged commit, so a change to it takes effect with the next candidate.
+
+Before the website or the docs point at the new version, it is re-tested on a fresh Linux x86-64 machine. Installing is not enough: the
+re-test must compile and serve a real app and answer requests. The gate does this; by hand it is:
 
 - Install it: `curl -fsSL https://sproutboat.com/sproutd/install.sh | SPROUTD_VERSION=${VERSION} sh`.
 - Check `sproutd --version` prints `sproutd ${VERSION}`.
@@ -85,6 +110,8 @@ re-test must compile and serve a real app and answer requests.
 - Only then move the website installer's `DEFAULT_VERSION`, `scripts/install.sh` and the docs to the new version.
 - If the re-test fails, the release stays where it is (tags are immutable): mark it a pre-release, put "Do not use" and the
   reason at the top of its notes, so GitHub's latest stays on the last good release, and ship a fixed one as the next version.
+  For a final release the `mark-failed-final` job does this by itself when the gate fails; check it ran, then fix and cut the next
+  candidate.
 
 ## Verifying a download
 

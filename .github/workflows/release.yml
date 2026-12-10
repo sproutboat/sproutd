@@ -3,8 +3,11 @@ name: release
 # Build the open-mode `sproutd` binary (Linux x86-64) and publish it as a GitHub
 # release, with SLSA provenance attestations over the tarball.
 #
-# Runs only when a version tag is pushed: vYYYY.MM.DD (e.g. v2026.12.15), or vYYYY.MM.DD.N for a later release the same day. The
-# tag scheme and the release steps are documented in RELEASING.md.
+# Runs only when a version tag is pushed: vYYYY.MM.DD (e.g. v2026.12.15), vYYYY.MM.DD.N for a later release the same day, or either
+# with -rc.K for a release candidate (v2026.12.15-rc.1). A candidate is built, packed and published like a final release, as a
+# GitHub pre-release that is never "latest". After the release is published, the gate job installs it from its public assets on a clean
+# machine and compiles and serves real apps (test/release-gate.sh); a failure fails the run. The tag scheme and the release steps
+# are documented in RELEASING.md.
 #
 # Security posture, on purpose:
 #   - Triggered only by a pushed tag, never by pull_request, so code from a fork can
@@ -22,6 +25,9 @@ on:
     tags:
       - "v[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9]"
       - "v[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[1-9]*"
+      - "v[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9]-rc.[1-9]*"
+      # The filter is loose (the second pattern also lets v2026.12.15.1x through, and the third v2026.12.15-rc.1x): the check in the
+      # release job is the exact rule, and fails the run for a tag that is not YYYY.MM.DD[.N][-rc.K].
 
 concurrency:
   group: release-${{ github.ref }}
@@ -134,7 +140,7 @@ jobs:
     steps:
       - name: The tag must be a date version
         run: |
-          printf '%s' "$TAG" | grep -Eq '^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}(\.[1-9][0-9]*)?$' || { echo "::error::tag '$TAG' is not vYYYY.MM.DD or vYYYY.MM.DD.N"; exit 1; }
+          printf '%s' "$TAG" | grep -Eq '^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}(\.[1-9][0-9]*)?(-rc\.[1-9][0-9]*)?$' || { echo "::error::tag '$TAG' is not vYYYY.MM.DD[.N][-rc.K]"; exit 1; }
 
       - name: Download the release artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -229,6 +235,7 @@ jobs:
           cat "sproutd-${VERSION}-checksums.json"
 
       - name: Publish the GitHub release (never over an existing one)
+        shell: bash   # the flags below are a bash array
         run: |
           set -eu
           cd dist
@@ -237,6 +244,13 @@ jobs:
             echo "::error::release $TAG exists already: releases are immutable, push a new tag"
             exit 1
           fi
+          # A release candidate is a pre-release and never "latest" (the installer's `latest` and the site's links follow the latest release).
+          # A final release is published as before.
+          flags=()
+          notes="sproutd ${VERSION} for Linux x86-64 (open mode), built from ${GITHUB_SHA} by .github/workflows/release.yml."
+          case "$VERSION" in
+            *-rc.*) flags=(--prerelease --latest=false); notes="Release candidate. $notes It is tested by the release gate before the final release is tagged on the same commit; do not use it in production." ;;
+          esac
           gh release create "$TAG" \
             "sproutd-${VERSION}-linux-x64.tar.gz" \
             "sproutd-${VERSION}-linux-x64.tar.gz.sha256" \
@@ -245,8 +259,9 @@ jobs:
             "sproutd-${VERSION}-checksums.json" \
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
+            "${flags[@]}" \
             --title "sproutd ${VERSION}" \
-            --notes "sproutd ${VERSION} for Linux x86-64 (open mode), built from ${GITHUB_SHA} by .github/workflows/release.yml. Verify: sha256sum -c sproutd-${VERSION}-linux-x64.tar.gz.sha256. The compile kit (sproutd-kit-${VERSION}.tar.gz) compiles an app for this daemon on Linux or macOS: docs/kit.md. See RELEASING.md."
+            --notes "$notes Verify: sha256sum -c sproutd-${VERSION}-linux-x64.tar.gz.sha256. The compile kit (sproutd-kit-${VERSION}.tar.gz) compiles an app for this daemon on Linux or macOS: docs/kit.md. See RELEASING.md."
 
   # SLSA provenance over the tarballs, in its own job after the release exists. GitHub records
   # attestations only for public repositories on this plan, so on a private repository the step is
@@ -285,3 +300,55 @@ jobs:
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: "dist/*.tar.gz"
+
+  # The release gate, after the release is published (a candidate or a final). A clean GitHub-hosted machine installs the release the way a
+  # user does (scripts/install.sh from the tagged commit, SPROUTD_VERSION set, the public assets), checks `sproutd --version`, then compiles
+  # and serves real apps and checks their answers: a Worker with a KV binding, and three launch examples fetched at pinned commits. This is
+  # the re-test RELEASING.md asks for before anything points at a version. It only reads: no token, no write permission. A failure fails
+  # the run; it does not touch the release (a failed release is marked a do-not-use pre-release by hand, see RELEASING.md).
+  gate:
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the gate script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          sparse-checkout: test/release-gate.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Set up Node (the examples build their UI with npm)
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      - name: "Gate: install the published release, compile and serve real apps"
+        env:
+          TAG: ${{ github.ref_name }}
+          # The installer is fetched from the tagged commit, not from main or from the site.
+          GATE_REF: ${{ github.sha }}
+        run: bash test/release-gate.sh "${TAG#v}"
+
+  # A final release whose gate failed stays published (tags are immutable), but must not stay "latest": mark it a pre-release and
+  # put "Do not use" with the gate run at the top of its notes, so GitHub's latest falls back to the last good release. A candidate
+  # is a pre-release already. This is the only job here with write access, and it runs only after a failed gate on a final tag.
+  mark-failed-final:
+    needs: gate
+    if: ${{ always() && needs.gate.result == 'failure' && !contains(github.ref_name, '-rc.') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Mark the release a pre-release, with "Do not use" at the top of its notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -eu
+          notes=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json body -q .body)
+          printf '%s\n\n%s\n' "Do not use: the release gate failed ($RUN_URL). Use the latest release instead." "$notes" > notes.md
+          gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --prerelease --latest=false --notes-file notes.md
