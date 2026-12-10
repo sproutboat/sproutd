@@ -358,3 +358,16 @@ test("--version in a tarball unpacked by hand reads the folder's name", () => {
   const p = Bun.spawnSync([join(top, "bin/sproutd"), "--version"], { env: { PATH: "/usr/bin:/bin", HOME: dir }, stdout: "pipe" });
   expect(p.stdout.toString()).toBe("sproutd 2026.12.10\n");
 });
+
+test("--help says sproutd serve compiles a changed project, where the daemon's own help says it never compiles", () => {
+  const l = layout(false);
+  const daemon = join(l.dir, "share/sproutd/2026.12.10/daemon/sproutd");
+  writeFileSync(daemon, `#!/bin/sh\necho "and build.json (written by 'sproutboat build --target sproutd'); sproutd serve never compiles. Add .dev.vars"\n`);
+  chmodSync(daemon, 0o755);
+  for (const args of [["--help"], ["-h"], ["serve", "--help"]]) {
+    const r = run(l, args);
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("and build.json (written by 'sproutd build'). sproutd serve compiles a project first when its source changed. Add .dev.vars");
+    expect(r.out).not.toContain("never compiles");
+  }
+});

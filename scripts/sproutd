@@ -312,7 +312,7 @@ cmd_serve() {
   done
 
   if [ "$help" = 1 ]; then
-    "$DAEMON" serve --help || exit $?
+    daemon_help serve --help || exit $?
     printf '\n%s\n' "From the sproutd front command:
   TARGET may also be a project (its wrangler.jsonc or wrangler.json, and its source) or a folder of projects: each one whose
   source changed is compiled first (with sproutd's own Bun), into PROJECT/.sproutboat/build/sproutd/. Apps compiled
@@ -465,10 +465,20 @@ release_version() {
   case $top in [0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9]) printf '%s\n' "$top" ;; *) printf 'unknown\n' ;; esac
 }
 
+# The daemon's help, as this command runs it: the daemon never compiles, and its help says so of `sproutd serve`, but
+# `sproutd serve` run through this command compiles a project whose source changed. The sentence is changed in the
+# output; the daemon binary is pinned by its generation, so its text changes with the next one.
+daemon_help() {
+  [ -x "$DAEMON" ] || die "the daemon is not at $DAEMON (SPROUTD_DAEMON=PATH names it)"
+  out=$("$DAEMON" "$@") || { code=$?; printf '%s\n' "$out"; return "$code"; }
+  printf '%s\n' "$out" | sed "s/'sproutboat build --target sproutd'); sproutd serve never compiles\./'sproutd build'). sproutd serve compiles a project first when its source changed./"
+}
+
 main() {
   [ $# -gt 0 ] || { [ -x "$DAEMON" ] || die "the daemon is not at $DAEMON"; exec "$DAEMON"; }
   case $1 in
     --version | -V | version) printf 'sproutd %s\n' "$(release_version)" ;;
+    -h | --help) daemon_help "$@" ;;
     serve) shift; cmd_serve "$@" ;;
     build) shift; cmd_build "$@" ;;
     *)
