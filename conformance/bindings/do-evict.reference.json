@@ -1,0 +1,24 @@
+{
+  "reference": "written from Cloudflare's documentation (fetched 2026-11-13), not run on workerd: its local timeouts (10 s, 70 to 140 s) cannot be shortened; see the header of do-evict.js",
+  "compatibilityDate": "2026-11-21",
+  "cases": {
+    "evictMem": "array:[1,2,1]",
+    "evictCtor": "array:[1,2]",
+    "evictStorage": "string:\"kept\"",
+    "evictSql": "array:[[\"row1\"],0]",
+    "evictBusy": "array:[1,2]",
+    "evictWaitUntil": "array:[2,\"done\",0]",
+    "evictTimerPin": "array:[2,1]",
+    "evictBcw": "number:2",
+    "evictBcwThrow": "array:[\"failed\",2]",
+    "evictTxn": "array:[1,1]",
+    "evictZombie": "array:[\"rejected:true\",null]",
+    "evictAbort": "array:[\"threw\",0,\"a\",[\"a\"]]",
+    "evictAlarm": "array:[0,1,true,0]",
+    "evictAlarmRetry": "array:[0,1,2]",
+    "evictManyAlarms": "array:[40,true]",
+    "capWait": "boolean:true",
+    "capOverloaded": "array:[\"overloaded\",true]",
+    "queueLimit": "array:[true,true]"
+  }
+}

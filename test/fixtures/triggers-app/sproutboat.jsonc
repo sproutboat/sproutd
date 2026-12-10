@@ -1,0 +1,11 @@
+{
+  // B22 smoke app (test/b22-smoke.ts): a cron, a queue consumer and a Durable Object alarm,
+  // each recording its last run in KV.
+  "name": "triggers",
+  "main": "src/index.js",
+  "compatibility_date": "2026-10-29",
+  "kv_namespaces": ["LOG"],
+  "queues": ["Q"],
+  "durable_objects": { "OBJ": "Ticker" },
+  "triggers": { "crons": ["* * * * *"] }
+}

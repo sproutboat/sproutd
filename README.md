@@ -1,0 +1,251 @@
+# sproutd
+
+sproutd runs Cloudflare Workers-style JavaScript apps from a `wrangler.jsonc` on one Linux
+server. It compiles each app ahead of time to native code, so many apps fit in little
+memory.
+
+> **`sproutd serve` is not a sandbox for untrusted code.** It runs in open mode: each app
+> runs as your user, limited by rlimits only. There is no file fence and no per-app user,
+> and an app can open its own sockets and go around the egress rules (`egress-deny`
+> included). Serve only code you trust, or run sproutd inside a VM or container of its own.
+> See [Security](#security).
+
+- **Compiled ahead of time.** Porffor, a JavaScript-to-C compiler, turns each app into a
+  native module. There is no interpreter and no JIT at run time.
+- **One process per app.** Apps share a pre-loaded runtime, and each runs in its own
+  process. An idle app stops and wakes on its next request in a few milliseconds.
+- **Low memory per app.** About 12.6 MiB for one app, against workerd's 57.5 MiB. A stopped app
+  uses almost no memory.
+
+## Install
+
+On Linux x86-64 with glibc (sproutd and the Bun it compiles with are glibc programs: Alpine and
+other musl systems, and NixOS without nix-ld, are not supported), with `curl`, `tar` and `unzip`
+(`unzip` is not needed with `--no-bun`):
+
+```
+curl -fsSL https://sproutboat.com/sproutd/install.sh | sh
+```
+
+The script ([scripts/install.sh](scripts/install.sh)) downloads the daemon and the compile kit
+from the GitHub release and checks both against the release's SHA-256 files. The installer
+brings its own Bun for compiling: it downloads Bun 1.4.5 from Bun's GitHub release and checks it
+against a pinned SHA-256. It installs everything under `~/.local` (`--prefix DIR` for another
+place), with no sudo. `sproutd` goes to `~/.local/bin`; the daemon, the compile kit and Bun go
+to `~/.local/share/sproutd/current`, and Bun is not put on your `PATH`. With `--no-bun` the
+install is serve-only: it serves apps compiled elsewhere and compiles nothing. Serve a Wrangler
+project (a `wrangler.jsonc` and its source):
+
+```
+sproutd serve ./hello
+curl http://hello.localhost:8787/
+```
+
+`sproutd` compiles the project first, with its own Bun (the first compile also downloads Zig).
+A later start with unchanged source compiles nothing. `--use-system-bun` compiles with the
+`bun` on your `PATH` instead (1.4.5 or later).
+
+To install by hand instead, take `sproutd-VERSION-linux-x64.tar.gz`, the kit
+`sproutd-kit-VERSION.tar.gz` and their `.sha256` files from the
+[releases page](https://github.com/sproutboat/sproutd/releases), then check and unpack them:
+
+```
+sha256sum -c sproutd-VERSION-linux-x64.tar.gz.sha256 sproutd-kit-VERSION.tar.gz.sha256
+tar -xzf sproutd-VERSION-linux-x64.tar.gz
+tar -xzf sproutd-kit-VERSION.tar.gz
+sproutd-VERSION-linux-x64/bin/sproutd serve --use-system-bun ./hello
+```
+
+`bin/sproutd` finds the daemon beside it and the kit in `sproutd-kit-VERSION` next to the
+daemon's directory. A hand install has no Bun of its own, so it compiles with
+`--use-system-bun` (Bun 1.4.5 or later on `PATH`).
+
+[RELEASING.md](RELEASING.md) shows how to verify a release's provenance.
+
+## Quickstart
+
+A Worker that counts its visits in KV:
+
+```
+mkdir -p visits/src
+cat > visits/wrangler.jsonc <<'EOF'
+{
+  "name": "visits",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "kv_namespaces": [{ "binding": "KV", "id": "visits" }]
+}
+EOF
+cat > visits/src/index.js <<'EOF'
+export default {
+  async fetch(request, env) {
+    const n = Number((await env.KV.get("count")) ?? 0) + 1;
+    await env.KV.put("count", String(n));
+    return new Response(`Visit ${n}\n`);
+  },
+};
+EOF
+sproutd serve ./visits
+```
+
+In another terminal:
+
+```
+curl http://visits.localhost:8787/    # Visit 1
+curl http://visits.localhost:8787/    # Visit 2
+```
+
+`sproutd serve` takes a project (its directory or its `wrangler.jsonc` / `wrangler.json`;
+`wrangler.toml` is not read), a folder of projects, or apps compiled already. It compiles each project
+whose source changed into `PROJECT/.sproutboat/build/sproutd/` (builds are also kept by
+source hash in `~/.cache/sproutd/apps/`, so a restart with unchanged source starts at once),
+then serves. It listens on `127.0.0.1:8787` by default. State (KV, D1, R2, Durable Objects)
+lives in `PROJECT/.wrangler/state/sproutd/`, and secrets come from `.dev.vars` and
+`secrets.env` beside the wrangler file.
+
+```
+sproutd serve ./apps                         # a folder of projects: each one that changed is compiled, all are served
+sproutd serve --watch ./visits               # also recompile on save; a failed compile keeps the last build serving
+sproutd build ./visits --out ./release/visits   # compile only, for CI
+sproutd serve ./release                      # apps compiled already: served as they are, nothing compiled
+```
+
+A compile error prints the kit's reason (with the file and line when the compiler gives one)
+and a link to [COMPATIBILITY.md](COMPATIBILITY.md), and exits non-zero.
+
+The folders are watched: a new module hot-deploys. The new version takes over
+between requests, and a module that fails to load leaves the old one serving. A small
+operator API on a local socket gives status, apps, logs, tail and reload:
+
+```
+sproutd status
+sproutd list
+sproutd logs <id>
+sproutd tail <id>
+```
+
+`sproutd serve -h` lists every option and every wrangler field it reads. Full details are in
+[docs/operations.md](docs/operations.md), section 6.
+
+## How it works
+
+```
+             HTTP
+               │
+       ┌───────▼────────┐
+       │    frontend    │  routes by hostname, queues requests
+       └───────┬────────┘
+               │ asks for workers
+       ┌───────▼────────┐
+       │  fork server   │  holds the pre-loaded runtime, never runs app code
+       └──┬─────┬─────┬─┘
+          │fork │fork │fork      each worker: its own process, loads its app's
+       ┌──▼─┐ ┌─▼──┐ ┌▼───┐      compiled module (module.so)
+       │app │ │app │ │app │
+       └────┘ └────┘ └────┘
+```
+
+Workers fork from a process that already has the runtime loaded, so the runtime's memory is
+shared between all apps. Each app pays only for the memory it changes. A worker handles up
+to 8 requests at once. While one waits on `fetch()` or a timer, the others keep running.
+
+## Supported features and gaps
+
+sproutd runs Workers-style apps: `fetch`, `Request` and `Response`, `Headers`, streams,
+WebSockets, KV, D1, R2, Durable Objects, queues, cron, `waitUntil`, static assets (partly, with `--experimental`) and a
+working `crypto.subtle`. It passes 34 of 41 Cloudflare examples (33 with strict rules).
+
+Gaps today:
+
+- **No `eval` or `new Function`.** Ahead-of-time native code has no interpreter. A computed
+  `import()` resolves only `cloudflare:workers` and `cloudflare:sockets`; a computed `require()`
+  fails the request. Literal `import()` and `require()` are bundled and work.
+- **ES module entries only.** An entry that only sets `module.exports` is refused at build.
+- **No WebAssembly yet.**
+- **Partial `nodejs_compat`.** A subset of Node modules works (`node:path`, `url`,
+  `querystring`, and more). `cloudflare:node` is missing.
+- **CPU-heavy code is 2 to 6.5 times slower than V8.** sproutd targets many small,
+  mostly idle apps; hot loops run slower.
+- **Compiling costs time and memory.** Each app needs a compile of seconds to a minute, and
+  up to about 1.2 GB of RAM. workerd needs no build step.
+- **`Error.stack` has no frames.**
+
+The full table is in [COMPATIBILITY.md](COMPATIBILITY.md).
+
+### Limits
+
+- **Linux x86-64 only.** The released daemon is x86-64; aarch64 is built in CI but not
+  released yet.
+- **About 1 MiB of static data per app.** Data compiled into a module (large tables, inlined
+  assets) has a 1 MiB region; an app over it is refused at compile with
+  `static data exceeds module ABI region`.
+
+### Known issues
+
+- **Unknown keys in a Wrangler file are refused.** Wrangler only warns about a key it does not
+  know; sproutd refuses it at compile (exit status 2), and `sproutd serve` skips such an app
+  with one `unknown field` line in its log. Workaround: remove the key.
+
+## Memory and speed
+
+Measured on one Linux server (2 vCPU), capped at 1.5 GiB, against workerd `1.20261201.1`:
+
+| | sproutd | workerd |
+|---|---|---|
+| 1 app | 12.6 MiB | 57.5 MiB |
+| 100 apps | 139 MiB | 249 MiB |
+| apps awake in 1.5 GiB | 1,000 | out of memory at 600 |
+| 1,000 apps deployed, all idle and reaped | 16.7 MiB | n/a |
+| cold start (first request to a stopped app) | 10.5 to 11.5 ms; 2.5 ms to wake a reaped app | 20 to 22 ms per new Worker at start; 2.4 ms to load one |
+
+A density run on one host fit 950 apps in 1,536 MiB at about 1,232 MiB, about 1.3 MiB per
+app.
+
+The density run and most high-count rows are single trials on one host. A second-host run
+has not happened yet.
+
+sproutd is behind workerd on CPU-heavy code, compatibility breadth, supported platforms and
+maturity (a young repo on an alpha compiler). It is ahead on apps per server, idle cost,
+per-app limits, isolation between apps and hot deploys. The compatibility table is in
+[COMPATIBILITY.md](COMPATIBILITY.md).
+
+## Building from source
+
+The daemon runs only on Linux x86-64. The build cross-compiles on macOS or Linux:
+
+```
+bun build/build.ts out/gen
+```
+
+This builds the daemon (`native-host`) and the shared runtime into
+`out/gen/generation/native-host/` from pinned inputs: Zig, BearSSL, SQLite and the patched
+Porffor alpha 26 tree. It checks the result against known hashes.
+
+The build needs the patched Porffor tarball, which comes from the public
+`sproutboat/packages` repo. Exact steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Security
+
+Open mode runs apps you trust. Each app is native code that runs as your user, and the
+limits that confine a worker are rlimits (memory, CPU, file descriptors). There is no
+separate user and no kernel sandbox, and no file fence (every app can read your files, the state
+directory and the other apps' data and secrets) and no per-app user. Apps are not stopped
+from opening their own sockets, so a hostile app can go around the egress rules, including
+`egress-deny`. Read [SECURITY.md](SECURITY.md) before you serve code you do not trust.
+If you cannot trust the code, run sproutd inside a VM or container of its own.
+
+## Repository
+
+| Path | What's there |
+|---|---|
+| `src/` | The daemon |
+| `build/` | Building the runtime and compiling app modules |
+| `test/` | Smoke tests, security proofs and benchmarks (run on Linux) |
+| `docs/` | operations, bindings, websockets |
+| `conformance/` | JavaScript conformance cases compared with workerd |
+| `inputs/`, `vendor/` | Pinned inputs, with origins in `inputs/PROVENANCE.md` |
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). sproutd is licensed under Apache-2.0. See
+[LICENSE](LICENSE).

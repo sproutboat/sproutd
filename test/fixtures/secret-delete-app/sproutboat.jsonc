@@ -1,0 +1,8 @@
+{
+  // test/secret-delete-smoke.ts: reads two bound secrets with no try/catch, the way an app does. One is then deleted: the app has to answer without it
+  // (undefined, as on Workers) and the host has to keep the deploy that deleted it.
+  "name": "secret-delete-smoke",
+  "main": "src/index.js",
+  "compatibility_date": "2026-10-29",
+  "secrets": ["KEEP", "GONE"],
+}

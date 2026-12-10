@@ -1,0 +1,383 @@
+import {
+  copyFileSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
+import { gunzipSync } from "node:zlib";
+import {
+  allSimpleNames,
+  at,
+  declarations,
+  definesJsvalFunction,
+  findFunction,
+  firstLine,
+  mentionsAny,
+  mentionsAnyByRegex,
+  splitLines,
+} from "./c-text";
+import {
+  FUNCTION_RECORDS_BASE,
+  IMAGE_ORIGIN,
+  appOwnsGlobal,
+  appUnitFile,
+  commonNameEnd,
+  readJson,
+  type DynamicMeta,
+} from "./common-identity";
+import { pythonJson, type PythonJsonValue } from "./python-json";
+
+export interface PackOptions {
+  frozen: string;
+  /** A scan's output directory (`results.json` and its `app-N` trees). */
+  scanDir: string;
+  /** A directory that does not exist yet. */
+  outDir: string;
+  /** Also copy the generation's runtime next to the modules (`a`, `b`, `native-host`, `streams-expected.json`); the link needs only its manifest. */
+  full: boolean;
+  /** Keep the modules an earlier, interrupted run finished. */
+  resume: boolean;
+}
+
+interface Row {
+  id: number;
+  status: string;
+}
+
+const HOOKS = ["porf_invoke", "porf_coro_dispatch", "porf_coro_frame_bytes"];
+const ROOT_FUNCTIONS = ["porf_gc_mark_global_roots", "porf_gc_mark_global_raw_roots"];
+const TABLES: [string, string][] = [
+  ["porf_fnflags", "u8"],
+  ["porf_fnneeds_coro", "u8"],
+  ["porf_fnlen", "u16"],
+  ["porf_fnname", "u32"],
+];
+const OCTAL = Array.from({ length: 256 }, (_, byte) => `\\${byte.toString(8).padStart(3, "0")}`);
+
+interface InvokeTables {
+  slot: string[];
+  fn: string[];
+  signature: string[];
+}
+
+/** Alpha 24 turned `porf_invoke` into three tables (slot, function, shape); null when the tree has the older one-case-per-function form. */
+function invokeTables(main: string): InvokeTables | null {
+  const found: Partial<InvokeTables> = {};
+  for (const name of ["slot", "fn", "signature"] as const) {
+    const match = new RegExp(
+      `^(?:static )?(?:const )?[\\w*]+(?: const)? porf_invoke_${name === "signature" ? "shape" : name}\\[\\] = \\{ ([^\\n]*) \\};$`,
+      "m",
+    ).exec(main);
+    if (!match) {
+      if (Object.keys(found).length > 0)
+        throw new Error(`porf_invoke_${name === "signature" ? "shape" : name} is missing`);
+      return null;
+    }
+    found[name] = (match[1] ?? "").split(",").map((entry) => entry.trim());
+  }
+  return { slot: found.slot ?? [], fn: found.fn ?? [], signature: found.signature ?? [] };
+}
+
+function check(condition: boolean, message: string): void {
+  if (!condition) throw new Error(message);
+}
+
+function unpacked(path: string): Buffer {
+  return existsSync(path) ? readFileSync(path) : gunzipSync(readFileSync(`${path}.gz`));
+}
+
+function unitConst(name: string): string {
+  return /^[0-9]/.test(name) ? `_${name}` : name;
+}
+
+/** The elements [commonCount, count) of a generated `... = { a, b, ... };` table line; never empty. */
+function tailInitializer(line: string, commonCount: number, count: number, dummy: string): string {
+  const items = line
+    .slice(line.indexOf("{") + 1, line.lastIndexOf("}"))
+    .split(",")
+    .map((item) => item.trim());
+  check(items.length === count, `a table has ${items.length} entries, not ${count}`);
+  const tail = items.slice(commonCount);
+  return `{ ${(tail.length > 0 ? tail : [dummy]).join(", ")} }`;
+}
+
+interface ConstantLines {
+  arrays: Map<string, string>;
+  words: Map<string, string>;
+}
+
+/** The first `const TYPE NAME[] = ...` (array) and `const u32 NAME = ...` lines of the generated entry, by name. */
+function constantLines(main: string): ConstantLines {
+  const arrays = new Map<string, string>();
+  const words = new Map<string, string>();
+  for (const match of main.matchAll(/^const (\w+) (\w+)(\[\])? = [^\n]+/gm)) {
+    const name = match[2] ?? "";
+    if (match[3]) {
+      if (!arrays.has(name)) arrays.set(name, match[0]);
+    } else if (match[1] === "u32" && !words.has(name)) words.set(name, match[0]);
+  }
+  return { arrays, words };
+}
+
+function octalSegment(blob: Uint8Array): string {
+  return Array.from(blob, (byte) => at(OCTAL, byte)).join("");
+}
+
+function rtrimZeros(bytes: Uint8Array): Uint8Array {
+  let end = bytes.length;
+  while (end > 0 && bytes[end - 1] === 0) end--;
+  return bytes.subarray(0, end);
+}
+
+interface CallingConvention {
+  prefix: string;
+  thunkParameters: string;
+  pattern: string;
+}
+
+/** What the generation's compiler decided for js functions and thunks: how many argument registers a thunk takes, and the PORF_CC prefix. */
+function callingConvention(frozen: string): CallingConvention {
+  const render = readFileSync(join(frozen, "compiler/compiler/render.js"), "utf8");
+  let registers = 4;
+  if (render.includes("const DYN_REGS =")) {
+    const found = /const DYN_REGS = (\d+);/.exec(render)?.[1];
+    if (found === undefined) throw new Error("render.js has a DYN_REGS that is not a number");
+    registers = Number(found);
+  }
+  return {
+    prefix: render.includes("#define PORF_CC") ? "PORF_CC " : "",
+    thunkParameters: ["u64", "jsval", ...Array.from({ length: registers }, () => "jsval")].join(","),
+    pattern: "(?:PORF_CC )?",
+  };
+}
+
+/**
+ * Pack each admitted app into its module source (`app-N/c/app-module.c`: the app's functions, thunks, globals, roots and static ranges
+ * behind `sprout_app_v1`) against the frozen runtime, without rebuilding the runtime. Returns `outDir`.
+ */
+export function packAdmitted(options: PackOptions): string {
+  const { frozen, scanDir } = options;
+  const convention = callingConvention(frozen);
+  const abi = readJson<{ abi: string }>(join(frozen, "manifest.json")).abi;
+  const results = readJson<{ results: (Row & Record<string, PythonJsonValue>)[] }>(
+    join(scanDir, "results.json"),
+  ).results;
+  const rows = results.filter((row) => row.status === "admitted");
+  if (rows.length === 0) throw new Error("no admitted app to pack");
+  mkdirSync(options.outDir);
+  const outDir = realpathSync(options.outDir);
+  rows.forEach((row, index) => symlinkSync(join(scanDir, `app-${row.id}`), join(outDir, `app-${index}`), "dir"));
+  const metas = rows.map((_, index) => readJson<DynamicMeta>(join(outDir, `app-${index}`, "metadata.json")));
+  const first = at(metas, 0);
+  const commonCount = first.fnBase[first.appUnit] ?? 0;
+  const commonDataEnd = first.dbase[first.appUnit] ?? 0;
+  const firstImage = readFileSync(join(outDir, "app-0/metadata.json.bin"));
+  const nameEnd = commonNameEnd(firstImage, first, commonCount);
+
+  const abiHeader = `#pragma once
+#include "porf.h"
+typedef ${convention.prefix}jsval (*SproutThunk)(${convention.thunkParameters});
+/* The runtime's merged thunk table: the common prefix, then the registered app's tail. */
+extern SproutThunk const* porf_thk;
+typedef struct {
+ unsigned version,size,count; const char* hash;
+ /* The five tables hold only the app's tail: entries [common_count, count). */
+ const u8 *flags,*needs; const u16* lengths; const u32* names; SproutThunk const* thunks;
+ jsval (*invoke)(u32,jsval,u32,jsval,jsval,i32,jsbits*);
+ jsval (*coro_dispatch)(porf_coro_call*); u32 (*frame_bytes)(u32);
+ void (*roots)(void); void (*raw_roots)(void); void (*install)(void);
+} SproutAppV1;
+`;
+  const abiHeaderPath = join(outDir, "sprout-app-abi.h");
+  writeFileSync(abiHeaderPath, abiHeader);
+  const main0 = readFileSync(join(outDir, "app-0/c/porf__main.c"), "utf8");
+  check(
+    first.globals.some((global) => appOwnsGlobal(first, commonCount, global.name)),
+    "the first app has no globals of its own",
+  );
+  const base = invokeTables(main0);
+  const thunkParameters = convention.thunkParameters;
+  const initializerPattern = new RegExp(
+    `^(?:PORF_ONCE )?${convention.pattern}void (p_\\w+__23mod_\\w+)\\(void\\) \\{`,
+    "m",
+  );
+  const sourceAnchor = "static const u8 porf_data[]";
+
+  const packOne = (index: number): void => {
+    const meta = at(metas, index);
+    const src = join(outDir, `app-${index}`);
+    if (options.resume && existsSync(join(src, "c/app-module.c"))) {
+      copyFileSync(abiHeaderPath, join(src, "c/sprout-app-abi.h"));
+      return;
+    }
+    const main = unpacked(join(src, "c/porf__main.c")).toString("utf8");
+    const names = new Set(
+      meta.globals.filter((global) => appOwnsGlobal(meta, commonCount, global.name)).map((global) => global.name),
+    );
+    const appUnits = Object.entries(meta.fnBase)
+      .filter(([, unitBase]) => unitBase >= commonCount)
+      .map(([unit]) => unit);
+    const functionCount = meta.funcs.length;
+    const parts: string[] = ['#include "sprout-app-abi.h"\nextern jsval porf_promise_settled(jsval,i32);\n'];
+    const dataAt = main.indexOf(sourceAnchor);
+    check(dataAt >= 0, "the entry has no porf_data");
+    parts.push(main.slice(0, dataAt).split('#include "porf.h"\n').join(""));
+    const decls = declarations(main);
+    const declared = new Set<string>();
+    for (const line of decls) {
+      const name = /^\w+ (\w+)/.exec(line)?.[1] ?? "";
+      declared.add(name);
+      parts.push(`${names.has(name) ? line : `extern ${(line.split(" = ")[0] ?? "").replace(/;+$/, "")};`}\n`);
+    }
+    for (const name of names) check(declared.has(name), `no declaration for ${name}`);
+    const constants = constantLines(main);
+    for (const [name] of TABLES) {
+      const line = constants.arrays.get(name);
+      check(line !== undefined, `no table ${name}`);
+      const type = /^const (\w+) /.exec(line ?? "")?.[1];
+      parts.push(
+        `static const ${type} app_tail_${name.slice(5)}[] = ${tailInitializer(line ?? "", commonCount, functionCount, "0")};\n`,
+      );
+    }
+    for (const unit of appUnits) {
+      for (const kind of ["fnbase", "dbase", "zbase"]) {
+        const line = constants.words.get(`porf_${kind}_${unitConst(unit)}`);
+        check(line !== undefined, `no constant porf_${kind}_${unit}`);
+        parts.push(`${line}\n`);
+      }
+    }
+    const simpleNames = allSimpleNames(names);
+    const owned = (line: string): boolean => (simpleNames ? mentionsAny(line, names) : mentionsAnyByRegex(line, names));
+    for (const name of ROOT_FUNCTIONS) {
+      const lines = splitLines(findFunction(main, name).text);
+      parts.push(`${lines[0]}\n${lines.slice(1, -1).filter(owned).join("\n")}\n}\n`);
+    }
+    for (let j = commonCount; j < functionCount; j++) {
+      const name = `porf_thk_${j}`;
+      if (definesJsvalFunction(main, name)) parts.push(`${findFunction(main, name).text}\n`);
+    }
+    const table = firstLine(main, new RegExp(`^${convention.pattern}jsval \\(\\*const porf_thk\\[[^\\n]+`, "m"));
+    const thunks = tailInitializer(table, commonCount, functionCount, "porf_thk_bad");
+    for (const entry of thunks.slice(2, -2).split(", ")) {
+      check(
+        entry === "porf_thk_slow" || entry === "porf_thk_bad" || Number(entry.slice("porf_thk_".length)) >= commonCount,
+        `thunk ${entry} belongs to the common code`,
+      );
+    }
+    parts.push(
+      `extern ${convention.prefix}jsval porf_thk_slow(${thunkParameters});\nextern ${convention.prefix}jsval porf_thk_bad(${thunkParameters});\n`,
+    );
+    parts.push(`static SproutThunk const app_tail_thunks[] = ${thunks};\n`);
+    for (const name of HOOKS) {
+      const body = findFunction(main, name).text;
+      const tables = name === "porf_invoke" ? invokeTables(main) : null;
+      if (tables === null) {
+        parts.push(
+          `${body.replace(/^ {4}case (\d+):[^\n]*\n/gm, (whole, number: string) => (Number(number) < commonCount ? "" : whole))}\n`,
+        );
+        continue;
+      }
+      const { slot, fn, signature } = tables;
+      check(slot.length === functionCount, `${slot.length} invoke slots for ${functionCount} functions`);
+      const commonSlots = Math.max(0, ...slot.slice(0, commonCount).map(Number));
+      check(
+        slot.slice(commonCount).every((entry) => Number(entry) === 0 || Number(entry) > commonSlots),
+        "an app function uses a common invoke slot",
+      );
+      const sameCommonPart = (left: string[], right: string[]): boolean =>
+        left.slice(0, commonSlots + 1).join() === right.slice(0, commonSlots + 1).join();
+      check(
+        base === null ||
+          (slot.slice(0, commonCount).join() === base.slot.slice(0, commonCount).join() &&
+            sameCommonPart(fn, base.fn) &&
+            sameCommonPart(signature, base.signature)),
+        "the invoke tables of the common part differ from the runtime's",
+      );
+      const fnTail = ["0"];
+      const signatureTail = ["0"];
+      const slotTail: string[] = [];
+      const remap = new Map<number, number>();
+      for (const entry of slot.slice(commonCount)) {
+        const number = Number(entry);
+        if (number !== 0 && !remap.has(number)) {
+          remap.set(number, fnTail.length);
+          fnTail.push(at(fn, number));
+          signatureTail.push(at(signature, number));
+        }
+        slotTail.push(String(remap.get(number) ?? 0));
+      }
+      parts.push(
+        `static const u16 app_invoke_slot[] = { ${slotTail.join(", ") || "0"} };\nstatic void* const app_invoke_fn[] = { ${fnTail.join(", ")} };\nstatic const u16 app_invoke_shape[] = { ${signatureTail.join(", ")} };\n`,
+      );
+      const renamed = body
+        .split("porf_invoke_slot[idx]")
+        .join(`app_invoke_slot[idx - ${commonCount}u]`)
+        .split("porf_invoke_fn[slot]")
+        .join("app_invoke_fn[slot]")
+        .split("porf_invoke_shape[slot]")
+        .join("app_invoke_shape[slot]");
+      parts.push(`${renamed}\n`);
+    }
+    const image = unpacked(join(src, "metadata.json.bin"));
+    const ranges: [number, number][] = [
+      [commonDataEnd, FUNCTION_RECORDS_BASE],
+      [FUNCTION_RECORDS_BASE + commonCount * 8, FUNCTION_RECORDS_BASE + functionCount * 8],
+      [nameEnd, meta.imageEnd],
+    ];
+    const segments: string[] = [];
+    const install: string[] = [];
+    ranges.forEach(([low, high], n) => {
+      const blob = rtrimZeros(image.subarray(low - IMAGE_ORIGIN, high - IMAGE_ORIGIN));
+      segments.push(`static const unsigned char segment${n}[] = "${octalSegment(blob)}";\n`);
+      install.push(`memcpy(MEM+${low},segment${n},${blob.length});`);
+    });
+    const initializer = initializerPattern.exec(readFileSync(appUnitFile(join(src, "c")), "utf8"))?.[1];
+    check(initializer !== undefined, "the app unit has no module initializer");
+    const tailText = `static void install(void){${install.join("")}${initializer}();}\n__attribute__((visibility("default"))) const SproutAppV1* sprout_app_v1(void) {static const SproutAppV1 app={1,sizeof(app),${functionCount},"${abi}",app_tail_fnflags,app_tail_fnneeds_coro,app_tail_fnlen,app_tail_fnname,app_tail_thunks,porf_invoke,porf_coro_dispatch,porf_coro_frame_bytes,porf_gc_mark_global_roots,porf_gc_mark_global_raw_roots,install};return &app;}\n`;
+    const renamedNames = new Set([
+      ...HOOKS,
+      ...ROOT_FUNCTIONS,
+      ...TABLES.map(([name]) => name),
+      ...Array.from({ length: functionCount - commonCount }, (_, offset) => `porf_thk_${commonCount + offset}`),
+    ]);
+    const prefixed = (text: string): string =>
+      text.replace(/\w+/g, (word) => (renamedNames.has(word) ? `app_${word}` : word));
+    const modulePath = join(src, "c/app-module.c");
+    writeFileSync(`${modulePath}.tmp`, prefixed(parts.join("")) + segments.join("") + prefixed(tailText));
+    renameSync(`${modulePath}.tmp`, modulePath);
+    copyFileSync(abiHeaderPath, join(src, "c/sprout-app-abi.h"));
+  };
+  for (let index = 0; index < metas.length; index++) packOne(index);
+
+  const manifest = readJson<Record<string, PythonJsonValue>>(join(frozen, "manifest.json"));
+  if (options.full) {
+    for (const name of ["a", "b"]) cpSync(join(frozen, name), join(outDir, name), { recursive: true });
+    copyFileSync(join(frozen, "streams-expected.json"), join(outDir, "streams-expected.json"));
+    copyFileSync(join(scanDir, "workloads.json"), join(outDir, "workloads.json"));
+    cpSync(join(frozen, "native-host"), join(outDir, "native-host"), {
+      recursive: true,
+      filter: (source) => !/(^|\/)(app-[^/]*\.so|app-build-manifest\.json)$/.test(source),
+    });
+    rmSync(join(outDir, "native-host/host.o"), { force: true });
+  } else {
+    mkdirSync(join(outDir, "native-host"));
+    copyFileSync(join(frozen, "native-host/manifest.json"), join(outDir, "native-host/manifest.json"));
+  }
+  const full = {
+    ...manifest,
+    appFunctionCounts: metas.map((meta) => meta.funcs.length - commonCount),
+    programs: rows,
+    frozenBuild: frozen,
+    scope:
+      "25 admitted workload programs in five families; frozen runtime unchanged; new frontend failure containment. No OS sandbox.",
+  };
+  writeFileSync(join(outDir, "manifest.json"), pythonJson(full, 2));
+  return outDir;
+}

@@ -1,0 +1,6 @@
+{
+  "name": "ws-hib-evict-app",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-21",
+  "durable_objects": { "ROOM": "Room" }
+}

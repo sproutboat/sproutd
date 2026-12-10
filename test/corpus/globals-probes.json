@@ -1,0 +1,13 @@
+[
+  {"id":21000,"family":"global-performance","body":"const t = performance.now(); return new Response(String(performance.now() - t >= 0));"},
+  {"id":21001,"family":"global-this-performance","body":"return new Response(String(globalThis.performance.now() >= 0));"},
+  {"id":21002,"family":"global-process","body":"return new Response(String(process.env.NODE_ENV) + process.platform + process.version);"},
+  {"id":21003,"family":"global-buffer","body":"return new Response(Buffer.from('abc').toString('base64'));"},
+  {"id":21004,"family":"global-set-immediate","body":"const h = setImmediate(() => {}); clearImmediate(h); return new Response(typeof h);"},
+  {"id":21005,"family":"global-clear-immediate","body":"return new Response(typeof clearImmediate);"},
+  {"id":21006,"family":"global-message-event","body":"return new Response(typeof MessageEvent);"},
+  {"id":21007,"family":"global-performance-observer","body":"return new Response(typeof PerformanceObserver);"},
+  {"id":21008,"family":"global-message-channel","body":"return new Response(typeof MessageChannel);"},
+  {"id":21009,"family":"global-set-immediate-has-ref","body":"const h = setImmediate(() => {}); return new Response(String(h.hasRef()));"},
+  {"id":21010,"family":"global-process-chdir","body":"process.chdir('/tmp'); return new Response(process.cwd());"}
+]

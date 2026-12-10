@@ -1,0 +1,8 @@
+{
+  "about": "Known differences between the standalone executable and sproutd on the conformance apps (test/parity-gate.ts; the archived Porffor upgrade notes, \"The runtime parity gate\"). Every entry needs a reason and the issue that tracks it (repo#N), and is reviewed like code. An entry whose answers are equal again is stale and fails the gate: delete it when the issue is fixed. Do not add an entry to make a requalification pass without an issue.",
+  "clockKeys": [
+    "oldestMessageTimestamp"
+  ],
+  "unsupported": {},
+  "cases": {}
+}

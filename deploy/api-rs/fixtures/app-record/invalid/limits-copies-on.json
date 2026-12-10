@@ -1,0 +1,32 @@
+{
+  "record": {
+    "schema": 1,
+    "app_id": "blog_8a2621b70c5a",
+    "owner": "acct_7f3a",
+    "project": "blog",
+    "record_generation": 17,
+    "active": true,
+    "runtime_generation": null,
+    "module": {
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "vid": "aaaaaaaaaaaaaaaa",
+      "ref": null
+    },
+    "hosts": [],
+    "bindings": [],
+    "services": {},
+    "crons": [],
+    "queue_consumers": [],
+    "limits": {
+      "copies": 1
+    },
+    "secrets": null,
+    "egress_policy_ref": null,
+    "placement": {
+      "host_id": "app-01",
+      "generation": 3,
+      "region": "fsn1"
+    }
+  },
+  "path": "limits.copies"
+}

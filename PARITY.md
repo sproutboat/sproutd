@@ -1,0 +1,68 @@
+# Parity with workerd
+
+The goal: an app that runs on workerd runs on sproutd and behaves the same, and sproutd
+is better where its design allows. This file is the scorecard. Every gap has a tracker
+item (issue #1); every "done" links to evidence.
+
+For the plain statement of what works, what does not, and the measured scores, see
+[COMPATIBILITY.md](COMPATIBILITY.md). This file keeps the historical measurements and the
+open gaps; where the two differ, COMPATIBILITY.md is the current one.
+
+## Where sproutd should be better
+
+| | workerd | sproutd today | Target |
+|---|---|---|---|
+| Idle memory per app | ~2 MiB, every app loaded | ~1.2 MiB loaded, ~0 when shut down | keep ≥2× better (A7) |
+| Apps per small server | ran out of memory at 1,000 in 1.5 GiB | 1,000 active in 1.5 GiB, 45 MiB under the cap at idle (runtime 0.21.1, Porffor Alpha 19: the B18 Alpha 19 run, 2026-10-21); on 2026-10-24 that no longer holds: runtime 0.28.0 and 0.30.0 generations idle at 1,507 and 1,522 to 1,527 MiB, and every 1,000-app trial is OOM-killed at the cap, the same Alpha 19 payload included (anon, not page cache: [`docs/bindings.md`](docs/bindings.md)). 1,000 apps had always run at the cap. Since 2026-10-24 the promotion gate is 950 active apps in 1.5 GiB, and runtime 0.30.0 (ea07aedb) passes it at 1,474 to 1,481 MiB peak (the 950-app density run, 2026-10-24). **Since 2026-10-25, 1,000 active apps fit again:** generation 10ba133b (runtime 0.31.0, toolchain 0.16.1, template sealed before fork) peaks at 1,343 to 1,347 MiB with 1,000 apps and 1,269 to 1,282 MiB with 950, with no memory.max events (the B22 density run, 2026-10-25; #34, #35) | keep 1,000 (✓, A7); the gate stays 950 until it is moved |
+| Tenant isolation | V8 sandbox, process cordons | open mode: one forked process per app, rlimits only (no per-app uid, cgroup, Landlock or seccomp); apps run trusted code. The sandbox is a compile-time provider seam | keep the process-per-app design, plus an independent security review |
+| Predictable latency | JIT warm-up, shared isolates | compiled ahead of time, one process per app | measure p99 under mixed load (P4) |
+| Self-hosting | workerd binary + config | one daemon + config, same apps | keep |
+
+## Where sproutd must catch up
+
+| Area | workerd | sproutd today | Item |
+|---|---|---|---|
+| Requests at once per app | many, interleaved on I/O | 8, interleaved on `fetch` and timers | B18 ✓ (bindings: B4/B5) |
+| Streaming bodies, SSE | yes | response bodies stream, chunk by chunk; request bodies are buffered by the daemon's frontend at 1 MiB. Standalone binaries stream request bodies from compatibility date 2026-10-27, with a 100 MiB cap ([`docs/bindings.md`](docs/bindings.md)) | B19 ✓ responses (requests: B19, host side open) |
+| WebSockets | yes | from compatibility date 2026-10-30 (B19, [`docs/websockets.md`](docs/websockets.md)); from 2026-11-01 also hibernation (the worker is reaped while its Durable Object sockets stay open and the app wakes for a message or close), outbound `new WebSocket(url)` and `fetch` upgrades, and client sockets in standalone binaries (the daemon's frontend proxies them) | B19 ✓ |
+| Body size | 100 MB+ | 1 MiB in for the daemon (standalone binaries stream request bodies up to 100 MiB from 2026-10-27, 413 above it by Content-Length), 32 MiB fetched; a streamed response has no cap (a buffered one: 2 MiB), and from the generation after b327ad41 it has flow control and a declared `content-length`: a 100 MiB R2 object goes through `new Response(object.body)`, Range requests read only their bytes, and transfer tickets are served, in 14 to 19 MiB of worker memory (docs/bindings.md, "Large objects and transfer tickets"; `test/r2-large-smoke.ts` on both runtimes). A 5 MiB body no longer needs hundreds of MiB to convert (runtime 0.27.1; R2 multipart 48/48 at 32 MiB per app), and on generation 8764ffd9 (2026-12-07) a 5 MiB multipart part completes at that default limit in every run, 6 MiB in 4 of 5 (at the cap), and 6.5 MiB and up are OOM-killed ([`docs/bindings.md`](docs/bindings.md)) | B19 |
+| Image resizing (`cf.image`, Cloudflare Images) | yes: a Cloudflare service, `fetch(url, { cf: { image: { ... } } })` returns the resized image | not supported: there is no image service here, and none is planned. A fetch that asks for a resize is refused with a clear error, `TypeError: fetch: cf.image (Cloudflare Image Resizing) is not supported on Sproutboat`, instead of returning the original image; this starts at compatibility date 2026-12-15, once the generation carrying it ships, and earlier dates keep ignoring the option | open, not planned |
+| Web APIs | V8 + workerd APIs | Porffor + prelude: W2 206/208 against workerd (the 2 left are workerd-side: no local cache service, Node-style timer handles) | W2 ✓ |
+| `fetch(Request)`, `new Request(req, init)` | yes | as in workerd from compatibility date 2026-10-23 (runtime 0.23.0, toolchain 0.13.0; generation 6bbce519, prelude tier: admission 1,024/0/0, A5 47 admitted, runtime smokes pass) | P1 ✓ |
+| Node APIs (`nodejs_compat`) | large subset | admitted at build, with no flag: a compatibility date gates the Node surface. `node:path`, `node:url`, `node:querystring` and `node:async_hooks` resolve at any date; from 2026-11-17 the driver shims (`node:crypto`, `node:net`, `node:tls`, `node:dns`, `node:fs`, `node:util/types`) and `cloudflare:sockets` build; from 2026-11-23 the handler's own code gets `process`, `Buffer` and `global`. `cloudflare:node` (`httpServerHandler`), Node `http` servers, `node:worker_threads`, `node:child_process` and `node:sqlite` are missing. See [COMPATIBILITY.md](COMPATIBILITY.md#nodejs_compat) | P2 |
+| HTMLRewriter, Cache API | yes | HTMLRewriter (buffered, not streamed; an unsupported pseudo-class throws a `TypeError`); Cache API partial: the key is the URL with a fixed `GET` prefix, so `cache.match()` of a POST returns the cached GET response, `Vary` is ignored and only text bodies are stored. See [COMPATIBILITY.md](COMPATIBILITY.md) | P2 |
+| WebAssembly | yes | no engine; `wasm_modules` is accepted with a warning and the binding is undefined | P2 |
+| KV, D1, R2, Durable Objects, Queues | yes | served in each app's worker from its own state directory, private per app, with a quota, `purge` and optional LTX capture ([`docs/bindings.md`](docs/bindings.md)). Against miniflare on sproutd: D1 57/64 from 2026-10-24 (was 28), 111/116 on standalone and the broker from 2026-11-03 on the suite widened to 116 cases (PRAGMA allow-list, exec error offsets, multi-statement `prepare`, REAL number binding; left: `rows_read`, one miniflare quirk), KV 49/50 from 2026-10-25 (was 0), R2 48/48 from 2026-10-26 (was 15) at the default 32 MiB memory limit, multipart with 5 MiB parts included from runtime 0.27.1, which still completes every run on generation 8764ffd9 (2026-12-07; 6 MiB 4 of 5 at the cap, 6.5 MiB and up OOM-killed). Durable Objects 93/105 from 2026-10-29 (67 from 2026-10-28, was 46; RPC on stubs, 64-hex ids, `storage.sql`), 102/105 from 2026-11-01 (WebSockets, hibernation) and 104/105 from 2026-11-04 (`alarm(alarmInfo)`, multi-statement `sql.exec()`), 255/261 standalone and 254/261 on the broker on the extended suite (left over: a Porffor function-source limit, array holes, other typed arrays, scanned-row counts; see [`docs/bindings.md`](docs/bindings.md#durable-objects-parity-2026-11-04)) plus RPC 18/18 (was 1), Queues 41/46 from 2026-10-31 on all three transports (was 17; queue names and consumer settings, dead letter queues, content types, send results, message shapes and retry delays; the other 5 follow Cloudflare's docs where miniflare differs; runtime 0.32.0, CLI v0.33.0, sproutd generation 4749f510); from 2026-11-05 (runtime 0.37.0 and wire 0.21.0) 105/112 on a wider suite on standalone and broker: v8 references, read-only messages, workerd argument checks, lost deliveries to the dead letter queue, UTF-8 deliveries over the broker ([`docs/bindings.md`](docs/bindings.md#durable-objects-and-queues-scored-2026-10-23)); no shared (account) resources yet (#17) | B4 (D1, KV, R2 ✓), B5 |
+| Service bindings, RPC | yes | between apps served by one daemon, `env.PEER.fetch()` and RPC on a `WorkerEntrypoint` from compatibility date 2026-11-18 ([`docs/bindings.md`](docs/bindings.md#service-bindings-b5)); not between hosts, RPC arguments cannot be functions or stubs, and bodies are buffered, not streamed | B5 ✓ (same host) |
+| Named entrypoints | a service binding can name an `entrypoint` (another exported class) and pass `props` | not supported: only the default export is reachable. A binding that names an `entrypoint` is refused with a clear error instead of silently reaching the default export: at build (any key besides `binding` and `service` is refused there) and by `sproutd serve` (`entrypoint` and `props` are refused). Real named entrypoints (fetch and RPC, config, runtime, edge routing, a conformance test; per-call `props` optional) come after the sproutd pool launch | open |
+| Cron, queue consumers, alarms, `waitUntil` | yes | as on workerd (runtime 0.31.0, promoted generation 10ba133b): the daemon runs `triggers.crons` at their UTC minutes (no overlap, no replay of missed minutes) and delivers queue messages and alarms when due, starting a reaped app for each; `waitUntil` work keeps the worker up to 30 s past an idle reap or a redeploy; apps with only `scheduled()` or `queue()` build. B22 smoke 18/18 and trigger smoke 20/20; alarm and consumer cases deliver in the DO and Queues suites, scores unchanged ([`docs/bindings.md`](docs/bindings.md#background-work-b22), the 2026-10-25 B22 run) | B22 ✓ |
+| Restart after a crash | yes | next request restarts it, with backoff | C1 ✓ |
+| CPU-heavy code | V8 JIT | ~5× slower (Alpha 19: +4% req/s over Alpha 18) | P4 (B9, B16, Porffor) and D-5 |
+| Hot apps | many requests per isolate | one process per app | B6 |
+| Logs, errors, tail | yes | each app's console and uncaught errors in its own log (size cap, 7-day age limit), `logs ID` for the last lines, and `tail ID` on the admin socket like `wrangler tail`: console lines, each request's method, URL, status and outcome (`ok`, `exception`, `exceededCpu`, ...), and worker crashes, live. Optional per-request log lines (`request-log on`). Console lines are not grouped per request as wrangler does: that needs the runtime to tag them ([`docs/operations.md`](docs/operations.md); logs smoke 22/22) | B21 ✓ |
+| Compatibility dates | yes | each app's `compatibility_date` is compiled in and gates runtime behaviour. A Wrangler file with a missing or older date is built at the 2026-11-22 floor (the build says so); a later date is kept. No per-flag overrides: `nodejs_compat`, `nodejs_compat_v2`, `nodejs_als` and the other Node flags are accepted and ignored. See [COMPATIBILITY.md](COMPATIBILITY.md#nodejs_compat) | B20 ✓ (dates) |
+| Versions, gradual deploy, rollback | yes | every deploy is a stored version (`STATE/ID.versions`, content-addressed; a module overwritten at its source changes nothing); `versions ID`, `rollback ID [VID]` through the blue/green path; the newest `versions-keep` (10) kept per app; versions survive restarts; gradual deploys with `split ID VID PERCENT` (random per request, `Cloudflare-Workers-Version-Key` affinity; the canary is a second worker of the app; crons, queues and alarms stay with the active version, where Cloudflare splits them too) ([`docs/operations.md`](docs/operations.md); ops smoke 29/29) | P3 ✓ |
+| Deploy time | upload, ~instant | compile 1.4 to 4 s | P3 |
+| Config reload, graceful restart | yes | SIGHUP applies the config's changes (apps, modules, hosts, limits) through the blue/green deploy path; SIGTERM drains (in-flight requests, streams and `waitUntil` finish, at most `drain-ms`); admin-deployed apps are kept in `STATE/.sproutd/apps` and come back after a restart; a restart overlapped on the same port (SO_REUSEPORT, `boot lazy`) answered 4,284 of 4,284 requests under steady traffic, a 2 s request in flight included ([`docs/operations.md`](docs/operations.md); ops smoke 15/15) | D-4 ✓ |
+
+## Gates
+
+Each gate is measured against workerd running the same code on the same host.
+
+1. **Compatibility.** Cloudflare's published examples: every one sproutd can run
+   behaves identically (today 34 of 41, 33 strict; see [COMPATIBILITY.md](COMPATIBILITY.md)).
+   A second corpus of real apps (templates, Hono apps): 8 of 26 identical today, and the
+   95% target is not yet met.
+2. **API conformance.** A differential suite of small tests per API (fetch, Request,
+   Response, Headers, URL, streams, crypto, encoding, timers, structuredClone, Cache,
+   HTMLRewriter), each run in both: a score per API, tracked over time.
+3. **Bindings.** The same binding calls against workerd/miniflare and sproutd give the
+   same results, including errors.
+4. **Performance.** I/O-bound and small requests at least as fast as workerd (today
+   +27%); p99 under mixed load no worse; CPU-heavy within 2× (today ~5×).
+5. **Density.** At least 2× workerd's apps per GiB, idle and active.
+6. **Operations.** Logs, crash restart, versions and rollback, reload without
+   dropping requests.
+7. **Security.** No cross-app access in the project's own conformance and adversarial
+   testing, and in an external review. Open mode runs trusted code; this gate is about the
+   isolation model, not the open-mode default.

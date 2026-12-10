@@ -1,0 +1,6 @@
+{
+  "name": "ws-hib-app",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "durable_objects": { "ROOM": "Room", "LAZY": "LazyRoom" }
+}

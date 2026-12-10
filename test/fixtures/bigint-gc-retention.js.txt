@@ -1,0 +1,59 @@
+// False-retention probe for the heap-BigInt root decoding.
+// Doubles in [2^51, 2^51 + 2^32) aimed across the heap stay live in locals and in a
+// Float64Array while heap BigInts and objects are churned; after each full collection
+// the live heap must stay bounded. Prints "rounds live0 liveMax churnedKiB".
+function heapRange() {
+  let base = 0;
+  let top = 0;
+  Porffor.c`
+    base = (f64)porf_heap_base;
+    top = (f64)porf_heap_top;
+  `;
+  return [base, top];
+}
+function liveAfterCollect() {
+  let live = 0;
+  Porffor.c`
+    porf_gc_collect(0);
+    live = (f64)porf_gc_live_bytes;
+  `;
+  return live;
+}
+function churn(n, seed) {
+  let crc = 0xffffffffffffffffn;
+  let keep = 0;
+  for (let i = 0; i < n; i++) {
+    crc = ((crc >> 8n) ^ (BigInt(i + seed) * 0x9e3779b97f4a7c15n)) & 0xffffffffffffffffn;
+    const o = { a: [i, i + 1], s: "x" + i };
+    keep += o.a[1] - o.a[0] + (o.s.length > 0 ? 0 : 1);
+  }
+  return Number(crc & 0xffn) + keep;
+}
+const DECOYS = 64;
+const BIAS = 2251799813685248;
+churn(2000, 0);
+const range = heapRange();
+const span = Math.max(4096, range[1] - range[0]);
+const decoys = new Float64Array(DECOYS);
+for (let j = 0; j < DECOYS; j++) decoys[j] = BIAS + range[0] + Math.floor((span * j) / DECOYS / 16) * 16;
+let d0 = decoys[0], d1 = decoys[9], d2 = decoys[17], d3 = decoys[25];
+let d4 = decoys[33], d5 = decoys[41], d6 = decoys[49], d7 = decoys[57];
+const live0 = liveAfterCollect();
+let liveMax = live0;
+let sink = 0;
+const ROUNDS = 20;
+const PER_ROUND = 20000;
+for (let r = 0; r < ROUNDS; r++) {
+  sink += churn(PER_ROUND, r * PER_ROUND);
+  const live = liveAfterCollect();
+  if (live > liveMax) liveMax = live;
+}
+// Use every decoy so the compiler keeps them live across the loop.
+let check = d0 + d1 + d2 + d3 + d4 + d5 + d6 + d7;
+for (let j = 0; j < DECOYS; j++) check += decoys[j];
+// Each round allocates at least PER_ROUND BigInts, objects, arrays and strings (>= 64 B each).
+const churnedKiB = Math.round((ROUNDS * PER_ROUND * 64) / 1024);
+console.log(ROUNDS + " " + live0 + " " + liveMax + " " + churnedKiB);
+// Bounded: aimed decoys may each pin a block and what it references, never the churn.
+if (!(check > 0) || sink < 0) throw new Error("decoys not used");
+if (liveMax > live0 + DECOYS * 2048 + 262144) throw new Error("live heap grew with in-range doubles held: " + live0 + " -> " + liveMax);

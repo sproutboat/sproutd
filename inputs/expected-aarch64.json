@@ -1,0 +1,10 @@
+{
+  "note": "2026-12-09: the aarch64 Linux generation (SPROUTD_TARGET=aarch64-linux-gnu.2.31) of generation e29b8dc0, read from CI. The abi is the same digest as on x86-64; module-a.so and libsprout-native.so are the aarch64 binaries; native-host is the hardened host and native-host-open the open build (the one this repository builds). Any change that moves a digest in inputs/expected.json moves these too: update both files together.",
+  "generation": {
+    "abi": "e29b8dc079e61c738d1cf95e9d1f9606462f38e94688e92b5985e817c5761347",
+    "module-a.so": "9af23fd8587432256447cb5028d1cd94ac706f84edf802166313b444f2083679",
+    "libsprout-native.so": "61226f269a0ff529bf6c97e9a8ae3676ad67b4d11b4c51339de08af0d8373a1f",
+    "native-host": "2564582276390a3c86de75124b6d4e75ca4bbf5b08987fc0d842e3b464c9866d"
+  },
+  "native-host-open": "5e9751d33d2358be1642e7bb7211e22826f31a5770ac0039e319601c7ec7b08c"
+}

@@ -1,0 +1,21 @@
+{
+  "scheme": "sproutboat-cloud/seal/v2",
+  "note": "Test values only. Pins src/seal.ts and deploy/adapter-rs/src/seal.rs (sproutd) to the same bytes. Never regenerate it for this version: a change of format is a new version byte and a new file.",
+  "master_key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "host_id": "app-01",
+  "epoch": 1,
+  "kek": "889b2641deedc319e68a268b2c100ed91cd692231078bd1a021479dc81c5893c",
+  "kek_text": "sbkek1.1.iJsmQd7twxnmiiaLLBAO2RzWkiMQeL0aAhR53IHFiTw",
+  "kek_fingerprint": "88865a7874820e3c",
+  "context": {
+    "host": "app-01",
+    "app": "blog_0123456789ab",
+    "name": "secrets",
+    "generation": 7
+  },
+  "data_key": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+  "nonce_wrap": "101112131415161718191a1b",
+  "nonce_data": "303132333435363738393a3b",
+  "plaintext": "{\"API_KEY\":\"s3cr3t\",\"DB_URL\":\"postgres://x\"}",
+  "sealed": "AgEQERITFBUWFxgZGhtw02Szz2/1jy+kcivx4zSgZkESuIXlAyWyFN0LsheadQP3UikEn4yOrYtJfNOSZaswMTIzNDU2Nzg5OjuFWHK53BxrpnkW7UqNJyGF0mW1MzctzGTfgaqaRVbsv1NCEe9nZNpSZWHzxMr/5D3mpkIpZfvq4APU8tg="
+}

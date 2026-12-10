@@ -1,0 +1,53 @@
+[package]
+name = "sproutd-api"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "sproutd API (Rust): the HTTP door a control plane uses to reach sproutd's admin socket, and the host agent's record verbs."
+
+[lib]
+name = "sproutd_api"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sproutd-api"
+path = "src/main.rs"
+
+# Standalone crate: not a member of any other workspace.
+[workspace]
+
+[dependencies]
+# Secrets at rest (seal.rs): X25519 + HKDF-SHA256 + AES-256-GCM. Opening a box happens here, at apply time.
+aes-gcm = "0.10"
+base64 = "0.22"
+bytes = "1"
+getrandom = "0.2"
+hkdf = "0.12"
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false, features = ["server", "client", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+# SQLite compiled in: the host image makes no promise of a system libsqlite3.
+rusqlite = { version = "0.41", features = ["bundled", "hooks", "limits"] }
+# Batch (one `sql` string of several statements) is a fallible iterator.
+fallible-iterator = "0.3"
+# R2 objects carry an MD5 (their etag from compatibility date 2026-10-26), as the runtime's put() records it.
+md-5 = "0.10"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "io-util", "macros"] }
+
+[dev-dependencies]
+hyper = { version = "1", features = ["client", "http1"] }
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "process"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = "s"
+panic = "unwind"

@@ -1,0 +1,8 @@
+{
+  "name": "concurrent-smoke",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "vars": { "GREETING": "hi" },
+  "kv_namespaces": ["KV"],
+  "d1_databases": ["DB"]
+}

@@ -1,0 +1,7 @@
+{
+  // test/service-smoke.ts: the callee of a service binding (fetch and RPC); BACK points at the caller, so a loop can be made.
+  "name": "callee",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-18",
+  "services": [{ "binding": "BACK", "service": "caller" }],
+}

@@ -1,0 +1,10 @@
+{
+  // test/service-smoke.ts: calls its peers through service bindings (B5). OTHER is bound in the app but never in the host's services map.
+  "name": "caller",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-18",
+  "services": [
+    { "binding": "PEER", "service": "callee" },
+    { "binding": "OTHER", "service": "ghost" },
+  ],
+}

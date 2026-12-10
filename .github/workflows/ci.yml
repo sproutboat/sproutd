@@ -1,0 +1,250 @@
+# CI for the sproutd repository.
+#
+# Hard requirements for a public repo, enforced here:
+#   * GitHub-hosted runners only (`ubuntu-latest`, `ubuntu-24.04-arm`): a self-hosted
+#     runner must never be reachable from a fork.
+#   * `pull_request` (never `pull_request_target`): fork PRs run untrusted code with a
+#     read-only, no-secret token.
+#   * `permissions: contents: read` and no secrets: nothing here touches a secret or
+#     writes back to the repo.
+#   * Pinned action SHAs (no floating tags).
+#
+# Draft pull requests skip the builds (`check`, `asan`); mark a PR ready for review to run them.
+# The `prepublish` and `api` jobs run on every pull request, drafts included.
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Typecheck, script lint, the C++ header unit tests, the build of the generation and its host, and the open-mode smokes.
+  # Everything here runs without root, cgroups, Landlock, S3 or a store. The root and kernel-level smokes are run by hand.
+  #
+  # Two legs, the same steps: `check` (Linux x86-64, inputs/expected.json) and `check-arm64` (Linux aarch64 on
+  # GitHub's arm64 runner, SPROUTD_TARGET=aarch64-linux-gnu.2.31, inputs/expected-aarch64.json).
+  check:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: check
+            os: ubuntu-latest
+            target: x86_64-linux-gnu.2.31
+          - name: check-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-linux-gnu.2.31
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      SPROUTD_CACHE: ${{ github.workspace }}/.sproutd-cache
+      # The Zig target of every native artifact (build/deps.ts); it also picks the expected digests (build/build.ts).
+      SPROUTD_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.5
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun run lint:scripts
+      # Pinned Porffor, BearSSL, SQLite and Zig archives (build/deps.ts, SHA-256 verified).
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: .sproutd-cache/archives
+          key: sproutd-archives-${{ runner.arch }}-${{ hashFiles('build/deps.ts', 'vendor/toolchain/vendor/porffor-patched.json') }}
+      # The patched Porffor tarball is not downloadable by itself: it ships in the public
+      # sproutboat/packages repo (packages/toolchain/vendor/). A public read-only clone, no
+      # token; the build re-verifies the tarball's SHA-256 (build/deps.ts).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: sproutboat/packages
+          ref: main
+          path: .sproutboat-packages
+          sparse-checkout: packages/toolchain/vendor
+      - name: Seed the patched Porffor tarball
+        run: |
+          mkdir -p vendor/toolchain-vendor
+          cp .sproutboat-packages/packages/toolchain/vendor/porffor-patched.tar.gz vendor/toolchain-vendor/
+          cmp .sproutboat-packages/packages/toolchain/vendor/porffor-patched.json vendor/toolchain/vendor/porffor-patched.json
+      - name: Template base inputs (web classes, worker prelude, vendored uWebSockets patches, Porffor pin)
+        run: bun test test/a21-base-inputs.test.ts
+      # The compile kit: the packer's file set and the kit's refusals, the packages pin against build/deps.ts,
+      # and what the packer takes out of a generation. No build output needed.
+      - name: The compile kit
+        run: bun test test/kit.test.ts
+      # The front command (scripts/sproutd, bin/sproutd in the release) and the installer: POSIX sh, lint-clean, and
+      # their unit tests (stub daemon, stub kit, stub bun). shellcheck is on GitHub's Ubuntu images.
+      - name: The front command and the installer
+        run: |
+          if command -v shellcheck >/dev/null; then shellcheck -s sh --severity=warning scripts/sproutd scripts/install.sh; else echo "::warning::shellcheck is not on this runner"; fi
+          sh -n scripts/sproutd && sh -n scripts/install.sh
+          bun test test/sproutd-dispatcher.test.ts test/install-script.test.ts
+      # Base (patched Porffor), generation and native host of the generation, from a clean
+      # checkout: the four digests must equal inputs/expected.json (inputs/expected-aarch64.json
+      # on the arm64 leg; the build exits 1 on a
+      # difference). This repository ships the generation and runs it in open mode
+      # (src/sandbox-open.h: rlimits only).
+      - run: bun run build out/ci
+      # --- C++ header unit tests (self-contained, no build output, no root) ---
+      - name: Host route matching
+        run: c++ -std=c++17 -Wall -Wextra -Werror -o "$RUNNER_TEMP/host-routes-test" test/host-routes-test.cpp && "$RUNNER_TEMP/host-routes-test"
+      - name: Fork server path guard
+        run: c++ -std=c++17 -Wall -Wextra -Werror -o "$RUNNER_TEMP/fork-guard-test" test/fork-guard-test.cpp && "$RUNNER_TEMP/fork-guard-test"
+      - name: Config drop-ins
+        run: c++ -std=c++17 -Wall -Wextra -Werror -o "$RUNNER_TEMP/config-dropin-test" test/config-dropin-test.cpp && "$RUNNER_TEMP/config-dropin-test"
+      - name: Store gate client
+        run: c++ -std=c++17 -Wall -Wextra -Werror -o "$RUNNER_TEMP/gate-client-test" test/gate-client-test.cpp && "$RUNNER_TEMP/gate-client-test"
+      - name: Not-owner answer
+        run: c++ -std=c++17 -Wall -Wextra -Werror -o "$RUNNER_TEMP/not-owner-test" test/not-owner-test.cpp && "$RUNNER_TEMP/not-owner-test"
+      - name: Shard function
+        run: c++ -std=c++17 -Wall -Wextra -Werror -o "$RUNNER_TEMP/shard-test" test/shard-test.cpp && "$RUNNER_TEMP/shard-test"
+      - name: Log line stamps
+        run: c++ -std=c++17 -Wall -Wextra -Werror -o "$RUNNER_TEMP/log-stamp-test" test/log-stamp-test.cpp && "$RUNNER_TEMP/log-stamp-test"
+      - name: Egress limits
+        run: c++ -std=c++17 -Wall -Wextra -Werror -o "$RUNNER_TEMP/egress-limit-test" test/egress-limit-test.cpp && "$RUNNER_TEMP/egress-limit-test"
+      - name: Isolation level and pin
+        run: c++ -std=c++17 -Wall -Wextra -Werror -o "$RUNNER_TEMP/isolation-test" test/isolation-test.cpp && "$RUNNER_TEMP/isolation-test"
+      - name: Parent guard
+        run: c++ -std=c++17 -Wall -Wextra -Werror -o "$RUNNER_TEMP/parent-guard-test" test/parent-guard-test.cpp && "$RUNNER_TEMP/parent-guard-test"
+      - name: App copies policy
+        run: c++ -std=c++17 -Wall -Wextra -Werror -o "$RUNNER_TEMP/app-copies-test" test/app-copies-test.cpp && "$RUNNER_TEMP/app-copies-test"
+      - name: sproutd wrangler reader
+        run: c++ -std=c++17 -Wall -Wextra -Werror -o "$RUNNER_TEMP/sproutd-wrangler-test" test/sproutd-wrangler-test.cpp && "$RUNNER_TEMP/sproutd-wrangler-test"
+      - name: Static assets and the safe open
+        run: c++ -std=c++17 -Wall -Wextra -Werror -o "$RUNNER_TEMP/assets-serve-test" test/assets-serve-test.cpp && "$RUNNER_TEMP/assets-serve-test"
+      # What the frontend accepts of a worker's reply (src/reply-rules.h).
+      - name: Reply rules
+        run: c++ -std=c++17 -Wall -Wextra -Werror -o "$RUNNER_TEMP/reply-rules-test" test/reply-rules-test.cpp && "$RUNNER_TEMP/reply-rules-test"
+      # A request body's hold on its app's in-flight count goes back exactly once (src/body-hold.h).
+      - name: Body hold
+        run: c++ -std=c++17 -Wall -Wextra -Werror -o "$RUNNER_TEMP/body-hold-test" test/body-hold-test.cpp && "$RUNNER_TEMP/body-hold-test"
+      # --- Bun unit tests (no daemon, no infra) ---
+      - name: Split-unit shapes
+        run: bun test test/split-unit.test.ts
+      - name: Admission hints
+        run: bun test test/admission-hints.test.ts
+      # --- Open-mode smokes against the built daemon (no root, cgroup, Landlock, S3 or store) ---
+      - name: Fork server against a hostile frontend
+        run: bun test/fork-server-test.ts out/ci/generation
+      - name: Log cap smoke
+        run: bun test/log-cap-smoke.ts out/ci/generation/native-host
+      - name: Spinning worker smoke
+        run: bun test/spin-smoke.ts out/ci/generation/native-host --mode plain
+      - name: Init-timer smoke
+        run: bun test/init-timer-smoke.ts out/ci/generation/native-host
+      - name: Isolation pin smoke
+        run: bun test/isolation-pin-smoke.ts out/ci/generation/native-host
+      - name: PID 1 smoke
+        run: bun test/pid1-smoke.ts out/ci/generation/native-host
+      - name: Deploy drain smoke
+        run: bun test/deploy-drain-smoke.ts out/ci/generation/native-host
+      - name: App copies smoke
+        run: bun test/app-copies-smoke.ts out/ci/generation/native-host
+      - name: sproutd serve smoke
+        run: bun test/sproutd-serve-smoke.ts out/ci/generation/native-host
+      - name: Signals smoke
+        run: bun test/term-signals-smoke.ts out/ci/generation/native-host
+      - name: Build-lever gate
+        run: bun test/compile-levers-gate.ts out/ci/generation
+      # An idle worker wakes about 0.45 times a second, not twice, with the stand-in runtime (proof/serve-module.so). Linux, no root.
+      # The wake-tail half (--part tail) is timing on one pinned CPU and --part do needs a compiled Durable Object app: both are run by hand.
+      - name: Idle wakeups smoke
+        run: bun test/idle-wake-smoke.ts out/ci/generation/native-host --part idle
+
+  # The API crate (deploy/api-rs, sproutd-api): format, lint, its tests against a fake admin socket, a release build and the black-box suite.
+  api:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: deploy/api-rs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      # The runner image ships rustup: no third-party toolchain action to pin.
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --locked --release
+      # The black-box suite (deploy/adapter) against the release binary and a fake admin socket.
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.5
+      - name: Adapter black-box suite
+        working-directory: .
+        run: SPROUTD_ADAPTER_BIN="$PWD/deploy/api-rs/target/release/sproutd-api" bun test deploy/adapter
+
+  # ASan + UBSan over the header unit tests (the native code we own that is built with
+  # the system compiler, not Zig). These are the same self-contained C++17 files the
+  # `check` job builds, recompiled with the sanitizers. The full native-host binary is
+  # cross-compiled by Zig, whose sanitizer runtime for the glibc target is not bundled;
+  # a full-host sanitizer build is a follow-up (plan in the PR body).
+  asan:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: asan, os: ubuntu-latest }
+          - { name: asan-arm64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: ASan + UBSan on the header unit tests
+        run: |
+          set -euo pipefail
+          for t in \
+            host-routes-test fork-guard-test config-dropin-test gate-client-test not-owner-test shard-test \
+            log-stamp-test egress-limit-test isolation-test parent-guard-test app-copies-test \
+            sproutd-wrangler-test assets-serve-test reply-rules-test body-hold-test; do
+            c++ -std=c++17 -Wall -Wextra -g -O1 -fno-omit-frame-pointer \
+              -fsanitize=address,undefined -o "$RUNNER_TEMP/$t" "test/$t.cpp"
+            "$RUNNER_TEMP/$t"
+          done
+
+  # The pre-publish gate (docs/prepublish.md) on every pull request (drafts included) and every push to main: no closed or
+  # archived path in the tree, gitleaks with .gitleaks.toml, the licence check of deploy/api-rs, the licence fields and the
+  # corpus notices. Cheap, no build and no secrets. Make `prepublish` a required check in the branch protection.
+  prepublish:
+    name: prepublish
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.5
+      # gitleaks and cargo-deny: pinned releases, each checked against its SHA-256 before it is unpacked.
+      - name: Install gitleaks 8.30.1 and cargo-deny 0.22.3
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/tools/bin"
+          cd "$RUNNER_TEMP/tools"
+          curl -sSfL -o gitleaks.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf gitleaks.tar.gz -C bin gitleaks
+          curl -sSfL -o cargo-deny.tar.gz https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz
+          echo "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c  cargo-deny.tar.gz" | sha256sum -c -
+          tar -xzf cargo-deny.tar.gz --strip-components=1 -C bin cargo-deny-0.22.3-x86_64-unknown-linux-musl/cargo-deny
+          echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
+      - name: Pre-publish gate
+        run: bun build/prepublish-check.ts
+      - name: Gate tests
+        run: bun test test/prepublish-check.test.ts

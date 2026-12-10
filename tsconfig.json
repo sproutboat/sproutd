@@ -1,0 +1,13 @@
+{
+  "compilerOptions": {
+    "target": "es2022",
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "types": ["bun-types"]
+  },
+  "include": ["build/*.ts", "build/a21/compile-app.ts", "build/a21/scan-dynamic-compatibility.ts", "build/a21/pack-compatibility-proof.ts", "build/a21/prepare-dynamic-template.ts", "vendor/toolchain/*.ts", "vendor/toolchain/a21/compile/*.ts", "test/*.ts", "test/bindings/*.ts"]
+}

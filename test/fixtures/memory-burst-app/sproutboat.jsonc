@@ -1,0 +1,6 @@
+{
+  // Memory-burst app (test/memory-burst-smoke.ts): each request is a 1 MiB body that is read, copied and dropped.
+  "name": "memory-burst",
+  "main": "src/index.js",
+  "compatibility_date": "2026-10-30"
+}

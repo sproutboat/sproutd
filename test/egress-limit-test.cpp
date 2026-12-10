@@ -1,0 +1,102 @@
+// The outbound connection rules of src/egress-limit.h (A3, design 039): the port rule, the host's own addresses, the per-app rate and
+// the cap on connections in setup. Portable, no dependencies:
+//   c++ -std=c++17 -Wall -Wextra -Werror -o /tmp/egress-limit-test test/egress-limit-test.cpp && /tmp/egress-limit-test
+#include "../src/egress-limit.h"
+#include <cstdio>
+
+static int failures=0;
+static void check(bool ok,const char* what,const std::string& detail=""){
+  if(!ok){failures++;printf("FAIL %s %s\n",what,detail.c_str());}
+}
+using namespace egresslimit;
+
+int main(){
+  // Cloudflare's port rule: 25 only.
+  for(int p:{1,22,80,443,465,587,2525,3306,5432,6379,8080,27017,65535})check(!port_refused(p),"port allowed",std::to_string(p));
+  check(port_refused(25),"port 25 refused");
+  check(own_port_open(80) && own_port_open(443) && !own_port_open(22) && !own_port_open(25) && !own_port_open(5432) && !own_port_open(8080),"own address: only 80 and 443");
+  check(refusal_port(25).find("port 25")!=std::string::npos && refusal_port(25).find("HTTP email API")!=std::string::npos,"the port message says what to do");
+
+  // The bucket: a burst of 200, then 50 a second.
+  {
+    Bucket b;int ok=0;
+    for(int i=0;i<300;i++)if(b.take(10.0))ok++;
+    check(ok==200,"burst of 200 at one instant",std::to_string(ok));
+    check(!b.take(10.0),"empty bucket refuses");
+    check(!b.take(10.0+0.01),"half a token is not enough");
+    check(b.take(10.0+0.03),"a token back after 30 ms (0.5 kept, 1.0 earned)");
+    ok=0;for(int i=0;i<100;i++)if(b.take(11.0))ok++;
+    check(ok>=48 && ok<=50,"about a second later 50 more (the 0.97 s since the last take)",std::to_string(ok));
+    ok=0;for(int i=0;i<500;i++)if(b.take(100.0))ok++;
+    check(ok==200,"a long pause refills to the burst, not beyond",std::to_string(ok));
+    // A steady 50 a second never trips it.
+    Bucket steady;int refused=0;for(int i=0;i<5000;i++)if(!steady.take(i/50.0))refused++;
+    check(refused==0,"a steady 50 a second passes",std::to_string(refused));
+    // 100 a second drains the burst in about 4 s, then holds the rate to 50.
+    Bucket fast;int passed=0;for(int i=0;i<1000;i++)if(fast.take(i/100.0))passed++;
+    check(passed>=690 && passed<=710,"100 a second for 10 s: burst, then 50 a second (about 700)",std::to_string(passed));
+    // A bucket of one app is not another's.
+    Bucket a,c;for(int i=0;i<200;i++)a.take(1.0);
+    check(!a.take(1.0) && c.take(1.0),"buckets are per app");
+  }
+
+  // Connections in setup: at most six at once, freed on leave.
+  {
+    Meter m;int in=0;
+    for(int i=0;i<10;i++)if(m.enter())in++;
+    check(in==6 && m.setup==6,"six in setup",std::to_string(in));
+    m.leave();check(m.enter() && !m.enter(),"one slot back after a leave");
+    Meter other;check(other.enter(),"another app's setup is its own");
+  }
+  {
+    Meter m;m.note(m.connected);m.note(m.refused);m.note(m.refused);m.note(m.rate_limited);
+    check(m.json()=="{\"conn\":1,\"refused\":2,\"rate\":1,\"busy\":0,\"failed\":0}","counters as JSON",m.json());
+    check(m.changed && dirty.exchange(false),"a count marks the meter and the daemon-wide flag");
+  }
+
+  // Own addresses: v4, v6, and a v4 written as IPv4-mapped IPv6.
+  {
+    std::vector<Address> own;
+    const unsigned char v4[4]={203,0,113,7};own.push_back(normalize(v4,4));
+    const unsigned char v6[16]={0x20,0x01,0x0d,0xb8,0,0,0,0,0,0,0,0,0,0,0,0x42};own.push_back(normalize(v6,16));
+    const unsigned char same4[4]={203,0,113,7},other4[4]={203,0,113,8};
+    const unsigned char mapped[16]={0,0,0,0,0,0,0,0,0,0,0xff,0xff,203,0,113,7},mapped_other[16]={0,0,0,0,0,0,0,0,0,0,0xff,0xff,203,0,113,9};
+    const unsigned char other6[16]={0x20,0x01,0x0d,0xb8,0,0,0,0,0,0,0,0,0,0,0,0x43};
+    check(is_own(own,same4,4),"own v4");
+    check(!is_own(own,other4,4),"another v4 is not");
+    check(is_own(own,v6,16),"own v6");
+    check(!is_own(own,other6,16),"another v6 is not");
+    check(is_own(own,mapped,16),"own v4 as an IPv4-mapped address");
+    check(!is_own(own,mapped_other,16),"another v4, mapped, is not");
+    check(!is_own({},same4,4),"no addresses known: nothing is own");
+    check(!is_own(own,same4,5),"a bad length is not");
+  }
+  // The other forms of an IPv4 address (the ones sb_egress_blocked unwraps): NAT64 64:ff9b::/96 and 6to4 2002::/16 name the same host.
+  {
+    std::vector<Address> own;const unsigned char v4[4]={203,0,113,7};own.push_back(normalize(v4,4));
+    const unsigned char nat64[16]={0,0x64,0xff,0x9b,0,0,0,0,0,0,0,0,203,0,113,7},nat64_other[16]={0,0x64,0xff,0x9b,0,0,0,0,0,0,0,0,203,0,113,8};
+    const unsigned char sixto4[16]={0x20,0x02,203,0,113,7,0,1,0,0,0,0,0,0,0,1},sixto4_other[16]={0x20,0x02,203,0,113,8,0,1,0,0,0,0,0,0,0,1};
+    check(is_own(own,nat64,16),"own v4 as NAT64");
+    check(!is_own(own,nat64_other,16),"another v4 as NAT64 is not");
+    check(is_own(own,sixto4,16),"own v4 as 6to4");
+    check(!is_own(own,sixto4_other,16),"another v4 as 6to4 is not");
+    check(normalize(nat64,16).length==4 && normalize(sixto4,16).length==4,"both normalize to 4 bytes");
+  }
+  // The operator's list (config egress-deny): addresses and CIDR ranges, v4 and v6, a mapped form is the v4 range.
+  {
+    std::vector<Net> nets;std::string bad;
+    check(parse_nets("198.51.100.9,203.0.113.0/24,2001:db8:1::/48,::ffff:192.0.2.5",nets,bad) && nets.size()==4,"list parses",bad);
+    auto in=[&](const char* text){unsigned char raw[16]={};int len=inet_pton(AF_INET,text,raw)==1?4:inet_pton(AF_INET6,text,raw)==1?16:0;return in_nets(nets,raw,len);};
+    check(in("198.51.100.9") && !in("198.51.100.10"),"a single address");
+    check(in("203.0.113.0") && in("203.0.113.255") && !in("203.0.114.0"),"a /24");
+    check(in("2001:db8:1::5") && in("2001:db8:1:ffff::1") && !in("2001:db8:2::1"),"a v6 /48");
+    check(in("192.0.2.5") && in("::ffff:192.0.2.5") && !in("192.0.2.6"),"a mapped entry is its v4 address, matched either way");
+    check(in("64:ff9b::198.51.100.9") && in("2002:c633:6409::1"),"a NAT64 or 6to4 destination matches the v4 entry");
+    check(!in("8.8.8.8") && !in("2606:4700::1"),"others are not");
+    check(parse_nets("",nets,bad) && nets.empty(),"an empty list is no entries");
+    for(const char* b:{"nonsense","10.0.0.0/33","10.0.0.0/","2001:db8::/129","10.0.0.0/x","::ffff:10.0.0.0/64","1.2.3"})check(!parse_nets(b,nets,bad) && !bad.empty(),"a bad entry is refused",b);
+    check(parse_nets("10.0.0.0/0",nets,bad) && in("8.8.8.8"),"/0 is everything (the operator's call)");
+  }
+  if(failures){printf("%d failed\n",failures);return 1;}
+  printf("ok\n");return 0;
+}

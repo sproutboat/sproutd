@@ -1,0 +1,8 @@
+{
+  // Large-object conformance app (test/r2-large-smoke.ts): the same source runs on sproutd and as a
+  // standalone executable. It holds no object in memory: every body goes through R2 or a ticket.
+  "name": "r2-large",
+  "main": "src/index.js",
+  "compatibility_date": "2026-10-30",
+  "r2_buckets": ["BUCKET"]
+}

@@ -1,0 +1,38 @@
+{
+  "note": "Provenance of the vendored standalone server sources. `check` verifies the content hashes; `verify` fetches uWebSockets and applies the patches.",
+  "uWebSockets": {
+    "repo": "https://github.com/uNetworking/uWebSockets",
+    "commit": "360c276d609d59af56ae6932adb95154ace9f15f",
+    "pristineSrcSha256": "5a67d7ebcd10ab4ccf041b6217572cdc717ce62044580a7dcd10291682eea9b9",
+    "patches": [
+      {
+        "file": "uws-patches/0001-remove-default-404.patch",
+        "sha256": "759b621f8e69f069f5f6f80439304b8c80c0993d527e9854acca4c2c06755bd5"
+      },
+      {
+        "file": "uws-patches/0002-shorten-uws-errors.patch",
+        "sha256": "1364a87a6745d70ddf22743d72c24496e7af15f6105bcda249e1b9d68408b20b"
+      },
+      {
+        "file": "uws-patches/0003-http10.patch",
+        "sha256": "ef3535f9334f4c7888d3a7364ac419e199c216d674e8c4708c8e75c37580d889"
+      }
+    ],
+    "patchedSrcSha256": "edd82cbcbff70e06683b689239e9ef256fdad09b8b33eafce9762efd42b75547"
+  },
+  "files": {
+    "uws-shim.cpp": {
+      "contentSha256": "83f7fb523209a61cfb4eb22eee534e3be4b320504eac1a80bb440d13bb233057"
+    },
+    "web-classes.js": {
+      "contentSha256": "a0618c347c745017a66d210aa498a1907c9910629bdb1f3a4b120747459d0ff7"
+    }
+  },
+  "origin": {
+    "porfforCommit": "0c135ce2f36fdd3467d5a58daa92283810705a51",
+    "toolchainVersion": "0.26.1",
+    "patchFingerprint": "d9f485cffe3c",
+    "composedShimA22Sha256": "6a258abb707d9a929019c25dfb13604133d07c8888646ce807674e4216b276e3",
+    "note": "The alpha 19 patch chain's output at the commit that vendored these files. Since then uws-shim.cpp has two hand edits (the bind host, SB_HOST, default 127.0.0.1; a streamed request body is dropped once its answer is complete, unless a read is parked on it); its contentSha256 and composedShimA22Sha256 above are of the edited file."
+  }
+}

@@ -1,0 +1,8 @@
+out/
+node_modules/
+__pycache__/
+vendor/toolchain-vendor/
+
+# what `sproutboat build` leaves in the e2e example
+test/e2e/*/.sproutboat/
+test/e2e/*/dist/

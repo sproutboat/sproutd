@@ -1,0 +1,75 @@
+{
+  "schema": 1,
+  "app_id": "blog_8a2621b70c5a",
+  "owner": "acct_7f3a",
+  "project": "blog",
+  "record_generation": 17,
+  "active": true,
+  "runtime_generation": "6fced0a5",
+  "module": {
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "vid": "aaaaaaaaaaaaaaaa",
+    "ref": "modules/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "hosts": [
+    "blog.example.com",
+    "www.blog.example.com"
+  ],
+  "bindings": [
+    {
+      "name": "KV",
+      "kind": "kv",
+      "resource_id": "kv_01h2x",
+      "config": {}
+    },
+    {
+      "name": "DB",
+      "kind": "d1",
+      "resource_id": "d1_01h2y",
+      "config": {
+        "migrations": "auto"
+      }
+    },
+    {
+      "name": "API",
+      "kind": "service",
+      "resource_id": null,
+      "config": {}
+    }
+  ],
+  "services": {
+    "API": "api_8a2621b70c5a"
+  },
+  "crons": [
+    "*/5 * * * *",
+    "0 3 * * 1-5"
+  ],
+  "queue_consumers": [
+    {
+      "queue": "q_01h2z",
+      "max_batch_size": 10,
+      "max_batch_timeout_ms": 1000,
+      "max_retries": 3,
+      "dead_letter_queue": null
+    }
+  ],
+  "limits": {
+    "memory_mb": 128,
+    "cpu_ms": 2000,
+    "wall_ms": 30000,
+    "storage_mb": 10240,
+    "rate_rps": 50,
+    "rate_burst": 100,
+    "ops_per_sec": null,
+    "egress_bytes_per_day": null
+  },
+  "secrets": {
+    "sealed": "Ad6e2317fcG001thwuzkNTc/g0PIW3hnTa38fhRviCtPwL2Id7fLMQBIjr4xwpfsg1xt8nPPes7TXrEyjrMT1A82Nk2/OQacQJJ5TZCWcik5rJqYTQclEdLBRzPf"
+  },
+  "egress_policy_ref": null,
+  "placement": {
+    "host_id": "app-01",
+    "generation": 3,
+    "region": "fsn1"
+  }
+}

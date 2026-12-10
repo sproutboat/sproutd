@@ -1,0 +1,62 @@
+[
+  {
+    "id": 20000,
+    "family": "probe-control",
+    "body": "return new Response(String(x + 1));"
+  },
+  {
+    "id": 20001,
+    "family": "probe-json-reviver",
+    "body": "return Response.json(JSON.parse('{\"a\":1,\"b\":[2]}', (k, v) => (k === \"a\" ? v + x : v)));"
+  },
+  {
+    "id": 20002,
+    "family": "probe-has-instance",
+    "body": "class Even { static [Symbol.hasInstance](v) { return v % 2 === 0; } } return new Response(String(x instanceof Even) + \":\" + String([] instanceof Array));"
+  },
+  {
+    "id": 20003,
+    "family": "probe-array-iterator",
+    "body": "const values = Array.prototype[Symbol.iterator]; Array.prototype[Symbol.iterator] = function () { return values.call(this); }; let s = 0; for (const v of [x, 2]) s += v; return new Response(String(s));"
+  },
+  {
+    "id": 20004,
+    "family": "probe-unresolvable-name",
+    "body": "let r; try { r = sbProbeUndeclared; } catch (e) { r = e.name; } return new Response(typeof sbProbeUndeclared + \":\" + r);"
+  },
+  {
+    "id": 20005,
+    "family": "probe-sloppy-this",
+    "body": "function kind() { return typeof this; } return new Response(kind.call(x) + \":\" + kind.call(\"s\"));"
+  },
+  {
+    "id": 20006,
+    "family": "probe-global-write",
+    "body": "globalThis.sbProbeCount = (globalThis.sbProbeCount ?? 0) + 1; return new Response(String(globalThis.sbProbeCount > 0));"
+  },
+  {
+    "id": 20007,
+    "family": "probe-global-intl",
+    "body": "return new Response(typeof globalThis.Intl);"
+  },
+  {
+    "id": 20008,
+    "family": "probe-method-name-literal",
+    "body": "const names = [\"trim\", \"slice\", \"toFixed\"]; return new Response(names.join(\",\") + \":\" + String(x).padStart(3, \"0\"));"
+  },
+  {
+    "id": 20009,
+    "family": "probe-prefix-globals-unit",
+    "body": "const fs = process.getBuiltinModule(\"node:fs\"); return new Response(String(Object.keys(fs ?? {}).length + x));"
+  },
+  {
+    "id": 20010,
+    "family": "probe-prefix-builtins-unit",
+    "body": "const m = process.getBuiltinModule(\"node:module\"); return new Response(String(Object.keys(m ?? {}).length + x));"
+  },
+  {
+    "id": 20011,
+    "family": "probe-node-ffi",
+    "generated": "probes/node-ffi.generated.js"
+  }
+]

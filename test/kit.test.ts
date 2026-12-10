@@ -1,0 +1,504 @@
+// The compile kit: the packer's file set (build/kit.ts), the kit's refusals and
+// the contract's exit codes (kit/compile.ts). Run on Linux or macOS:
+//   bun test test/kit.test.ts
+//
+// No generation is built here (that is the release's job, and it needs Zig): the
+// packer's file list is checked against a synthetic generation tree, and the
+// kit's decisions and refusals against a fake kit and a wrangler file.
+import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PORFFOR_PACKAGES_COMMIT } from "../build/deps";
+import { FORBIDDEN, RUNTIME_WRAP, generationFile, generationFiles, buildPathsIn, normaliseBuildDetail } from "../build/kit";
+import {
+  CompileRefusal,
+  buildInfo,
+  checkKit,
+  contentType,
+  bundleApp,
+  generatedSource,
+  applyCompatFloor,
+  lastJson,
+  linkEnv,
+  normaliseImports,
+  readProject,
+  runtimeBindings,
+  stripJsonc,
+  walkAssets,
+} from "../kit/compile";
+
+const scratch = () => mkdtempSync(join(tmpdir(), "sproutd-kit-test-"));
+const sha256 = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
+
+function write(path: string, body: string) {
+  mkdirSync(join(path, ".."), { recursive: true });
+  writeFileSync(path, body);
+}
+
+/** A wrangler file in a directory of its own, with a stub entry. */
+function project(config: Record<string, unknown>, body = "export default { fetch() { return new Response('ok'); } };\n") {
+  const dir = scratch();
+  writeFileSync(join(dir, "src.js"), body);
+  const file = join(dir, "wrangler.jsonc");
+  writeFileSync(file, JSON.stringify({ name: "demo", main: "src.js", compatibility_date: "2026-12-01", ...config }, null, 2));
+  return { dir, file };
+}
+
+const refusal = (fn: () => unknown): CompileRefusal => {
+  try {
+    fn();
+  } catch (error) {
+    if (error instanceof CompileRefusal) return error;
+    throw error;
+  }
+  throw new Error("expected a refusal");
+};
+
+describe("JSONC the wrangler file is written in", () => {
+  test("comments and trailing commas are read; a // or a ,} inside a string is text", () => {
+    const text = `{
+      // a line comment
+      "name": "demo", /* a block comment */
+      "main": "src.js",
+      "url": "https://example.com/a//b", // not a comment inside the string
+      "end": "x,}",
+      "list": ["a", "b",],
+      "after": { "k": 1 }, // a comment between a trailing comma and the brace
+    }`;
+    expect(JSON.parse(stripJsonc(text))).toEqual({
+      name: "demo",
+      main: "src.js",
+      url: "https://example.com/a//b",
+      end: "x,}",
+      list: ["a", "b"],
+      after: { k: 1 },
+    });
+  });
+});
+
+describe("what the kit refuses, with the field it is about", () => {
+  test("a product the daemon has no engine for", () => {
+    const { file } = project({ workflows: [{ name: "w", binding: "W", class_name: "W" }] });
+    const error = refusal(() => readProject(file));
+    expect(error.refusals.map((r) => r.field)).toEqual(["workflows"]);
+    expect(error.refusals[0]!.reason).toMatch(/no engine/);
+  });
+
+  test("a misspelt field is not ignored", () => {
+    const { file } = project({ kv_namespace: [{ binding: "KV" }] });
+    expect(refusal(() => readProject(file)).refusals[0]!.field).toBe("kv_namespace");
+  });
+
+  test("a Durable Object class in another script", () => {
+    const { file } = project({ durable_objects: { bindings: [{ name: "ROOM", class_name: "Room", script_name: "elsewhere" }] } });
+    expect(refusal(() => readProject(file)).refusals[0]!.field).toBe("durable_objects");
+  });
+
+  test("a missing compatibility_date and a missing main", () => {
+    // A missing date is not a refusal any more: the CLI's floor fills it in (the test below).
+    const dir = scratch();
+    writeFileSync(join(dir, "wrangler.jsonc"), JSON.stringify({ name: "demo" }));
+    const fields = refusal(() => readProject(join(dir, "wrangler.jsonc"))).refusals.map((r) => r.field);
+    expect(fields).toEqual(["main"]);
+  });
+
+  test("a malformed compatibility_date is still refused", () => {
+    const { file } = project({ compatibility_date: "November" });
+    expect(refusal(() => readProject(file)).refusals[0]!.field).toBe("compatibility_date");
+  });
+
+  test("the CLI's date rule: an older or missing date is raised to the floor and said on stderr, a later one is kept", () => {
+    const floor = "2026-11-22";
+    const read = (config: Record<string, unknown>) => {
+      const dir = scratch();
+      write(join(dir, "src.js"), "export default {};\n");
+      writeFileSync(join(dir, "wrangler.jsonc"), JSON.stringify({ name: "demo", main: "src.js", ...config }));
+      return readProject(join(dir, "wrangler.jsonc"));
+    };
+
+    const olderNotes: string[] = [];
+    const older = applyCompatFloor(read({ compatibility_date: "2026-11-17" }), floor, (line) => olderNotes.push(line), "wrangler.jsonc");
+    expect(older.compatibilityDate).toBe(floor);
+    // The CLI's wording (sproutboat-cli src/main.ts describeDate).
+    expect(olderNotes).toEqual([
+      "wrangler.jsonc: compat: 2026-11-17 is Cloudflare's date: the build uses 2026-11-22, so handlers get (request, env, ctx) as on Workers",
+    ]);
+
+    const missingNotes: string[] = [];
+    const missing = applyCompatFloor(read({}), floor, (line) => missingNotes.push(line), "wrangler.jsonc");
+    expect(missing.compatibilityDate).toBe(floor);
+    // The CLI's wording (src/wrangler-config.ts note()).
+    expect(missingNotes).toEqual([
+      "wrangler.jsonc: compatibility_date: not set: using 2026-11-22 (Wrangler also picks a date for you)",
+    ]);
+
+    const quiet: string[] = [];
+    expect(applyCompatFloor(read({ compatibility_date: "2026-12-01" }), floor, (line) => quiet.push(line)).compatibilityDate).toBe("2026-12-01");
+    expect(applyCompatFloor(read({ compatibility_date: floor }), floor, (line) => quiet.push(line)).compatibilityDate).toBe(floor);
+    expect(quiet).toEqual([]);
+  });
+
+});
+
+describe("the module's bindings, as sproutd serve reads them", () => {
+  test("string vars are read at serve time, everything else is baked; each binding keeps its name", () => {
+    const { file } = project({
+      vars: { GREETING: "hello", COUNT: 3, FLAGS: { a: true } },
+      kv_namespaces: [{ binding: "KV", id: "kv_1" }],
+      d1_databases: [{ binding: "DB", database_id: "d1_1" }],
+      r2_buckets: [{ binding: "BUCKET" }],
+      queues: { producers: [{ binding: "JOBS", queue: "jobs" }], consumers: [{ queue: "jobs" }] },
+      durable_objects: { bindings: [{ name: "COUNTER", class_name: "Counter" }] },
+      services: [{ binding: "OTHER", service: "other" }],
+      secrets: { required: ["API_KEY"] },
+      triggers: { crons: ["* * * * *"] },
+    });
+    const p = readProject(file);
+    expect(p.env).toEqual(["GREETING"]);
+    expect(p.baked).toEqual({ COUNT: 3, FLAGS: { a: true } });
+    expect(p.bindings.kv).toEqual(["KV"]);
+    expect(p.bindings.d1).toEqual(["DB"]);
+    expect(p.bindings.r2).toEqual(["BUCKET"]);
+    expect(p.bindings.queues).toEqual(["JOBS"]);
+    expect(p.bindings.do).toEqual([{ binding: "COUNTER", className: "Counter" }]);
+    expect(p.bindings.services).toEqual([{ binding: "OTHER", service: "other" }]);
+    // String vars travel with the secrets: the runtime fetches both at serve time.
+    expect(p.bindings.secrets).toEqual(["API_KEY", "GREETING"]);
+    expect(p.bindings.crons).toEqual(["* * * * *"]);
+    const info = buildInfo(p);
+    expect(info.schema).toBe(1);
+    expect(info.bindings.durableObjects).toEqual(["COUNTER"]);
+    expect(info.bindings.secrets).toEqual(["API_KEY", "GREETING"]);
+    expect(info.vars).toEqual({ env: ["GREETING"], baked: { COUNT: 3, FLAGS: { a: true } } });
+  });
+});
+
+describe("the runtime pipeline the kit compiles with", () => {
+  test("the bindings object is the CLI's shape: names, queue configuration, baked vars, resource ids", () => {
+    const { file } = project({
+      vars: { GREETING: "hello", COUNT: 3 },
+      kv_namespaces: [{ binding: "KV", id: "kv_1" }],
+      d1_databases: [{ binding: "DB", database_id: "d1_1" }],
+      r2_buckets: [{ binding: "BUCKET", bucket_name: "bucket" }],
+      queues: { producers: [{ binding: "JOBS", queue: "jobs" }], consumers: [{ queue: "jobs" }] },
+      durable_objects: { bindings: [{ name: "COUNTER", class_name: "Counter" }] },
+      secrets: { required: ["API_KEY"] },
+    });
+    const p = readProject(file);
+    const b = runtimeBindings(p) as Record<string, unknown>;
+    expect(b.kv).toEqual(["KV"]);
+    expect(b.secrets).toEqual(["API_KEY", "GREETING"]);
+    expect(b.queueConfig).toEqual([{ binding: "JOBS", queue: "jobs" }]);
+    expect(b.vars).toEqual({ COUNT: 3 });
+    expect(b.resources).toEqual({
+      KV: { kind: "kv", id: "kv_1" },
+      DB: { kind: "d1", id: "d1_1" },
+      BUCKET: { kind: "r2", id: "bucket" },
+    });
+    expect(b.do).toEqual([{ binding: "COUNTER", className: "Counter" }]);
+  });
+
+  test("the wrapper is called as the CLI calls it: the generation's prelude, embedded transport, subtle auto", () => {
+    const { file } = project({});
+    const p = readProject(file);
+    const calls: unknown[][] = [];
+    const wrap = (...args: unknown[]) => {
+      calls.push(args);
+      return "WRAPPED\n";
+    };
+    expect(generatedSource(p, "BUNDLE", "PRELUDE", undefined, wrap as never)).toBe("WRAPPED\n");
+    expect(calls).toHaveLength(1);
+    const [bundle, prelude, vars, bindings, port, compat, name, assets, transport, versionMetadata, subtle] = calls[0]!;
+    expect(bundle).toBe("BUNDLE");
+    expect(prelude).toBe("PRELUDE");
+    expect(vars).toEqual({});
+    expect((bindings as Record<string, unknown>).kv).toEqual([]);
+    expect(port).toBeUndefined();
+    expect(compat).toBe("2026-12-01");
+    expect(name).toBe("demo");
+    expect(assets).toBeUndefined();
+    expect(transport).toBe("embedded");
+    expect(versionMetadata).toBeUndefined();
+    expect(subtle).toBe("auto");
+  });
+
+  test("a bundle the runtime refuses is a refusal with the reason, not a crash", () => {
+    const { file } = project({});
+    const p = readProject(file);
+    const wrap = () => {
+      throw new Error("handler must default-export an object with a fetch(request), scheduled() or queue() method, or a WorkerEntrypoint class");
+    };
+    const error = refusal(() => generatedSource(p, "BUNDLE", "PRELUDE", undefined, wrap as never));
+    expect(error.refusals[0]!.field).toBe("main");
+    expect(error.refusals[0]!.reason).toMatch(/default-export/);
+  });
+
+  test("the link runs split, as the CLI's compileModule runs it, unless the environment says otherwise", () => {
+    const GB = 1024 ** 3;
+    expect(linkEnv({}, 8, 16 * GB)).toEqual({ SPROUTD_LINK_SPLIT_KB: "1024", SPROUTD_LINK_JOBS: "8" });
+    // A small box gets fewer jobs: 400 MB a job, never zero.
+    expect(linkEnv({}, 8, 1.2 * GB)).toEqual({ SPROUTD_LINK_SPLIT_KB: "1024", SPROUTD_LINK_JOBS: "3" });
+    expect(linkEnv({}, 8, 100 * 1024 * 1024)).toEqual({ SPROUTD_LINK_SPLIT_KB: "1024", SPROUTD_LINK_JOBS: "1" });
+    // An explicit value wins, including 0 (one translation unit).
+    expect(linkEnv({ SPROUTD_LINK_SPLIT_KB: "0" }, 8, 16 * GB)).toEqual({ SPROUTD_LINK_JOBS: "8" });
+    expect(linkEnv({ SPROUTD_LINK_JOBS: "3" }, 8, 16 * GB)).toEqual({ SPROUTD_LINK_SPLIT_KB: "1024" });
+    expect(linkEnv({ SPROUTD_LINK_SPLIT_KB: "0", SPROUTD_LINK_JOBS: "1" }, 8, 16 * GB)).toEqual({});
+  });
+
+  test("the compile driver's verdict is read from its indented output", () => {
+    const output = 'noise\n{\n  "status": "admitted",\n  "out": "/x/module.so",\n  "abi": "ab",\n  "bytes": 1,\n  "compileMs": 2\n}\n';
+    expect(lastJson(output)).toEqual({ status: "admitted", out: "/x/module.so", abi: "ab", bytes: 1, compileMs: 2 });
+    expect(lastJson("nothing here\n")).toBeUndefined();
+  });
+
+  test("the bundler is the CLI's: the app entry, its directory and the compatibility date go in", async () => {
+    const dir = scratch();
+    write(
+      join(dir, "worker.js"),
+      'import { DurableObject } from "cloudflare:workers";\nimport { readFileSync } from "node:fs";\nexport class Room extends DurableObject {}\nexport default { fetch() { return new Response(typeof readFileSync); } };\n',
+    );
+    writeFileSync(join(dir, "wrangler.jsonc"), JSON.stringify({ name: "rooms", main: "worker.js", compatibility_date: "2026-11-17" }));
+    const p = readProject(join(dir, "wrangler.jsonc"));
+    const calls: unknown[][] = [];
+    const bundler = async (...args: unknown[]) => {
+      calls.push(args);
+      return { code: '// banner\nimport{a}from"cloudflare:workers";import"node:fs";const z=1;' };
+    };
+    const bundle = await bundleApp(p, bundler as never, dir);
+    expect(calls[0]).toEqual([p.main, dir, { compatibilityDate: "2026-11-17" }]);
+    // The runtime's wrapper hoists imports by line: the bundle comes back one import per line.
+    expect(bundle).toBe('// banner\nimport {a}from"cloudflare:workers";\nimport "node:fs";\nconst z=1;');
+  });
+
+  test("a bundle the CLI refuses is a refusal with the reason", async () => {
+    const { file } = project({});
+    const p = readProject(file);
+    const bundler = async () => {
+      throw new Error("could not bundle src.js:\n  Could not resolve: ./missing.js");
+    };
+    let error: CompileRefusal | undefined;
+    try {
+      await bundleApp(p, bundler as never, "x");
+    } catch (caught) {
+      if (!(caught instanceof CompileRefusal)) throw caught;
+      error = caught;
+    }
+    expect(error?.refusals[0]!.field).toBe("main");
+    expect(error?.refusals[0]!.reason).toMatch(/Could not resolve/);
+  });
+
+  test("a minifier's imports get the space and the line the runtime's hoisting reads", () => {
+    const minified = '// banner\nimport{a as b}from"x";import"node:string_decoder";const z=1;';
+    expect(normaliseImports(minified)).toBe('// banner\nimport {a as b}from"x";\nimport "node:string_decoder";\nconst z=1;');
+    expect(normaliseImports('import x from "y";\nconst a = 1;\n')).toBe('import x from "y";\nconst a = 1;\n');
+  });
+});
+
+describe("the kit checks its own files", () => {
+  function fakeKit() {
+    const root = scratch();
+    write(join(root, "compile"), "#!/usr/bin/env bun\n");
+    write(join(root, "build/a21/compile-app.ts"), "export {};\n");
+    write(join(root, "generation/manifest.json"), '{"abi":"x"}\n');
+    write(join(root, "generation/app-0/shared-prelude.js"), "// prelude\n");
+    write(join(root, "runtime/wrap.ts"), "export function wrapNativeFetchHandler() { return \"\"; }\n");
+    write(join(root, "runtime/bundle.ts"), "export async function bundleHandler() { return { code: \"\" }; }\n");
+    write(join(root, "runtime/compat.ts"), "export const WORKERS_COMPAT_FLOOR = \"2026-11-22\";\n");
+    write(join(root, "runtime/node-shims.ts"), "export const NODE_SHIMS = {};\n");
+    write(join(root, "runtime/PROVENANCE.md"), "runtime\n");
+    const files: Record<string, string> = {};
+    for (const rel of ["compile", "runtime/wrap.ts", "runtime/bundle.ts", "runtime/node-shims.ts", "runtime/compat.ts", "runtime/PROVENANCE.md", "build/a21/compile-app.ts", "generation/manifest.json", "generation/app-0/shared-prelude.js"]) files[rel] = sha256(readFileSync(join(root, rel)));
+    write(
+      join(root, "manifest.json"),
+      JSON.stringify({ version: "2026.12.22", abi: "a".repeat(64), generationDigests: { abi: "a".repeat(64) }, runtime: "bun>=1.3", hostTargets: ["linux-x64"], files }),
+    );
+    return root;
+  }
+
+  test("an untouched kit passes", () => {
+    const manifest = checkKit(fakeKit());
+    expect(manifest.version).toBe("2026.12.22");
+  });
+
+  test("a changed file is refused", () => {
+    const root = fakeKit();
+    write(join(root, "compile"), "#!/usr/bin/env bun\n// edited\n");
+    const error = refusal(() => checkKit(root));
+    expect(error.refusals[0]!.field).toBe("kit");
+    expect(error.refusals[0]!.reason).toMatch(/compile: sha256/);
+  });
+
+  test("a missing file is refused", () => {
+    const root = fakeKit();
+    rmSync(join(root, "generation/manifest.json"));
+    expect(refusal(() => checkKit(root)).refusals[0]!.reason).toMatch(/generation\/manifest.json: missing/);
+  });
+});
+
+describe("the packer's file set", () => {
+  function fakeGeneration() {
+    const root = scratch();
+    // Required, read, and carried.
+    for (const rel of [
+      "manifest.json",
+      "app-0/metadata.json",
+      "app-0/metadata.json.bin",
+      "app-0/worker.js",
+      "app-0/shared-prelude.js",
+      "app-0/c/porf.h",
+      "compiler/compiler/render.js",
+      "compiler/runtime/index.js",
+      "native-host/manifest.json",
+      "native-host/module-a.so",
+    ])
+      write(join(root, rel), "x\n");
+    // Not read to compile, never in a kit.
+    write(join(root, "native-host/native-host"), "x\n");
+    write(join(root, "native-host/libsprout-native.so"), "x\n");
+    write(join(root, "compiler/bench/bench.js"), "x\n");
+    write(join(root, "compiler/test262/test.js"), "x\n");
+    write(join(root, "app-1/metadata.json"), "x\n");
+    write(join(root, "a/whatever.js"), "x\n");
+    return root;
+  }
+
+  test("the generation's compile set is carried, the daemon and the rest are not", () => {
+    const files = generationFiles(fakeGeneration());
+    expect(files).toContain("app-0/metadata.json.bin");
+    expect(files).toContain("app-0/c/porf.h");
+    expect(files).toContain("compiler/compiler/render.js");
+    expect(files).toContain("compiler/runtime/index.js");
+    expect(files).toContain("native-host/manifest.json");
+    expect(files).toContain("native-host/module-a.so");
+    expect(files).not.toContain("native-host/native-host");
+    expect(files).not.toContain("native-host/libsprout-native.so");
+    expect(files.some((rel) => rel.startsWith("compiler/bench/") || rel.startsWith("compiler/test262/"))).toBe(false);
+    expect(files.some((rel) => rel.startsWith("app-1/") || rel === "a/whatever.js")).toBe(false);
+    for (const rel of files) for (const forbidden of FORBIDDEN) expect(rel === forbidden || rel.startsWith(`${forbidden}/`)).toBe(false);
+  });
+
+  test("a generation with a missing piece is not packed", () => {
+    const root = fakeGeneration();
+    rmSync(join(root, "app-0/c/porf.h"));
+    expect(() => generationFiles(root)).toThrow(/porf\.h is missing/);
+  });
+
+  test("the forbidden paths are never part of the compile set", () => {
+    for (const rel of ["native-host/native-host", "native-host/module-b.so", "native-host/libsprout-native.so", "src/sandbox-hardened.h", "deploy/x", "benchmarks/x", "prototype/x", "history/x", "app-0/c/porf.h"])
+      expect(generationFile(rel)).toBe(rel === "app-0/c/porf.h");
+  });
+});
+
+describe("static assets", () => {
+  test("the walk keys are /-rooted and typed; dotfiles and _headers are config", () => {
+    const dir = scratch();
+    write(join(dir, "index.html"), "<h1>hi</h1>");
+    write(join(dir, "sub/app.js"), "export const x = 1;\n");
+    write(join(dir, "_headers"), "/*\n  x: y\n");
+    write(join(dir, ".hidden"), "x");
+    const files = walkAssets(dir);
+    expect(Object.keys(files).sort()).toEqual(["/index.html", "/sub/app.js"]);
+    expect(files["/index.html"]!.type).toBe("text/html; charset=utf-8");
+    expect(files["/sub/app.js"]!.type).toBe("text/javascript; charset=utf-8");
+    expect(contentType("x.unknown")).toBe("application/octet-stream");
+  });
+});
+
+describe("the kit's packages pin", () => {
+  test("the runtime pipeline comes from the packages commit build/deps.ts pins for the generation", () => {
+    // One pin, not two: the kit's wrap.ts and the generation's shared prelude are built from the same commit.
+    expect(RUNTIME_WRAP.url).toContain(`/sproutboat/packages/${PORFFOR_PACKAGES_COMMIT}/`);
+    expect(RUNTIME_WRAP.url).toMatch(/^https:\/\/raw\.githubusercontent\.com\/sproutboat\/packages\/[0-9a-f]{40}\//);
+  });
+
+  test("build/kit.ts keeps no packages commit of its own", () => {
+    // A literal commit beside a sproutboat/packages URL is how the pin went stale last time (review 190, H1).
+    const source = readFileSync(join(import.meta.dir, "../build/kit.ts"), "utf8");
+    expect([...source.matchAll(/sproutboat\/packages\/([0-9a-f]{40})/g)].map((m) => m[1])).toEqual([]);
+  });
+});
+
+describe("what the packer takes out of a generation", () => {
+  const generation = "/home/runner/work/sproutd/sproutd/out/ci/generation";
+
+  test("absolute build paths and createdUTC do not survive into a packed file", () => {
+    const before = JSON.stringify({ createdUTC: "2026-12-08T01:02:03.000Z", sources: { "native-host.cpp": `${generation}/src/native-host.cpp` } });
+    const after = normaliseBuildDetail(before, generation);
+    expect(after).toContain('"createdUTC":"1970-01-01T00:00:00.000Z"');
+    expect(after).toContain("<generation>/src/native-host.cpp");
+    expect(buildPathsIn(after)).toEqual([]);
+    expect(JSON.parse(after).createdUTC).toBe("1970-01-01T00:00:00.000Z");
+  });
+
+  test("a home directory left in the text is reported, and the pack refuses it", () => {
+    expect(buildPathsIn(`{"zig":"/home/runner/.cache/sproutd/zig"}`)).toEqual(["/home/runner/.cache/sproutd/zig"]);
+    expect(buildPathsIn("no paths here")).toEqual([]);
+  });
+});
+
+describe("the compile's exit codes", () => {
+  /** A kit just real enough to pass checkKit, so the refusal under test is the one the CLI reports. */
+  function runnableKit() {
+    const root = scratch();
+    const source = readFileSync(join(import.meta.dir, "../kit/compile.ts"));
+    writeFileSync(join(root, "compile"), source);
+    write(join(root, "build/a21/compile-app.ts"), "export {};\n");
+    write(join(root, "generation/manifest.json"), '{"abi":"x"}\n');
+    write(join(root, "generation/app-0/shared-prelude.js"), "// prelude\n");
+    write(join(root, "runtime/wrap.ts"), "export function wrapNativeFetchHandler() { return \"\"; }\n");
+    write(join(root, "runtime/bundle.ts"), "export async function bundleHandler() { return { code: \"\" }; }\n");
+    write(join(root, "runtime/compat.ts"), "export const WORKERS_COMPAT_FLOOR = \"2026-11-22\";\n");
+    write(join(root, "runtime/node-shims.ts"), "export const NODE_SHIMS = {};\n");
+    write(join(root, "runtime/PROVENANCE.md"), "runtime\n");
+    write(join(root, "bearssl/bearssl-1234567.tar.gz"), "not really an archive\n");
+    const files: Record<string, string> = {};
+    for (const rel of ["compile", "runtime/wrap.ts", "runtime/bundle.ts", "runtime/node-shims.ts", "runtime/compat.ts", "runtime/PROVENANCE.md", "build/a21/compile-app.ts", "generation/manifest.json", "generation/app-0/shared-prelude.js", "bearssl/bearssl-1234567.tar.gz"])
+      files[rel] = sha256(readFileSync(join(root, rel)));
+    write(
+      join(root, "manifest.json"),
+      JSON.stringify({ version: "2026.12.22", abi: "a".repeat(64), generationDigests: { abi: "a".repeat(64) }, runtime: "bun>=1.3", hostTargets: ["linux-x64"], files }),
+    );
+    return root;
+  }
+
+  const run = (kit: string, args: string[]) => {
+    const child = Bun.spawnSync([process.execPath, join(kit, "compile"), ...args], { stdout: "pipe", stderr: "pipe" });
+    const lines = child.stderr.toString().split("\n").filter((line) => line.trim() !== "");
+    const objects = lines.flatMap((line) => {
+      try {
+        const value = JSON.parse(line);
+        return value && typeof value === "object" ? [value] : [];
+      } catch {
+        return [];
+      }
+    });
+    return { code: child.exitCode, stderr: child.stderr.toString(), objects };
+  };
+
+  test("a refused wrangler field exits 2 with a JSON line naming the field", () => {
+    const kit = runnableKit();
+    const { file } = project({ hyperdrive: [{ binding: "DB" }] });
+    const out = join(scratch(), "out");
+    const result = run(kit, ["--wrangler", file, "--out", out]);
+    expect(result.code).toBe(2);
+    expect(result.objects).toEqual([{ reason: expect.stringContaining("no engine"), field: "hyperdrive" }]);
+  });
+
+  test("a tampered kit exits 2 and names the kit", () => {
+    const kit = runnableKit();
+    write(join(kit, "generation/manifest.json"), '{"abi":"edited"}\n');
+    const { file } = project({});
+    const result = run(kit, ["--wrangler", file, "--out", join(scratch(), "out")]);
+    expect(result.code).toBe(2);
+    expect(result.objects[0]).toMatchObject({ field: "kit" });
+    expect(result.objects[0]!.reason).toMatch(/does not match its manifest\.json/);
+  });
+
+  test("a missing argument exits 2, not a crash", () => {
+    const result = run(runnableKit(), ["--wrangler"]);
+    expect(result.code).toBe(2);
+    expect(result.objects[0]).toMatchObject({ field: "arguments" });
+  });
+});

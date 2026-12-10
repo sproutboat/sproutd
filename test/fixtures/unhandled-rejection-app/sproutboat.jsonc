@@ -1,0 +1,6 @@
+{
+  "name": "unhandled-rejection",
+  "main": "src/index.js",
+  "compatibility_date": "2026-10-24",
+  "d1_databases": ["DB"]
+}

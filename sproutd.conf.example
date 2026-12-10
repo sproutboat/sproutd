@@ -1,0 +1,53 @@
+# The config `native-host serve CONFIG` reads (`sproutd serve` writes one like it): one
+# directive per line; relative paths are resolved against this file's directory. SIGHUP
+# re-reads it and applies what changed (apps, hosts, limits, rates, logging); runtime,
+# state, port, listen, sandbox, rlimit-cpu, rlimit-data, boot, admin and path-routing need
+# a restart (docs/operations.md).
+runtime generation          # module-a.so and libsprout-native.so of one ABI generation
+state /var/lib/sproutd      # app state in /var/lib/sproutd/<id>, created on first start
+port 8787                   # 127.0.0.1 and ::1; put a proxy in front for HTTPS
+sandbox open                # rlimits only: no per-app uid, cgroup, Landlock, seccomp or disk quota.
+                            # The open build's default, and it refuses `sandbox hardened`; sproutd serve
+                            # writes this. rlimit-cpu and rlimit-data tune it.
+# rlimit-data 96            # MiB a worker's private writable memory may grow over its baseline; default 96
+# rlimit-cpu 21600          # seconds of CPU a worker may use in all, a backstop; default 6 hours, 0 for none
+reap-ms 300000              # stop a worker after 5 idle minutes; the next request wakes it.
+                            # A worker with timers or fetches still pending (ctx.waitUntil) is
+                            # kept until they finish, at most 30 s past this.
+# log-max 8388608           # an app's log (STATE/<id>.log: console output, uncaught errors) past
+                            # this many bytes moves to <id>.log.1; default 8 MiB
+# log-max-age 7             # and no line is kept longer than this many days (0: no limit)
+# log-rate 4194304          # most bytes a second one app's console output may take (the host stops reading its pipe
+                            # past that and the worker's write waits); the host as a whole takes 16 times this
+# request-log on            # also one line per request in the app's log (default off)
+# path-routing on           # also serve /<id>/... on hosts without a route (diagnostics only)
+# listen 0.0.0.0            # the address the frontend binds; default 127.0.0.1 and ::1 (--listen). Needs a restart.
+admin /run/sproutd/admin.sock  # deploy/remove/host while running; mode 0600. sproutd serve points
+                            # this at its state directory, beside the operator API's socket.
+# data-helper /opt/sproutd/bin/sproutd-api   # the binary `data-exec` runs as the app's own user for the agent's D1 and R2
+                            # data routes (deploy/api-rs/AGENT.md, section 7). Must be executable by every app uid. Unset: the
+                            # admin verb answers an error and the agent's data routes answer 503 storage-unavailable.
+# egress-allow 10.0.0.5     # fetch() may reach these addresses although they are private
+                            # (comma-separated; "*" for all). Public addresses need nothing.
+# trusted-proxies 127.0.0.1  # a front proxy on these addresses vouches for the TLS headers: request.url is https, request.cf has the TLS facts
+                            # (comma-separated addresses or CIDR ranges, no "*"; read at start, not by a reload)
+# drain-ms 30000            # on SIGTERM: stop listening, finish what is in flight, exit; a second
+                            # SIGTERM exits at once
+# versions-keep 10          # deploys are stored versions (STATE/<id>.versions); keep the newest 10
+                            # per app for `rollback` (0: store nothing, load modules in place)
+# boot lazy                 # start every app asleep (each wakes on its first request or trigger):
+                            # a restart overlapped with the old daemon then adds no memory at once
+# Admin changes are not written back here. sproutd keeps what it serves, admin changes
+# included, in STATE/.sproutd/apps and restores it at start; an app whose lines here
+# changed since follows this file.
+
+app blog apps/blog.so       # app module compiled against this generation's ABI
+host blog blog.example.com
+host blog www.blog.example.com
+secrets blog secrets/blog.env   # NAME=VALUE lines, handed to the worker at its start
+limits blog cpu-ms 500 wall-ms 10000 memory-mb 64   # per request CPU and wall budget, worker
+                            # memory; defaults 2000, 30000 and 32. Any subset.
+rate blog 50 100             # at most 50 requests a second, 100 at once; past it 429 + Retry-After
+
+app shop apps/shop.so
+host shop shop.example.com

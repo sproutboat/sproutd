@@ -1,0 +1,1 @@
+{"chunks":["a","b"],"transformed":["X","Y"],"first":{"value":"hello","done":false},"done":true,"locked":false,"lockError":true,"cancelReason":"stop","error":"broken","tee":[[1,2],[1,2]],"pulled":[3,4],"pending":"later","bytes":[7,8],"byob":[9,10]}

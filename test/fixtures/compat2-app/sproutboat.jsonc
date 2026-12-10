@@ -1,0 +1,9 @@
+{
+  // test/compat2-smoke.ts: the compatibility wave 2 fixes, one route each (formData, a Date bound to D1, Date parse shapes, request.url and request.cf behind
+  // a trusted proxy, native scrypt, an array store of a prototype-less object). Compiling it is itself a check: it names members and builtins that used to
+  // reject an app (styles, refresh, disable, Symbol.asyncDispose ??=, Intl, names that looked like intrinsics).
+  "name": "compat2",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-20",
+  "d1_databases": ["DB"],
+}

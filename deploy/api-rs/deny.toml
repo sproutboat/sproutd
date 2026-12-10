@@ -1,0 +1,57 @@
+# cargo-deny configuration for deploy/api-rs.
+#
+# This is the pre-publish licence gate for the only Rust crate in the tree.
+# The allow-list is what an Apache-2.0 distribution can carry statically or
+# dynamically: permissive licences, plus MPL-2.0 for file-level weak copyleft.
+# Anything cargo-deny reports outside this list is a finding to review, not a
+# licence to add silently: record it in the PR and decide before publishing.
+#
+# Run: cargo deny --manifest-path deploy/api-rs/Cargo.toml check licenses
+
+[licenses]
+version = 2
+# crates.io metadata is usually exact; ask for a high confidence so an
+# ambiguous crate fails instead of guessing.
+confidence-threshold = 0.93
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Unicode-3.0",
+  "Zlib",
+  "MPL-2.0",
+]
+# Still exact-match only: no blanket "Apache-2.0 WITH LLVM-exception" or
+# "MIT OR Apache-2.0" shortcuts. crates that cannot be resolved are listed by
+# cargo-deny and reviewed.
+exceptions = []
+# This crate is publish = false. Its own licence field is checked by
+# build/prepublish-check.ts; cargo-deny's licence check is about the crates it
+# pulls in, so do not report the crate against itself.
+private = { ignore = true }
+
+# Do not silence the multiple-versions and duplicate checks here; the gate only
+# runs the licence check, and this section documents that choices stay visible.
+[bans]
+multiple-versions = "warn"
+wildcards = "warn"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+
+[advisories]
+# One ignore, with its reason. Anything else cargo-deny reports is a finding to fix, not to silence here.
+ignore = [
+  # curve25519-dalek 4.1.3 (through x25519-dalek 2): the AVX-512 backend is built only on nightly in 4.0-4.1.3 (CI uses stable), and
+  # the advisory itself says the x-only multiplication x25519-dalek does is unaffected. Sealing is X25519 only: no Edwards or
+  # Ristretto math, no ed25519. The patched line is curve25519-dalek >= 5.1.0, which x25519-dalek 2.0.1 (^4) cannot use.
+  #
+  # TODO(before publishing): move to x25519-dalek = "3" with curve25519-dalek locked >= 5.1.0 (not 5.0.x: a `-C target-cpu=native` build there selects
+  # the affected backend on stable), then re-run tests/seal_vector.rs and tests/seal_v2.rs and drop this ignore.
+  { id = "RUSTSEC-2026-0620", reason = "x25519 x-only path unaffected; stable toolchain cannot select the AVX-512 backend on 4.1.x" },
+]

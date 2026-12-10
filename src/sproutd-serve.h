@@ -1,0 +1,1364 @@
+// `sproutd`: the binary-first front door of the open sproutd (docs/operations.md, "Open mode"). The same executable as
+// native-host, reached by the name it is run under (`sproutd` is a link to it): main() hands over to sproutd_main() below when argv[0] is `sproutd`.
+//
+//   sproutd serve TARGET... [--listen [HOST:]PORT | -s http=[HOST|*]:PORT] [--state DIR | --data-dir DIR] [--runtime DIR] [--reap-ms N] [--memory-mb N]
+//                           [--cpu-ms N] [--wall-ms N] [--rescan-ms N] [--remove-grace-ms N] [--shutdown-delay-ms N] [--experimental] [-w] [-h]
+//   sproutd status | health | list | isolation | logs ID [LINES] | tail ID... | reload | token [--state DIR]
+//
+// TARGET is a wrangler.jsonc (one app), a directory holding one (one app), or a directory of such directories (an apps folder, watched). An app is
+// compiled ahead of time: its directory holds `module.so` (or `.sproutboat/build/sproutd/module.so`) and the wrangler file, which `sproutboat build` writes
+// beside it with a `build.json`. Read from the file at serve time: routes (`routes` / `workers_dev`), limits, service bindings and `vars`. Secrets come from
+// `.dev.vars` (Wrangler's local secrets file) and `secrets.env` in the app's directory. Binding NAMES (KV, D1, R2, Durable Objects, queues) are compiled into the
+// module, so serve only checks the file against build.json and says when a rebuild is needed; their data lives under the state directory. See src/sproutd-wrangler.h.
+//
+// What this process is: a small supervisor. It writes the daemon's config, runs `native-host serve` as its child with the open sandbox provider
+// (`sandbox open`: rlimits, no uid, no cgroup, no Landlock or seccomp: src/sandbox-open.h), and then keeps the daemon in step with the folder:
+// a new, changed or removed app is made a deploy, an unhost/host or a remove on the daemon's own admin socket (0600, in a 0700 directory, used by this process
+// alone). Operators talk to this process instead: an HTTP API on a unix socket (0600) that needs a bearer token (src/sproutd-serve.h, "the operator API"). A deploy is the
+// engine's blue/green one: the new version takes over between requests, and a module that fails to load leaves the old version serving.
+//
+// Every module is copied once, hashed as it is copied, and the daemon is told to deploy the copy, so a file being rewritten while it is read never
+// changes what the daemon loaded (the copy is the version). A removed folder is a removal only after a grace period: an atomic swap that renames
+// the old folder away and the new one in must not take an app down for the moment between the two renames. Removing never deletes data.
+//
+// Linux only (inotify, signalfd, prctl): like the rest of the daemon.
+#pragma once
+#include "assets-serve.h"
+#include "sha256.h"
+#include "sproutd-wrangler.h"
+#include <algorithm>
+#include <arpa/inet.h>
+#include <cerrno>
+#include <csignal>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <fcntl.h>
+#include <map>
+#include <netinet/in.h>
+#include <poll.h>
+#include <set>
+#include <string>
+#include <strings.h>
+#include <sys/inotify.h>
+#include <sys/prctl.h>
+#include <sys/signalfd.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+#include <vector>
+
+namespace sproutd_cli {
+
+static double mono() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + (double)t.tv_nsec / 1e9; }
+static void say(const std::string& line) { fprintf(stderr, "sproutd: %s\n", line.c_str()); }
+
+static bool read_file(const std::string& path, std::string& out, size_t limit = 64u << 20) {
+  int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  out.clear();
+  char buf[65536];
+  ssize_t n;
+  while ((n = read(fd, buf, sizeof(buf))) > 0) {
+    out.append(buf, (size_t)n);
+    if (out.size() > limit) { close(fd); return false; }
+  }
+  close(fd);
+  return n == 0;
+}
+// Write FILE atomically: a temporary beside it, fsynced, renamed over it.
+static bool write_atomic(const std::string& path, const std::string& data, mode_t mode) {
+  const std::string tmp = path + ".tmp" + std::to_string(getpid());
+  int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, mode);
+  if (fd < 0) return false;
+  size_t at = 0;
+  while (at < data.size()) {
+    ssize_t n = write(fd, data.data() + at, data.size() - at);
+    if (n < 0) { if (errno == EINTR) continue; close(fd); unlink(tmp.c_str()); return false; }
+    at += (size_t)n;
+  }
+  const bool synced = !fsync(fd);
+  close(fd);
+  if (!synced || rename(tmp.c_str(), path.c_str())) { unlink(tmp.c_str()); return false; }
+  return true;
+}
+static bool is_dir(const std::string& path) { struct stat st; return !stat(path.c_str(), &st) && S_ISDIR(st.st_mode); }
+static bool is_file(const std::string& path) { struct stat st; return !stat(path.c_str(), &st) && S_ISREG(st.st_mode); }
+static std::string dirname_of(const std::string& p) { const size_t s = p.rfind('/'); return s == std::string::npos ? "." : s == 0 ? "/" : p.substr(0, s); }
+static std::string basename_of(const std::string& p) { const size_t s = p.rfind('/'); return s == std::string::npos ? p : p.substr(s + 1); }
+static std::string absolute(const std::string& p) {
+  char* real = realpath(p.c_str(), nullptr);
+  if (real) { std::string out = real; free(real); return out; }
+  char cwd[4096];
+  if (p.empty() || p[0] == '/' || !getcwd(cwd, sizeof(cwd))) return p;
+  return std::string(cwd) + "/" + p;
+}
+static bool mkdir_private(const std::string& path) {
+  if (mkdir(path.c_str(), 0700) && errno != EEXIST) return false;
+  struct stat st;
+  if (lstat(path.c_str(), &st) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid()) return false;
+  if ((st.st_mode & 077) && chmod(path.c_str(), 0700)) return false;
+  return true;
+}
+
+// ---- the admin socket, as a client ----
+
+// Send LINE to the daemon's admin socket and read everything it answers until it closes. Empty `out` and false on a failure.
+static bool admin_call(const std::string& socket_path, const std::string& line, std::string& out, int timeout_ms = 60000) {
+  out.clear();
+  sockaddr_un a{};
+  a.sun_family = AF_UNIX;
+  if (socket_path.size() >= sizeof(a.sun_path)) return false;
+  memcpy(a.sun_path, socket_path.c_str(), socket_path.size() + 1);
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return false;
+  if (connect(fd, (sockaddr*)&a, sizeof(a))) { close(fd); return false; }
+  const std::string text = line + "\n";
+  if (send(fd, text.data(), text.size(), MSG_NOSIGNAL) != (ssize_t)text.size()) { close(fd); return false; }
+  shutdown(fd, SHUT_WR);
+  const double until = mono() + timeout_ms / 1000.0;
+  for (;;) {
+    const int left = (int)((until - mono()) * 1000);
+    if (left <= 0) { close(fd); return false; }
+    pollfd p{fd, POLLIN, 0};
+    const int r = poll(&p, 1, left);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) { close(fd); return false; }
+    char buf[8192];
+    const ssize_t n = read(fd, buf, sizeof(buf));
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) break;
+    out.append(buf, (size_t)n);
+    if (out.size() > (64u << 20)) break;
+  }
+  close(fd);
+  while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+  return true;
+}
+static bool ok_reply(const std::string& reply) { return !reply.compare(0, 2, "ok"); }
+
+// ---- the apps folder ----
+
+struct Desired {
+  std::string id, dir, module, wrangler;
+  std::vector<std::string> routes, services, notes;
+  std::string assets;  // the daemon's config token for the app's static assets (assetsrv::encode), empty for none
+  // The app's environment (wrangler vars, .dev.vars, secrets.env, merged: the daemon's secrets file as text; empty for none).
+  std::string env_text;
+  long cpu_ms = -1;
+  // What the files are now, for "stable for two scans" and for noticing a change cheaply.
+  std::string stamp;
+};
+
+struct Options {
+  std::vector<std::string> targets;
+  std::string state, runtime, listen_host = "127.0.0.1";
+  long port = 8787, reap_ms = 300000, memory_mb = -1, cpu_ms = -1, wall_ms = -1, rescan_ms = 1000, grace_ms = 5000;
+  // The polite stop (workerd's shutdownDelayMs): after the first SIGTERM the daemon goes on serving this long, with /ready already answering 503, before it drains.
+  long shutdown_delay_ms = 5000;
+  bool experimental = false;  // --experimental: accept the partly served wrangler fields (sproutd::field_table, kind P)
+};
+
+static std::string stamp_of(const std::string& path) {
+  struct stat st;
+  if (stat(path.c_str(), &st)) return "-";
+  return std::to_string((long long)st.st_size) + "." + std::to_string((long long)st.st_mtim.tv_sec) + "." + std::to_string((long long)st.st_mtim.tv_nsec) + "." + std::to_string((unsigned long long)st.st_ino);
+}
+
+static std::string find_wrangler(const std::string& dir) {
+  for (const char* n : {"wrangler.jsonc", "wrangler.json"}) if (is_file(dir + "/" + n)) return dir + "/" + n;
+  return "";
+}
+static std::string find_module(const std::string& dir) {
+  for (const char* n : {"module.so", ".sproutboat/build/sproutd/module.so"}) if (is_file(dir + "/" + n)) return dir + "/" + n;
+  return "";
+}
+
+// One app directory: its module (none yet means it is still being built: not an error), its wrangler file and its secrets. Errors that make the app
+// unservable as written go to `problem`.
+static bool read_app(const std::string& dir, const std::string& wrangler_override, bool experimental, Desired& d, std::string& problem, bool& building) {
+  building = false;
+  d = Desired();
+  d.dir = dir;
+  d.module = find_module(dir);
+  if (d.module.empty()) { building = true; return false; }
+  d.wrangler = wrangler_override.empty() ? find_wrangler(dir) : wrangler_override;
+  std::string text = "{}";
+  if (!d.wrangler.empty() && !read_file(d.wrangler, text, 1u << 20)) { problem = "cannot read " + d.wrangler; return false; }
+  sproutd::AppConfig c;
+  std::string fallback = basename_of(dir);
+  sproutd::ReadOptions read_options;
+  read_options.experimental = experimental;
+  if (!sproutd::read_wrangler(text, fallback, c, problem, read_options)) { problem = (d.wrangler.empty() ? dir : d.wrangler) + ": " + problem; return false; }
+  d.id = c.name;
+  d.routes = c.routes;
+  d.services = c.services;
+  if (c.assets.present) {
+    // The directory is relative to the wrangler file, as Wrangler reads it; it must exist now (like workerd, an app whose assets are missing is not served).
+    const std::string base = d.wrangler.empty() ? dir : dirname_of(d.wrangler);
+    std::string where = c.assets.directory[0] == '/' ? c.assets.directory : base + "/" + c.assets.directory;
+    if (!is_dir(where)) { problem = (d.wrangler.empty() ? dir : d.wrangler) + ": assets.directory: " + c.assets.directory + ": not a directory (run the build that makes it first)"; return false; }
+    assetsrv::Conf ac;
+    ac.dir = absolute(where);
+    assetsrv::parse_html(c.assets.html, ac.html);
+    assetsrv::parse_not_found(c.assets.not_found, ac.not_found);
+    ac.worker = c.assets.worker;
+    ac.first_all = c.assets.first_all;
+    ac.first = c.assets.first;
+    d.assets = assetsrv::encode(ac);
+  }
+  d.cpu_ms = c.cpu_ms;
+  d.notes = c.notes;
+  // The environment: the file's string vars, then .dev.vars (Wrangler's local secrets file), then secrets.env (the daemon's format), later ones winning.
+  sproutd::EnvList vars = c.vars, dev_vars, secrets_env;
+  const std::string dev_path = dir + "/.dev.vars", secrets_path = dir + "/secrets.env";
+  std::string raw;
+  if (is_file(dev_path)) {
+    if (!read_file(dev_path, raw, 1u << 20)) { problem = "cannot read " + dev_path; return false; }
+    sproutd::parse_dotenv(raw, dev_vars, d.notes, ".dev.vars");
+  }
+  if (is_file(secrets_path)) {
+    if (!read_file(secrets_path, raw, 1u << 20)) { problem = "cannot read " + secrets_path; return false; }
+    std::string why;
+    if (!sproutd::parse_secrets_env(raw, secrets_env, why)) { problem = secrets_path + ": " + why; return false; }
+  }
+  d.env_text = sproutd::env_file_text({&vars, &dev_vars, &secrets_env});
+  if (d.env_text.size() > sproutd::kEnvFileMax) { problem = dir + ": the app's vars and secrets are " + std::to_string(d.env_text.size()) + " bytes; the daemon takes at most " + std::to_string(sproutd::kEnvFileMax); return false; }
+  // The build's own account of the module (build.json beside it): what the file may change without a build, and what it may not.
+  const std::string info_path = dirname_of(d.module) + "/build.json";
+  if (is_file(info_path)) {
+    sproutd::BuildInfo built;
+    std::string why;
+    if (!read_file(info_path, raw, 1u << 20) || !sproutd::read_build_info(raw, built, why)) d.notes.push_back(info_path + " is not a build.json this daemon reads" + (why.empty() ? "" : ": " + why) + ": bindings and vars are whatever the module was built with");
+    else {
+      std::vector<std::string> names;
+      for (const auto* list : {&vars, &dev_vars, &secrets_env}) for (const auto& e : *list) names.push_back(e.first);
+      sproutd::compare_build(c, built, names, d.notes);
+    }
+  } else {
+    d.notes.push_back("no build.json beside the module: vars and bindings are whatever the module was built with (`sproutboat build` writes one)");
+  }
+  d.stamp = stamp_of(d.module) + "|" + stamp_of(d.wrangler) + "|" + stamp_of(dev_path) + "|" + stamp_of(secrets_path) + "|" + stamp_of(info_path);
+  return true;
+}
+
+struct Scan {
+  std::map<std::string, Desired> apps;
+  std::vector<std::string> problems, watch_dirs;
+  std::set<std::string> building;
+  std::set<std::string> held;  // directories whose files cannot be served as written right now (a bad wrangler file, a malformed secrets.env)
+};
+
+// Every target, now.
+static Scan scan(const Options& o) {
+  Scan s;
+  auto add = [&](Desired&& d, const std::string& from) {
+    if (s.apps.count(d.id)) { s.problems.push_back(from + ": the app id " + d.id + " is already taken by " + s.apps[d.id].dir); return; }
+    s.apps.emplace(d.id, std::move(d));
+  };
+  auto one = [&](const std::string& dir, const std::string& wrangler) {
+    s.watch_dirs.push_back(dir);
+    if (!find_module(dir).empty()) s.watch_dirs.push_back(dirname_of(find_module(dir)));
+    else if (is_dir(dir + "/.sproutboat/build/sproutd")) s.watch_dirs.push_back(dir + "/.sproutboat/build/sproutd");
+    Desired d;
+    std::string problem;
+    bool building = false;
+    if (read_app(dir, wrangler, o.experimental, d, problem, building)) add(std::move(d), dir);
+    else if (building) s.building.insert(dir);
+    else { s.problems.push_back(problem); s.held.insert(dir); }
+  };
+  for (const std::string& t : o.targets) {
+    if (is_file(t)) one(dirname_of(t), t);  // a wrangler file: one app, its directory
+    else if (is_dir(t)) {
+      if (!find_wrangler(t).empty() || !find_module(t).empty()) one(t, "");
+      else {
+        s.watch_dirs.push_back(t);
+        std::vector<std::string> names;
+        if (DIR* d = opendir(t.c_str())) {
+          while (dirent* e = readdir(d)) if (e->d_name[0] != '.') names.push_back(e->d_name);
+          closedir(d);
+        }
+        std::sort(names.begin(), names.end());
+        for (const std::string& n : names) if (is_dir(t + "/" + n)) one(t + "/" + n, "");
+      }
+    } else s.problems.push_back(t + ": no such file or directory");
+  }
+  // A route can belong to one app: the first app by id keeps it, a later one is told. (A config that routed one name to two apps would not start.)
+  std::map<std::string, std::string> taken;
+  for (auto& [id, d] : s.apps) {
+    std::vector<std::string> kept;
+    for (const auto& r : d.routes) {
+      auto t = taken.emplace(r, id);
+      if (t.second) kept.push_back(r);
+      else s.problems.push_back("route " + r + " of " + id + " is already routed to " + t.first->second);
+    }
+    d.routes = kept;
+  }
+  return s;
+}
+
+// ---- the daemon, as a child ----
+
+struct Deployed {
+  std::string sha, secrets_sha, hosts, limits, services, assets;
+  std::string copy, secrets_copy;  // the staged files' names (in mods/) the daemon was last given
+};
+
+struct Serve {
+  Options o;
+  std::string data, conf, mods, admin, admin_note;
+  pid_t daemon = -1;
+  int out_fd = -1, inotify_fd = -1, signal_fd = -1;
+  std::map<std::string, Deployed> applied;           // what the daemon holds for each app, as this process last made it
+  std::map<std::string, std::string> staged_sha;     // app -> sha of its staged module copy
+  std::map<std::string, std::string> failed;         // app -> "sha:secretsSha" that did not load: not tried again until it changes
+  std::map<std::string, std::string> last_stamp;     // app -> stamp at the previous scan (stable for two scans before it is read)
+  std::map<std::string, double> missing_since;
+  std::map<std::string, std::string> app_dir;        // app -> the directory it was last read from (a broken edit there keeps the app, it does not remove it)
+  std::map<std::string, int> watches;                // directory -> watch descriptor
+  std::set<std::string> reported;                    // problems already said
+  bool watching = true, inotify_failed = false;
+
+  // The staged copies of an app's files, kept while its files' stamp does not change: a module is read and hashed when it changes, not every scan.
+  struct Staged { std::string stamp, sha, copy, secrets_sha, secrets_copy; };
+  std::map<std::string, Staged> cache;
+  bool staged(const Desired& d, Staged& out) {
+    Staged& c = cache[d.id];
+    if (c.stamp != d.stamp || c.sha.empty()) {
+      Staged n;
+      n.stamp = d.stamp;
+      if (!stage(d.id, d.module, ".so", 0644, n.sha, n.copy)) { say("cannot read " + d.module); return false; }
+      if (!d.env_text.empty() && !stage_text(d.id, d.env_text, ".secrets", 0600, n.secrets_sha, n.secrets_copy)) { say("cannot write the environment of " + d.id + " into " + mods); return false; }
+      c = n;
+    }
+    out = c;
+    return true;
+  }
+  // Copy FILE to MODS/ID-SHA16.EXT as it is hashed: what is hashed is what is copied. Returns the sha (hex, 64) and the copy's path.
+  bool stage(const std::string& id, const std::string& file, const char* ext, mode_t mode, std::string& sha, std::string& copy) {
+    std::string data_in;
+    if (!read_file(file, data_in)) return false;
+    return stage_text(id, data_in, ext, mode, sha, copy);
+  }
+  bool stage_text(const std::string& id, const std::string& text, const char* ext, mode_t mode, std::string& sha, std::string& copy) {
+    sha = sha256_hex(text);
+    copy = mods + "/" + id + "-" + sha.substr(0, 16) + ext;
+    if (is_file(copy)) { struct stat st; if (!stat(copy.c_str(), &st) && (size_t)st.st_size == text.size()) return true; }
+    return write_atomic(copy, text, mode);
+  }
+  // Remove the staged files of ID (ID-<16 hex>.so and .secrets) except the ones named in KEEP (file names, not paths).
+  void prune(const std::string& id, const std::set<std::string>& keep) {
+    DIR* d = opendir(mods.c_str());
+    if (!d) return;
+    std::vector<std::string> doomed;
+    const std::string prefix = id + "-";
+    while (dirent* e = readdir(d)) {
+      const std::string n = e->d_name;
+      if (n.compare(0, prefix.size(), prefix) || n.size() < prefix.size() + 17) continue;
+      const std::string hex = n.substr(prefix.size(), 16);
+      if (hex.find_first_not_of("0123456789abcdef") != std::string::npos || n[prefix.size() + 16] != '.') continue;
+      if (!keep.count(n)) doomed.push_back(n);
+    }
+    closedir(d);
+    for (const auto& n : doomed) unlink((mods + "/" + n).c_str());
+  }
+
+  static std::string join(const std::vector<std::string>& v, const char* sep) { std::string out; for (const auto& s : v) { if (!out.empty()) out += sep; out += s; } return out; }
+  std::string limits_words(const Desired& d) const {
+    std::string w;
+    const long cpu = d.cpu_ms >= 0 ? d.cpu_ms : o.cpu_ms;
+    if (cpu >= 0) w += " cpu-ms " + std::to_string(cpu);
+    if (o.wall_ms >= 0) w += " wall-ms " + std::to_string(o.wall_ms);
+    if (o.memory_mb >= 0) w += " memory-mb " + std::to_string(o.memory_mb);
+    return w;
+  }
+
+  // The daemon's config: the settings, and every app found so far (the daemon starts them asleep: `boot lazy`).
+  std::string config_text(const Scan& s, std::map<std::string, Deployed>& boot) {
+    std::string c = "# written by sproutd serve: do not edit; it is rewritten at every start\n";
+    c += "runtime " + o.runtime + "\nstate " + data + "\nport " + std::to_string(o.port) + "\n";
+    if (o.listen_host != "127.0.0.1") c += "listen " + o.listen_host + "\n";
+    c += "admin " + admin + "\nsandbox open\nboot lazy\nreap-ms " + std::to_string(o.reap_ms) + "\ndrain-ms 10000\n";
+    c += "shutdown-delay-ms " + std::to_string(o.shutdown_delay_ms) + "\nready-path on\n";
+    for (const auto& [id, d] : s.apps) {
+      Staged st;
+      if (!staged(d, st)) continue;
+      c += "app " + id + " " + st.copy + "\n";
+      Deployed dep;
+      dep.sha = st.sha;
+      dep.copy = basename_of(st.copy);
+      if (!st.secrets_copy.empty()) { c += "secrets " + id + " " + st.secrets_copy + "\n"; dep.secrets_sha = st.secrets_sha; dep.secrets_copy = basename_of(st.secrets_copy); }
+      for (const auto& r : d.routes) c += "host " + id + " " + r + "\n";
+      const std::string lim = limits_words(d);
+      if (!lim.empty()) c += "limits " + id + lim + "\n";
+      if (!d.services.empty()) c += "services " + id + " " + join(d.services, ",") + "\n";
+      if (!d.assets.empty()) c += "assets " + id + " " + d.assets + "\n";
+      dep.hosts = join(d.routes, " ");
+      dep.limits = lim;
+      dep.services = join(d.services, ",");
+      dep.assets = d.assets;
+      boot[id] = dep;
+    }
+    return c;
+  }
+
+  void report(const Scan& s) {
+    for (const auto& p : s.problems) if (reported.insert(p).second) say("skipped: " + p);
+    for (const auto& [id, d] : s.apps) for (const auto& n : d.notes) if (reported.insert(id + ": " + n).second) say(id + ": " + n);
+  }
+
+  // ---- watching ----
+  void watch(const Scan& s) {
+    if (!watching || inotify_fd < 0) return;
+    std::set<std::string> want(s.watch_dirs.begin(), s.watch_dirs.end());
+    for (const auto& dir : want) {
+      if (watches.count(dir) || !is_dir(dir)) continue;
+      const int wd = inotify_add_watch(inotify_fd, dir.c_str(), IN_CREATE | IN_MOVED_TO | IN_MOVED_FROM | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF | IN_CLOSE_WRITE | IN_ATTRIB);
+      if (wd < 0) { if (!inotify_failed) { inotify_failed = true; say(std::string("cannot watch folders (") + strerror(errno) + "): rescanning every " + std::to_string(o.rescan_ms) + " ms instead"); } continue; }
+      watches[dir] = wd;
+    }
+    for (auto it = watches.begin(); it != watches.end();) {
+      if (want.count(it->first) && is_dir(it->first)) { ++it; continue; }
+      inotify_rm_watch(inotify_fd, it->second);
+      it = watches.erase(it);
+    }
+  }
+  // True when anything happened in a watched directory. A directory that was replaced (an atomic swap) drops its watch: forget it, so the next scan re-adds.
+  bool drain_events() {
+    bool any = false;
+    char buf[8192] __attribute__((aligned(__alignof__(inotify_event))));
+    for (;;) {
+      const ssize_t n = read(inotify_fd, buf, sizeof(buf));
+      if (n <= 0) break;
+      any = true;
+      for (char* p = buf; p < buf + n;) {
+        const auto* e = (const inotify_event*)p;
+        if (e->mask & (IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF)) for (auto it = watches.begin(); it != watches.end(); ++it) if (it->second == e->wd) { watches.erase(it); break; }
+        p += sizeof(inotify_event) + e->len;
+      }
+    }
+    return any;
+  }
+
+  // ---- reconcile: make the daemon hold what the folder holds ----
+  std::string admin_line(const std::string& line) { std::string r; if (!admin_call(admin, line, r)) return "error the daemon did not answer"; return r; }
+
+  struct Live { std::string state, module; std::set<std::string> hosts; };
+  bool read_list(std::map<std::string, Live>& live) {
+    std::string r;
+    if (!admin_call(admin, "list", r)) return false;
+    size_t at = 0;
+    while (at < r.size()) {
+      size_t end = r.find('\n', at);
+      if (end == std::string::npos) end = r.size();
+      const std::string line = r.substr(at, end - at);
+      at = end + 1;
+      if (line.compare(0, 4, "app ")) continue;
+      std::vector<std::string> w;
+      size_t p = 0;
+      while ((p = line.find_first_not_of(' ', p)) != std::string::npos) { size_t q = line.find(' ', p); w.push_back(line.substr(p, q == std::string::npos ? std::string::npos : q - p)); if (q == std::string::npos) break; p = q; }
+      if (w.size() < 4) continue;
+      Live l;
+      l.state = w[2];
+      l.module = w[3];
+      for (size_t i = 4; i < w.size(); i++) l.hosts.insert(w[i]);
+      live[w[1]] = l;
+    }
+    return true;
+  }
+  static std::string vid_of(const std::string& module_path) {
+    const std::string n = basename_of(module_path);
+    return n.size() == 19 && !n.compare(16, 3, ".so") ? n.substr(0, 16) : "";
+  }
+
+  // One pass. `first`: the daemon has just started from this folder, and `applied` holds what its config said.
+  void reconcile(bool first) {
+    Scan s = scan(o);
+    report(s);
+    watch(s);
+    std::map<std::string, Live> live;
+    if (!read_list(live)) { say("the daemon did not answer `list`"); return; }
+    const double now = mono();
+    for (const auto& [id, d] : s.apps) {
+      missing_since.erase(id);
+      app_dir[id] = d.dir;
+      // A file still being written: wait until it is the same at two scans.
+      const std::string seen = last_stamp.count(id) ? last_stamp[id] : "";
+      last_stamp[id] = d.stamp;
+      auto have = live.find(id);
+      const bool in_config = first && applied.count(id);
+      if (!in_config && !trust_stamps && seen != d.stamp) { dirty_again = true; continue; }
+      Staged st;
+      if (!staged(d, st)) continue;
+      const std::string &sha = st.sha, &copy = st.copy, &secrets_sha = st.secrets_sha, &secrets_copy = st.secrets_copy;
+      const std::string version = sha.substr(0, 16);
+      const std::string key = sha + ":" + secrets_sha;
+      Deployed& dep = applied[id];
+      const bool loaded = have != live.end() && vid_of(have->second.module) == version && dep.sha == sha && dep.secrets_sha == secrets_sha;
+      if (!loaded && failed[id] != key) {
+        std::string line = "deploy " + id + " " + copy + (secrets_copy.empty() ? "" : " " + secrets_copy);
+        const std::string r = admin_line(line);
+        if (ok_reply(r)) {
+          const bool secrets_only = dep.sha == sha && !dep.sha.empty();
+          say((have == live.end() ? "deployed " : secrets_only ? "redeployed (environment changed) " : "redeployed ") + id + " " + version);
+          // Keep what the daemon may still point at: the new files, the ones it had before, and the module it reports live.
+          std::set<std::string> keep = {basename_of(copy), dep.copy};
+          if (!secrets_copy.empty()) keep.insert(basename_of(secrets_copy));
+          if (!dep.secrets_copy.empty()) keep.insert(dep.secrets_copy);
+          if (have != live.end()) keep.insert(basename_of(have->second.module));
+          dep.sha = sha;
+          dep.secrets_sha = secrets_sha;
+          dep.copy = basename_of(copy);
+          dep.secrets_copy = secrets_copy.empty() ? "" : basename_of(secrets_copy);
+          failed.erase(id);
+          if (have == live.end()) have = live.emplace(id, Live{"awake", copy, {}}).first;
+          prune(id, keep);
+        } else {
+          failed[id] = key;
+          say("deploy of " + id + " " + version + " refused (the previous version keeps serving): " + r);
+          std::set<std::string> keep = {basename_of(copy), dep.copy, dep.secrets_copy};
+          if (!secrets_copy.empty()) keep.insert(basename_of(secrets_copy));
+          if (have != live.end()) keep.insert(basename_of(have->second.module));
+          prune(id, keep);
+          if (have == live.end()) continue;
+        }
+      }
+      if (have == live.end()) continue;
+      // Hosts: the file's routes against the daemon's.
+      const std::set<std::string> want(d.routes.begin(), d.routes.end());
+      std::string hosts = join(d.routes, " ");
+      if (have->second.hosts != want) {
+        for (const auto& h : have->second.hosts) if (!want.count(h)) admin_line("unhost " + h);
+        for (const auto& h : want) if (!have->second.hosts.count(h)) {
+          const std::string r = admin_line("host " + id + " " + h);
+          if (!ok_reply(r)) say(id + ": route " + h + " not taken: " + r);
+        }
+        dep.hosts = hosts;
+      }
+      const std::string lim = limits_words(d);
+      if (lim != dep.limits && !lim.empty()) {
+        const std::string r = admin_line("limits " + id + lim);
+        if (ok_reply(r)) dep.limits = lim; else say(id + ": limits refused: " + r);
+      }
+      if (d.assets != dep.assets) {
+        const std::string r = admin_line("assets " + id + " " + (d.assets.empty() ? "-" : d.assets));
+        if (ok_reply(r)) dep.assets = d.assets; else say(id + ": assets refused: " + r);
+      }
+      const std::string svc = join(d.services, ",");
+      if (svc != dep.services) {
+        const std::string r = admin_line("services " + id + " " + (svc.empty() ? "-" : svc));
+        if (ok_reply(r)) dep.services = svc; else say(id + ": services refused: " + r);
+      }
+    }
+    // Apps the daemon holds that the folder no longer has: removed after the grace period (never at once: a swap renames the old folder away first).
+    for (const auto& [id, l] : live) {
+      if (s.apps.count(id)) continue;
+      bool building_here = false;
+      for (const auto& b : s.building) if (basename_of(b) == id) building_here = true;
+      if (app_dir.count(id) && s.held.count(app_dir[id])) building_here = true;  // its files are broken at the moment: the last good version keeps serving
+      if (building_here) { missing_since.erase(id); continue; }
+      auto m = missing_since.emplace(id, now).first;
+      if (now - m->second < o.grace_ms / 1000.0) { dirty_again = true; continue; }
+      const std::string r = admin_line("remove " + id);
+      if (ok_reply(r)) { say("removed " + id + " (its folder is gone; its data is kept: the admin verb `purge` deletes it)"); applied.erase(id); failed.erase(id); last_stamp.erase(id); missing_since.erase(id); app_dir.erase(id); cache.erase(id); prune(id, {}); }
+      else say("cannot remove " + id + ": " + r);
+    }
+  }
+  bool dirty_again = false;
+
+  // ---- the operator API: HTTP over a unix socket (0600, in the 0700 directory), a bearer token required ----
+  //   GET /status        {"ok":true,"pid","daemon","uptime_s","listen","state","isolation","apps","awake"}
+  //   GET /apps          [{"id","state","pid","version","hosts":[...]}]
+  //   GET /logs/ID[?lines=N]   the app's last lines (a JSON array, N up to 1000, default 100)
+  //   GET /tail/ID[,ID...]|*   log lines, requests and exceptions as JSON lines, until the client closes
+  //   POST /reload       rescan the targets now and deploy what changed (an operator who just wrote files does not wait for the scan)
+  // The token is 32 random bytes in hex, made on the first start into STATE/admin.token (0600) and kept: a restart does not change it.
+  // The daemon's own admin socket (daemon.sock, same directory) is an internal line protocol; only this process talks to it.
+  struct ApiConn { int fd = -1, upstream = -1; std::string in; double deadline = 0; };
+  std::string api, token, token_path;
+  int api_fd = -1;
+  std::vector<ApiConn> conns;
+  long port_actual = 0;
+  double started = 0;
+  bool trust_stamps = false;
+
+  static std::string jstr(const std::string& s) {
+    std::string out = "\"";
+    for (unsigned char c : s) {
+      if (c == '"') out += "\\\"";
+      else if (c == '\\') out += "\\\\";
+      else if (c == '\n') out += "\\n";
+      else if (c < 0x20) { char b[8]; snprintf(b, sizeof(b), "\\u%04x", c); out += b; }
+      else out += (char)c;
+    }
+    return out + "\"";
+  }
+  static bool ct_equal(const std::string& a, const std::string& b) {
+    unsigned char diff = a.size() == b.size() ? 0 : 1;
+    for (size_t i = 0; i < a.size(); i++) diff |= (unsigned char)(a[i] ^ b[i % std::max<size_t>(b.size(), 1)]);
+    return diff == 0 && !b.empty();
+  }
+  static bool token_valid(const std::string& t) { return t.size() == 64 && t.find_first_not_of("0123456789abcdef") == std::string::npos; }
+  // The token: read from PATH when it is a good one of ours, else made (O_EXCL, 0600) and written.
+  static bool load_or_make_token(const std::string& path, std::string& token) {
+    struct stat st;
+    if (!lstat(path.c_str(), &st)) {
+      if (S_ISREG(st.st_mode) && st.st_uid == geteuid() && read_file(path, token, 256)) {
+        while (!token.empty() && (token.back() == '\n' || token.back() == '\r')) token.pop_back();
+        if (token_valid(token)) { if ((st.st_mode & 077) && chmod(path.c_str(), 0600)) return false; return true; }
+      }
+      unlink(path.c_str());  // not ours, not a file, or not a token: replace it
+    }
+    unsigned char raw[32];
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    size_t got = 0;
+    while (got < sizeof(raw)) { ssize_t n = read(fd, raw + got, sizeof(raw) - got); if (n <= 0) { if (n < 0 && errno == EINTR) continue; close(fd); return false; } got += (size_t)n; }
+    close(fd);
+    static const char hex[] = "0123456789abcdef";
+    token.clear();
+    for (unsigned char b : raw) { token += hex[b >> 4]; token += hex[b & 15]; }
+    return write_atomic(path, token + "\n", 0600);
+  }
+
+  bool api_listen() {
+    sockaddr_un a{};
+    a.sun_family = AF_UNIX;
+    if (api.size() >= sizeof(a.sun_path)) return false;
+    memcpy(a.sun_path, api.c_str(), api.size() + 1);
+    api_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (api_fd < 0) return false;
+    unlink(api.c_str());
+    const mode_t old = umask(077);
+    const int r = bind(api_fd, (sockaddr*)&a, sizeof(a));
+    umask(old);
+    if (r || chmod(api.c_str(), 0600) || listen(api_fd, 16)) { close(api_fd); api_fd = -1; return false; }
+    return true;
+  }
+
+  static bool send_all(int fd, const std::string& data, int timeout_ms = 3000) {
+    size_t at = 0;
+    const double until = mono() + timeout_ms / 1000.0;
+    while (at < data.size()) {
+      const ssize_t n = send(fd, data.data() + at, data.size() - at, MSG_NOSIGNAL | MSG_DONTWAIT);
+      if (n > 0) { at += (size_t)n; continue; }
+      if (n < 0 && errno == EINTR) continue;
+      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        const int left = (int)((until - mono()) * 1000);
+        if (left <= 0) return false;
+        pollfd p{fd, POLLOUT, 0};
+        poll(&p, 1, left);
+        continue;
+      }
+      return false;
+    }
+    return true;
+  }
+  static void respond(int fd, int status, const char* reason, const char* type, const std::string& body, const std::string& extra = "") {
+    send_all(fd, "HTTP/1.1 " + std::to_string(status) + " " + reason + "\r\nContent-Type: " + type + "\r\nContent-Length: " + std::to_string(body.size()) + "\r\nCache-Control: no-store\r\n" + extra + "Connection: close\r\n\r\n" + body);
+  }
+  static void respond_json(int fd, int status, const char* reason, const std::string& body) { respond(fd, status, reason, "application/json", body + "\n"); }
+  static bool id_ok(const std::string& id) {
+    if (id.empty() || id.size() > 64) return false;
+    for (char c : id) if (!(isalnum((unsigned char)c) || c == '-' || c == '_')) return false;
+    return true;
+  }
+
+  struct AppRow { std::string id, state, module, version; long pid = -1; std::vector<std::string> hosts; };
+  bool list_apps(std::vector<AppRow>& rows) {
+    std::string r;
+    if (!admin_call(admin, "list", r)) return false;
+    size_t at = 0;
+    while (at < r.size()) {
+      size_t end = r.find('\n', at);
+      if (end == std::string::npos) end = r.size();
+      const std::string line = r.substr(at, end - at);
+      at = end + 1;
+      if (line.compare(0, 4, "app ")) continue;
+      std::vector<std::string> w;
+      size_t p = 0;
+      while ((p = line.find_first_not_of(' ', p)) != std::string::npos) { size_t q = line.find(' ', p); w.push_back(line.substr(p, q == std::string::npos ? std::string::npos : q - p)); if (q == std::string::npos) break; p = q; }
+      if (w.size() < 4) continue;
+      AppRow row;
+      row.id = w[1];
+      row.state = w[2];
+      if (!row.state.compare(0, 4, "pid:")) { row.pid = strtol(row.state.c_str() + 4, nullptr, 10); row.state = "awake"; }
+      row.module = w[3];
+      row.version = vid_of(w[3]);
+      for (size_t i = 4; i < w.size(); i++) row.hosts.push_back(w[i]);
+      rows.push_back(std::move(row));
+    }
+    return true;
+  }
+
+  std::string isolation_text() { std::string r; return admin_call(admin, "isolation", r, 5000) && ok_reply(r) && r.size() > 3 ? r.substr(3) : ""; }
+
+  // One complete request. Returns true when the connection is finished (closed by the caller), false when it became a stream.
+  bool api_handle(ApiConn& c) {
+    const size_t line_end = c.in.find("\r\n");
+    const std::string first = c.in.substr(0, line_end);
+    const size_t s1 = first.find(' '), s2 = first.rfind(' ');
+    if (s1 == std::string::npos || s2 == s1 || first.compare(s2 + 1, 5, "HTTP/")) { respond_json(c.fd, 400, "Bad Request", "{\"error\":\"not an HTTP request\"}"); return true; }
+    const std::string method = first.substr(0, s1), target = first.substr(s1 + 1, s2 - s1 - 1);
+    std::string bearer;
+    for (size_t at = line_end + 2; at < c.in.size();) {
+      size_t end = c.in.find("\r\n", at);
+      if (end == std::string::npos || end == at) break;
+      std::string h = c.in.substr(at, end - at);
+      at = end + 2;
+      const size_t colon = h.find(':');
+      if (colon == std::string::npos) continue;
+      std::string name = h.substr(0, colon);
+      for (char& ch : name) ch = (char)tolower((unsigned char)ch);
+      if (name != "authorization") continue;
+      size_t v = colon + 1;
+      while (v < h.size() && (h[v] == ' ' || h[v] == '\t')) v++;
+      if (!strncasecmp(h.c_str() + v, "bearer ", 7)) { bearer = h.substr(v + 7); while (!bearer.empty() && (bearer.back() == ' ' || bearer.back() == '\t')) bearer.pop_back(); }
+    }
+    if (!ct_equal(bearer, token)) { respond(c.fd, 401, "Unauthorized", "application/json", "{\"error\":\"a bearer token is required (the file admin.token in the state directory)\"}\n", "WWW-Authenticate: Bearer\r\n"); return true; }
+    std::string path = target, query;
+    if (const size_t q = target.find('?'); q != std::string::npos) { path = target.substr(0, q); query = target.substr(q + 1); }
+    auto need = [&](const char* want) { if (method == want) return true; respond_json(c.fd, 405, "Method Not Allowed", "{\"error\":\"use " + std::string(want) + "\"}"); return false; };
+    if (path == "/status") {
+      if (!need("GET")) return true;
+      std::vector<AppRow> rows;
+      if (!list_apps(rows)) { respond_json(c.fd, 502, "Bad Gateway", "{\"ok\":false,\"error\":\"the daemon did not answer\"}"); return true; }
+      long awake = 0;
+      for (const auto& r : rows) if (r.state == "awake") awake++;
+      const std::string shown = o.listen_host.find(':') != std::string::npos ? "[" + o.listen_host + "]" : o.listen_host;
+      respond_json(c.fd, 200, "OK", "{\"ok\":true,\"pid\":" + std::to_string(getpid()) + ",\"daemon\":" + std::to_string((long)daemon) + ",\"uptime_s\":" + std::to_string((long)(mono() - started)) + ",\"listen\":" + jstr(shown + ":" + std::to_string(port_actual)) + ",\"state\":" + jstr(o.state) + ",\"isolation\":" + jstr(isolation_text()) + ",\"apps\":" + std::to_string(rows.size()) + ",\"awake\":" + std::to_string(awake) + "}");
+      return true;
+    }
+    if (path == "/apps") {
+      if (!need("GET")) return true;
+      std::vector<AppRow> rows;
+      if (!list_apps(rows)) { respond_json(c.fd, 502, "Bad Gateway", "{\"ok\":false,\"error\":\"the daemon did not answer\"}"); return true; }
+      std::string body = "[";
+      for (size_t i = 0; i < rows.size(); i++) {
+        const AppRow& r = rows[i];
+        body += std::string(i ? "," : "") + "{\"id\":" + jstr(r.id) + ",\"state\":" + jstr(r.state) + ",\"pid\":" + (r.pid >= 0 ? std::to_string(r.pid) : "null") + ",\"version\":" + jstr(r.version) + ",\"hosts\":[";
+        for (size_t k = 0; k < r.hosts.size(); k++) body += (k ? "," : "") + jstr(r.hosts[k]);
+        body += "]}";
+      }
+      respond_json(c.fd, 200, "OK", body + "]");
+      return true;
+    }
+    if (!path.compare(0, 6, "/logs/")) {
+      if (!need("GET")) return true;
+      const std::string id = path.substr(6);
+      long lines = 100;
+      if (!query.compare(0, 6, "lines=")) { char* end = nullptr; lines = strtol(query.c_str() + 6, &end, 10); if (*end || lines < 1 || lines > 1000) { respond_json(c.fd, 400, "Bad Request", "{\"error\":\"lines is 1 to 1000\"}"); return true; } }
+      if (!id_ok(id)) { respond_json(c.fd, 400, "Bad Request", "{\"error\":\"not an app id\"}"); return true; }
+      const std::string r = admin_line("logs " + id + " " + std::to_string(lines));
+      if (!ok_reply(r)) { respond_json(c.fd, r.find("unknown app") != std::string::npos ? 404 : 502, r.find("unknown app") != std::string::npos ? "Not Found" : "Bad Gateway", "{\"error\":" + jstr(r) + "}"); return true; }
+      respond_json(c.fd, 200, "OK", r.substr(3));
+      return true;
+    }
+    if (!path.compare(0, 6, "/tail/")) {
+      if (!need("GET")) return true;
+      std::string ids = path.substr(6), line = "tail";
+      size_t p = 0;
+      while (p <= ids.size()) {
+        size_t q = ids.find(',', p);
+        if (q == std::string::npos) q = ids.size();
+        const std::string one = ids.substr(p, q - p);
+        if (one != "*" && !id_ok(one)) { respond_json(c.fd, 400, "Bad Request", "{\"error\":\"not an app id\"}"); return true; }
+        line += " " + one;
+        p = q + 1;
+      }
+      sockaddr_un a{};
+      a.sun_family = AF_UNIX;
+      memcpy(a.sun_path, admin.c_str(), admin.size() + 1);
+      int up = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+      if (up < 0 || connect(up, (sockaddr*)&a, sizeof(a)) || !send_all(up, line + "\n")) { if (up >= 0) close(up); respond_json(c.fd, 502, "Bad Gateway", "{\"error\":\"the daemon did not answer\"}"); return true; }
+      std::string head;
+      const double until = mono() + 5;
+      while (head.find('\n') == std::string::npos && mono() < until) {
+        pollfd pf{up, POLLIN, 0};
+        if (poll(&pf, 1, 200) > 0) { char buf[512]; const ssize_t n = read(up, buf, sizeof(buf)); if (n <= 0) break; head.append(buf, (size_t)n); }
+      }
+      const size_t nl = head.find('\n');
+      if (nl == std::string::npos || head.compare(0, 2, "ok")) { close(up); const std::string why = nl == std::string::npos ? "the daemon did not answer" : head.substr(0, nl); respond_json(c.fd, why.find("unknown app") != std::string::npos ? 404 : 502, why.find("unknown app") != std::string::npos ? "Not Found" : "Bad Gateway", "{\"error\":" + jstr(why) + "}"); return true; }
+      if (!send_all(c.fd, "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n" + head.substr(nl + 1))) { close(up); return true; }
+      c.upstream = up;
+      return false;
+    }
+    if (path == "/reload") {
+      if (!need("POST")) return true;
+      trust_stamps = true;
+      dirty_again = false;
+      reconcile(false);
+      trust_stamps = false;
+      std::vector<AppRow> rows;
+      list_apps(rows);
+      respond_json(c.fd, 200, "OK", "{\"ok\":true,\"apps\":" + std::to_string(rows.size()) + "}");
+      return true;
+    }
+    respond_json(c.fd, 404, "Not Found", "{\"error\":\"no such route (GET /status, GET /apps, GET /logs/ID, GET /tail/ID, POST /reload)\"}");
+    return true;
+  }
+  void api_close(size_t i) {
+    if (conns[i].fd >= 0) close(conns[i].fd);
+    if (conns[i].upstream >= 0) close(conns[i].upstream);
+    conns.erase(conns.begin() + (long)i);
+  }
+  void api_accept() {
+    for (;;) {
+      const int fd = accept4(api_fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+      if (fd < 0) return;
+      ucred cred{};
+      socklen_t len = sizeof(cred);
+      if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) || cred.uid != geteuid() || conns.size() >= 64) { close(fd); continue; }
+      ApiConn c;
+      c.fd = fd;
+      c.deadline = mono() + 5;
+      conns.push_back(std::move(c));
+    }
+  }
+  // After poll: read what came, answer complete requests, move stream bytes, drop the dead and the slow.
+  void api_service(const std::vector<pollfd>& fds, size_t first_conn_fd) {
+    // fds[first_conn_fd + 2*k] is conns[k].fd and fds[first_conn_fd + 2*k + 1] its upstream (or -1).
+    std::vector<bool> drop(conns.size(), false);
+    for (size_t k = 0; k < conns.size(); k++) {
+      ApiConn& c = conns[k];
+      const pollfd& cp = fds[first_conn_fd + 2 * k];
+      const pollfd& up = fds[first_conn_fd + 2 * k + 1];
+      if (c.upstream >= 0) {
+        if (up.revents & (POLLIN | POLLHUP)) {
+          char buf[8192];
+          const ssize_t n = read(c.upstream, buf, sizeof(buf));
+          if (n <= 0 || !send_all(c.fd, std::string(buf, (size_t)n))) drop[k] = true;
+        }
+        if (cp.revents & (POLLIN | POLLHUP | POLLERR)) { char sink[256]; const ssize_t n = read(c.fd, sink, sizeof(sink)); if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) drop[k] = true; }
+        continue;
+      }
+      if (cp.revents & (POLLIN | POLLHUP | POLLERR)) {
+        char buf[4096];
+        const ssize_t n = read(c.fd, buf, sizeof(buf));
+        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) { drop[k] = true; continue; }
+        if (n > 0) c.in.append(buf, (size_t)n);
+        if (c.in.size() > 8192) { respond_json(c.fd, 431, "Request Header Fields Too Large", "{\"error\":\"too large\"}"); drop[k] = true; continue; }
+        if (c.in.find("\r\n\r\n") != std::string::npos) { if (api_handle(c)) drop[k] = true; else c.in.clear(); }
+      }
+      if (!drop[k] && c.upstream < 0 && mono() > c.deadline) { respond_json(c.fd, 408, "Request Timeout", "{\"error\":\"no complete request in 5 s\"}"); drop[k] = true; }
+    }
+    for (size_t k = conns.size(); k-- > 0;) if (drop[k]) api_close(k);
+  }
+
+  // ---- the daemon process ----
+  bool start_daemon(std::string& first_line) {
+    int pipefd[2];
+    if (pipe2(pipefd, O_CLOEXEC)) return false;
+    daemon = fork();
+    if (daemon < 0) return false;
+    if (!daemon) {
+      prctl(PR_SET_PDEATHSIG, SIGTERM);
+      dup2(pipefd[1], 1);
+      sigset_t none;
+      sigemptyset(&none);
+      sigprocmask(SIG_SETMASK, &none, nullptr);
+      char arg0[] = "native-host", arg1[] = "serve";
+      std::string c = conf;
+      char* args[] = {arg0, arg1, c.data(), nullptr};
+      execv("/proc/self/exe", args);
+      _exit(126);
+    }
+    close(pipefd[1]);
+    out_fd = pipefd[0];
+    first_line.clear();
+    const double until = mono() + 60;
+    while (mono() < until) {
+      pollfd p{out_fd, POLLIN, 0};
+      const int r = poll(&p, 1, 200);
+      if (r > 0) {
+        char buf[4096];
+        const ssize_t n = read(out_fd, buf, sizeof(buf));
+        if (n <= 0) break;
+        first_line.append(buf, (size_t)n);
+        if (first_line.find('\n') != std::string::npos) { first_line.resize(first_line.find('\n')); return true; }
+      }
+      int status;
+      if (waitpid(daemon, &status, WNOHANG) == daemon) { daemon = -1; return false; }
+    }
+    return false;
+  }
+};
+
+static void usage() {
+  fprintf(stderr,
+    "usage: sproutd serve [options] TARGET...   (sproutd serve -h lists every option and every wrangler field)\n"
+    "       sproutd status | health | list | isolation | logs ID [LINES] | tail ID... | reload | token [--state DIR]\n"
+    "TARGET: a wrangler.jsonc, a directory with one, or a directory of app directories (watched). Apps are compiled ahead of time (module.so).\n"
+    "Listens on 127.0.0.1:8787 unless -s http=ADDR or --listen says otherwise (a public address needs a proxy in front for HTTPS).\n");
+}
+
+// The wrangler fields, from the same table the file reader checks against (src/sproutd-wrangler.h), so the help cannot differ from what is accepted.
+static std::string fields_help() {
+  std::string out;
+  auto list = [&](const char* title, char kind) {
+    std::string line;
+    std::string block = std::string(title) + "\n";
+    bool any = false;
+    for (const auto& r : sproutd::field_table()) {
+      if (r.kind != kind) continue;
+      any = true;
+      if (line.size() + strlen(r.name) + 2 > 74) { block += "    " + line + "\n"; line.clear(); }
+      line += (line.empty() ? "" : ", ") + std::string(r.name);
+    }
+    if (!line.empty()) block += "    " + line + "\n";
+    if (any) out += block;
+  };
+  list("  served from the file (read at serve time; binding names are checked against build.json):", 'S');
+  list("  taken by the build (the compiled module carries them; serve has nothing to do):", 'B');
+  list("  meaningless when self-hosted (accepted quietly):", 'H');
+  list("  declared, with no engine here (accepted, said once at start; the binding is undefined in the app):", 'U');
+  out += "  partly served: need --experimental, and an app that uses one without the flag is refused:\n";
+  for (const auto& r : sproutd::field_table()) if (r.kind == 'P') out += std::string("    ") + r.name + ": " + r.caveat + "\n";
+  for (const auto& r : sproutd::field_table()) if (r.kind == 'S' && r.caveat[0]) out += std::string("  note: ") + r.name + ": " + r.caveat + "\n";
+  for (const auto& r : sproutd::field_table()) if (r.kind == 'U' && r.caveat[0]) out += std::string("  note: ") + r.name + ": " + r.caveat + "\n";
+  return out;
+}
+
+static std::string help_text() {
+  return std::string(
+    "sproutd serve: serve compiled Sproutboat apps from their wrangler files, as one normal user.\n"
+    "\n"
+    "Usage:\n"
+    "  sproutd serve [options] TARGET...\n"
+    "  sproutd status | health | list | isolation | logs ID [LINES] | tail ID... | reload | token [--state DIR]\n"
+    "\n"
+    "TARGET is a wrangler.jsonc, a directory holding one, or a directory of such directories (an apps folder, watched).\n"
+    "An app is compiled ahead of time: its directory holds module.so (or .sproutboat/build/sproutd/module.so), the wrangler file,\n"
+    "and build.json (written by 'sproutboat build --target sproutd'); sproutd serve never compiles. Add .dev.vars or secrets.env for secrets.\n"
+    "\n"
+    "Options:\n"
+    "  -s, --socket-addr http=ADDR        Serve on ADDR, as in -s http=*:8080: HOST:PORT, :PORT or PORT, '*' for every interface\n"
+    "      --listen [HOST:]PORT           The same in sproutd's own spelling (default 127.0.0.1:8787; HOST an IP address or 'localhost')\n"
+    "      --data-dir DIR                 Keep state in DIR (default PROJECT/.wrangler/state/sproutd/, PROJECT the first TARGET's directory;\n"
+    "      --state DIR                    an existing PROJECT/.sproutd from an earlier sproutd is kept). --state is the same option\n"
+    "  -w, --watch                        Reload when files change (always on: accepted for muscle memory)\n"
+    "      --experimental                 Allow the partly served wrangler fields listed below\n"
+    "      --shutdown-delay-ms N          After the first SIGTERM keep serving N ms (default 5000, 0 to 120000) before the drain;\n"
+    "                                     SPROUTD_SHUTDOWN_DELAY_MS sets the default\n"
+    "      --runtime DIR                  The generation's native-host directory (default: this executable's)\n"
+    "      --reap-ms N                    Stop an idle app after N ms (default 300000)\n"
+    "      --memory-mb N, --cpu-ms N, --wall-ms N   Limits for every app (a wrangler limits.cpu_ms of one app wins for its CPU)\n"
+    "      --rescan-ms N                  Folder rescan interval (default 1000)\n"
+    "      --remove-grace-ms N            How long a vanished app folder may stay away before the app is removed (default 5000)\n"
+    "  -h, --help                         Print this help\n"
+    "\n"
+    "Readiness and stopping:\n"
+    "  GET /ready on the listen port answers 200 'ok' while serving and 503 'draining' from the first SIGTERM, for any Host that no\n"
+    "  app route claims (a load balancer probing the address, not an app's name). On SIGTERM the daemon goes on serving for\n"
+    "  --shutdown-delay-ms, then drains: it stops accepting, finishes the requests in flight and exits. A second SIGTERM skips the\n"
+    "  delay and drains at once; one more exits at once. SIGINT drains at once, with no delay. The supervisor's grace period must\n"
+    "  cover the delay plus the drain.\n"
+    "\n"
+    "Wrangler fields (the top level of each app's file; any other field is an error that names it):\n") + fields_help() +
+    "  env sections are not read: the file's top level is what is served. Routes: HOST or HOST/PREFIX, no wildcard hostnames.\n"
+    "\n"
+    "Binding caveats:\n"
+    "  KV, D1, R2, Durable Objects and queues keep their data under STATE/data/ID, private to each app; their names are compiled into the module,\n"
+    "  so a name the file adds or drops needs 'sproutboat build' again (serve says which). Vars that are strings and secrets are read at serve time.\n"
+    "  Cron triggers and non-string vars are compiled in. The Cache API is partial and has no wrangler field. Static assets (--experimental) are served by\n"
+    "  sproutd itself from the directory beside the wrangler file, before the worker, and never wake the app; see docs/operations.md, \"Static assets\" for what it does\n"
+    "  and does not do. Apps run with rlimits only\n"
+    "  (no uid, cgroup, Landlock or seccomp): run apps you trust.\n";
+}
+
+static bool parse_number(const char* text, long lo, long hi, long& out) {
+  char* end = nullptr;
+  const long v = strtol(text, &end, 10);
+  if (!text[0] || *end || v < lo || v > hi) return false;
+  out = v;
+  return true;
+}
+
+// [HOST:]PORT, [V6]:PORT, HOST, or PORT. HOST is an IP literal.
+static bool parse_listen(const std::string& text, std::string& host, long& port, std::string& error) {
+  std::string h = text, p;
+  if (!h.empty() && h[0] == '[') {
+    const size_t close_bracket = h.find(']');
+    if (close_bracket == std::string::npos) { error = "unbalanced ["; return false; }
+    p = close_bracket + 1 < h.size() && h[close_bracket + 1] == ':' ? h.substr(close_bracket + 2) : "";
+    h = h.substr(1, close_bracket - 1);
+  } else if (h.find(':') != std::string::npos && h.find(':') == h.rfind(':')) {
+    p = h.substr(h.find(':') + 1);
+    h = h.substr(0, h.find(':'));
+  } else if (h.find(':') == std::string::npos && !h.empty() && h.find_first_not_of("0123456789") == std::string::npos) {
+    p = h;
+    h.clear();
+  }
+  if (!p.empty() && !parse_number(p.c_str(), 0, 65535, port)) { error = "bad port \"" + p + "\""; return false; }
+  if (!h.empty()) {
+    // '*' is every interface (resolved by wildcard_host); anything else must be an address the daemon can bind.
+    in_addr a4;
+    in6_addr a6;
+    if (h != "*" && h != "localhost" && inet_pton(AF_INET, h.c_str(), &a4) != 1 && inet_pton(AF_INET6, h.c_str(), &a6) != 1) { error = "\"" + h + "\" is not an IP address (use *, localhost or an address)"; return false; }
+    host = h == "localhost" ? "127.0.0.1" : h;
+  }
+  return true;
+}
+
+// NAME is "admin.sock" (the operator API, token required) or "daemon.sock" (the daemon's own admin socket, an internal line protocol).
+static std::string admin_socket_for(const std::string& state, bool create, const char* name = "admin.sock") {
+  const std::string natural = state + "/" + name;
+  if (natural.size() < 100) return natural;
+  // sun_path holds 107 bytes: a long state path gets a short private directory of its own.
+  const std::string dir = "/tmp/sproutd-" + std::to_string(geteuid()) + "-" + sha256_hex(state).substr(0, 10);
+  if (create && !mkdir_private(dir)) return "";
+  return dir + "/" + name;
+}
+
+static std::string find_admin(const std::string& state) {
+  std::string path;
+  if (read_file(state + "/admin.path", path, 4096)) { while (!path.empty() && path.back() == '\n') path.pop_back(); return path; }
+  return admin_socket_for(state, false);
+}
+
+// Does anything accept connections on this socket?
+static bool socket_alive(const std::string& path) {
+  sockaddr_un a{};
+  a.sun_family = AF_UNIX;
+  if (path.size() >= sizeof(a.sun_path)) return false;
+  memcpy(a.sun_path, path.c_str(), path.size() + 1);
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return false;
+  const bool up = !connect(fd, (sockaddr*)&a, sizeof(a));
+  close(fd);
+  return up;
+}
+
+// '*' (every interface): '::' when this machine has IPv6 (the daemon listens on 127.0.0.1 beside it), else 0.0.0.0.
+static std::string wildcard_host() {
+  const int fd = socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return "0.0.0.0";
+  sockaddr_in6 a{};
+  a.sin6_family = AF_INET6;
+  const bool ok = !bind(fd, (sockaddr*)&a, sizeof(a));
+  close(fd);
+  return ok ? "::" : "0.0.0.0";
+}
+
+// The state directory when none is given: PROJECT/.wrangler/state/sproutd, where workerd puts its own (.wrangler/state/workerd). An earlier sproutd kept it in
+// PROJECT/.sproutd: that directory, when it is there and the new one is not, keeps being used (its data is the apps' data), and LEGACY says so.
+static std::string default_state(const std::string& project, bool* legacy = nullptr) {
+  const std::string fresh = project + "/.wrangler/state/sproutd", old = project + "/.sproutd";
+  if (legacy) *legacy = false;
+  if (!is_dir(fresh) && is_dir(old)) { if (legacy) *legacy = true; return old; }
+  return fresh;
+}
+// mkdir -p, for the default state directory only (an explicit one must have its parent already).
+static bool mkdir_p(const std::string& path) {
+  for (size_t at = path.find('/', 1); at != std::string::npos; at = path.find('/', at + 1)) {
+    const std::string part = path.substr(0, at);
+    if (mkdir(part.c_str(), 0755) && errno != EEXIST) return false;
+  }
+  return !mkdir(path.c_str(), 0755) || errno == EEXIST;
+}
+
+static int serve_main(int argc, char** argv) {
+  Serve S;
+  Options& o = S.o;
+  if (const char* env = getenv("SPROUTD_SHUTDOWN_DELAY_MS")) {
+    if (!parse_number(env, 0, 120000, o.shutdown_delay_ms)) { fprintf(stderr, "sproutd: SPROUTD_SHUTDOWN_DELAY_MS needs a number from 0 to 120000\n"); return 2; }
+  }
+  for (int i = 2; i < argc; i++) {
+    const std::string a = argv[i];
+    auto value = [&](long lo, long hi, long& out) { if (i + 1 >= argc || !parse_number(argv[i + 1], lo, hi, out)) { fprintf(stderr, "sproutd: %s needs a number from %ld to %ld\n", a.c_str(), lo, hi); return false; } i++; return true; };
+    if (a == "--listen") {
+      std::string error;
+      if (i + 1 >= argc || !parse_listen(argv[i + 1], o.listen_host, o.port, error)) { fprintf(stderr, "sproutd: --listen needs [HOST:]PORT (HOST an IP address)%s%s\n", error.empty() ? "" : ": ", error.c_str()); return 2; }
+      i++;
+    }
+    else if (a == "-h" || a == "--help") { fputs(help_text().c_str(), stdout); return 0; }
+    else if (a == "-s" || a == "--socket-addr") {
+      // workerd's spelling: NAME=ADDR. The one socket is called http.
+      std::string spec = i + 1 < argc ? argv[i + 1] : "", error;
+      const size_t eq = spec.find('=');
+      if (eq == std::string::npos || spec.compare(0, eq, "http") != 0) { fprintf(stderr, "sproutd: %s needs http=ADDR (serve has one socket, named http), as in -s http=*:8080\n", a.c_str()); return 2; }
+      if (!parse_listen(spec.substr(eq + 1), o.listen_host, o.port, error)) { fprintf(stderr, "sproutd: %s %s: ADDR is [HOST:]PORT or *:PORT%s%s\n", a.c_str(), spec.c_str(), error.empty() ? "" : ": ", error.c_str()); return 2; }
+      i++;
+    }
+    else if ((a == "--state" || a == "--data-dir") && i + 1 < argc) o.state = argv[++i];
+    else if (a == "-w" || a == "--watch") {}
+    else if (a == "--experimental") o.experimental = true;
+    else if (a == "--shutdown-delay-ms") { if (!value(0, 120000, o.shutdown_delay_ms)) return 2; }
+    else if (a == "--runtime" && i + 1 < argc) o.runtime = argv[++i];
+    else if (a == "--reap-ms") { if (!value(1, 86400000, o.reap_ms)) return 2; }
+    else if (a == "--memory-mb") { if (!value(1, 65536, o.memory_mb)) return 2; }
+    else if (a == "--cpu-ms") { if (!value(1, 600000, o.cpu_ms)) return 2; }
+    else if (a == "--wall-ms") { if (!value(1, 3600000, o.wall_ms)) return 2; }
+    else if (a == "--rescan-ms") { if (!value(100, 600000, o.rescan_ms)) return 2; }
+    else if (a == "--remove-grace-ms") { if (!value(0, 3600000, o.grace_ms)) return 2; }
+    else if (!a.empty() && a[0] == '-') { fprintf(stderr, "sproutd: unknown option %s\n", a.c_str()); usage(); return 2; }
+    else o.targets.push_back(absolute(a));
+  }
+  if (o.targets.empty()) { usage(); return 2; }
+  if (o.runtime.empty()) { char self[4096]; const ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1); if (n <= 0) return 2; self[n] = 0; o.runtime = dirname_of(self); }
+  o.runtime = absolute(o.runtime);
+  if (!is_file(o.runtime + "/module-a.so") || !is_file(o.runtime + "/libsprout-native.so")) { fprintf(stderr, "sproutd: %s has no module-a.so and libsprout-native.so (--runtime DIR: the generation's native-host directory)\n", o.runtime.c_str()); return 2; }
+  if (o.listen_host == "*") o.listen_host = wildcard_host();
+  if (o.state.empty()) {
+    const std::string project = is_file(o.targets[0]) ? dirname_of(o.targets[0]) : o.targets[0];
+    bool legacy = false;
+    o.state = default_state(project, &legacy);
+    if (legacy) say("state: using " + o.state + ", from an earlier sproutd (move it to " + project + "/.wrangler/state/sproutd to use the new default)");
+    else if (!mkdir_p(o.state)) { fprintf(stderr, "sproutd: cannot make %s (--data-dir DIR keeps state elsewhere)\n", o.state.c_str()); return 2; }
+  }
+  o.state = absolute(o.state.empty() ? "." : o.state);
+  if (!is_dir(dirname_of(o.state))) { fprintf(stderr, "sproutd: %s: no such directory\n", dirname_of(o.state).c_str()); return 2; }
+  if (!mkdir_private(o.state)) { fprintf(stderr, "sproutd: cannot use %s as the state directory (it must be a directory of yours)\n", o.state.c_str()); return 2; }
+  S.data = o.state + "/data";
+  S.conf = o.state + "/serve.conf";
+  S.mods = o.state + "/mods";
+  if (!mkdir_private(S.data) || !mkdir_private(S.mods)) { fprintf(stderr, "sproutd: cannot make %s\n", o.state.c_str()); return 2; }
+  S.admin = admin_socket_for(o.state, true, "daemon.sock");
+  S.api = admin_socket_for(o.state, true, "admin.sock");
+  if (S.admin.empty() || S.api.empty()) { fprintf(stderr, "sproutd: cannot make a directory for the admin sockets\n"); return 2; }
+  // One serve per state: a second would fight the first over the sockets and the port.
+  if (socket_alive(S.api) || socket_alive(S.admin)) { fprintf(stderr, "sproutd: a serve already answers on %s (stop it first, or use another --state)\n", S.api.c_str()); return 2; }
+  S.token_path = o.state + "/admin.token";
+  if (!S.load_or_make_token(S.token_path, S.token)) { fprintf(stderr, "sproutd: cannot make the admin token %s\n", S.token_path.c_str()); return 2; }
+  S.started = mono();
+
+  // Signals and the folder watch.
+  sigset_t block;
+  sigemptyset(&block);
+  for (int sig : {SIGTERM, SIGINT, SIGHUP, SIGCHLD}) sigaddset(&block, sig);
+  sigprocmask(SIG_BLOCK, &block, nullptr);
+  S.signal_fd = signalfd(-1, &block, SFD_CLOEXEC | SFD_NONBLOCK);
+  S.inotify_fd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+  if (S.inotify_fd < 0) S.inotify_failed = true;
+
+  Scan first = scan(o);
+  S.report(first);
+  if (first.apps.empty()) say("no app yet: waiting for one to appear in " + (o.targets.size() == 1 ? o.targets[0] : std::string("the targets")));
+  std::map<std::string, Deployed> boot;
+  const std::string conf_text = S.config_text(first, boot);
+  if (!write_atomic(S.conf, conf_text, 0600)) { fprintf(stderr, "sproutd: cannot write %s\n", S.conf.c_str()); return 2; }
+  S.applied = boot;
+  for (const auto& [id, d] : first.apps) S.last_stamp[id] = d.stamp;
+  std::string ready;
+  if (!S.start_daemon(ready)) {
+    fprintf(stderr, "sproutd: the daemon did not start (its messages are above; the config is %s)\n", S.conf.c_str());
+    if (S.daemon > 0) { kill(S.daemon, SIGKILL); waitpid(S.daemon, nullptr, 0); }
+    return 1;
+  }
+  long port = o.port;
+  { const size_t p = ready.find("\"port\":"); if (p != std::string::npos) port = strtol(ready.c_str() + p + 7, nullptr, 10); }
+  S.port_actual = port;
+  if (!S.api_listen()) {
+    fprintf(stderr, "sproutd: cannot listen on %s\n", S.api.c_str());
+    kill(S.daemon, SIGTERM);
+    waitpid(S.daemon, nullptr, 0);
+    return 1;
+  }
+  write_atomic(o.state + "/admin.path", S.api + "\n", 0600);
+  const std::string shown = o.listen_host == "127.0.0.1" ? "127.0.0.1" : o.listen_host;
+  std::string isolation;
+  { std::string r; if (admin_call(S.admin, "isolation", r, 5000) && ok_reply(r)) isolation = r.substr(3); }
+  say("serving " + std::to_string(first.apps.size()) + " app(s) on http://" + (shown.find(':') != std::string::npos ? "[" + shown + "]" : shown) + ":" + std::to_string(port) + (isolation.empty() ? "" : " (" + isolation + ")"));
+  for (const auto& [id, d] : first.apps) say("  " + id + " <- " + Serve::join(d.routes, " "));
+  if (o.listen_host != "127.0.0.1" && o.listen_host != "::1") say("listening beyond this machine: the apps run as this user with no sandbox but their limits, and there is no TLS: put a proxy in front of it");
+  say("admin API " + S.api + " (mode 0600; a bearer token from " + S.token_path + " is required); state " + o.state);
+
+  // The loop: events from the folder, signals, and a rescan every --rescan-ms.
+  double next_scan = mono() + o.rescan_ms / 1000.0;
+  bool stopping = false;
+  int exit_code = 0;
+  int signals_seen = 0;
+  S.dirty_again = false;
+  S.reconcile(true);
+  for (;;) {
+    std::vector<pollfd> fds = {{S.signal_fd, POLLIN, 0}, {S.inotify_fd, POLLIN, 0}, {S.out_fd, POLLIN, 0}, {stopping ? -1 : S.api_fd, POLLIN, 0}};
+    const size_t first_conn = fds.size();
+    double wake = next_scan;
+    for (const auto& c : S.conns) {
+      fds.push_back({c.fd, POLLIN, 0});
+      fds.push_back({c.upstream, POLLIN, 0});
+      if (c.upstream < 0) wake = std::min(wake, c.deadline);
+    }
+    const int wait = std::max(0, (int)((wake - mono()) * 1000));
+    const int r = poll(fds.data(), (nfds_t)fds.size(), stopping ? 200 : wait);
+    bool changed = false;
+    // The connections the array was built for first (a new one has no pollfd yet), then new ones.
+    if (!S.conns.empty()) S.api_service(fds, first_conn);
+    if (r > 0 && (fds[3].revents & POLLIN)) S.api_accept();
+    if (r > 0 && (fds[0].revents & POLLIN)) {
+      signalfd_siginfo si;
+      while (read(S.signal_fd, &si, sizeof(si)) == (ssize_t)sizeof(si)) {
+        if (si.ssi_signo == SIGHUP) changed = true;
+        else if (si.ssi_signo == SIGTERM || si.ssi_signo == SIGINT) {
+          signals_seen++;
+          // SIGTERM: the daemon keeps serving for --shutdown-delay-ms (/ready says 503) and then drains; a second SIGTERM skips the delay, a third exits at once.
+          // SIGINT: no delay, the drain starts now (SIGUSR1 is the daemon's word for that).
+          if (S.daemon > 0) kill(S.daemon, si.ssi_signo == SIGINT ? SIGUSR1 : SIGTERM);
+          if (!stopping) say(si.ssi_signo == SIGINT || o.shutdown_delay_ms == 0 ? "stopping: the daemon finishes the requests in flight first" : "stopping: serving " + std::to_string(o.shutdown_delay_ms) + " ms more (/ready answers 503), then the daemon finishes the requests in flight; a second SIGTERM skips the wait");
+          stopping = true;
+        }
+      }
+    }
+    if (r > 0 && S.inotify_fd >= 0 && (fds[1].revents & POLLIN) && S.drain_events()) { changed = true; next_scan = std::min(next_scan, mono() + 0.15); }
+    if (r > 0 && (fds[2].revents & (POLLIN | POLLHUP))) { char sink[4096]; const ssize_t n = read(S.out_fd, sink, sizeof(sink)); if (n == 0) { close(S.out_fd); S.out_fd = -1; } }
+    if (S.daemon > 0) {
+      int status = 0;
+      if (waitpid(S.daemon, &status, WNOHANG) == S.daemon) {
+        S.daemon = -1;
+        exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+        if (!stopping) say("the daemon stopped (status " + std::to_string(exit_code) + "); stopping too");
+        break;
+      }
+    }
+    if (stopping) { if (S.daemon <= 0) break; if (signals_seen >= 3) { kill(S.daemon, SIGKILL); } continue; }
+    (void)changed;
+    if (mono() >= next_scan) {
+      S.dirty_again = false;
+      S.reconcile(false);
+      next_scan = mono() + (S.dirty_again ? std::min<double>(o.rescan_ms, 300) : (double)o.rescan_ms) / 1000.0;
+    }
+  }
+  for (auto& c : S.conns) { if (c.fd >= 0) close(c.fd); if (c.upstream >= 0) close(c.upstream); }
+  unlink(S.admin.c_str());
+  unlink(S.api.c_str());
+  return exit_code;
+}
+
+// ---- the small commands: the operator API, from a shell ----
+
+// One request to the operator API, the token in a bearer header. Fills `status` and `body` (the whole answer, or for `stream` what has arrived when the
+// server closes, written to stdout as it comes). False when nothing answers.
+static bool api_request(const std::string& socket_path, const std::string& token, const std::string& method, const std::string& path, int& status, std::string& body, bool stream = false) {
+  status = 0;
+  body.clear();
+  sockaddr_un a{};
+  a.sun_family = AF_UNIX;
+  if (socket_path.size() >= sizeof(a.sun_path)) return false;
+  memcpy(a.sun_path, socket_path.c_str(), socket_path.size() + 1);
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return false;
+  if (connect(fd, (sockaddr*)&a, sizeof(a))) { close(fd); return false; }
+  const std::string req = method + " " + path + " HTTP/1.1\r\nHost: sproutd\r\nAuthorization: Bearer " + token + "\r\nConnection: close\r\n\r\n";
+  if (send(fd, req.data(), req.size(), MSG_NOSIGNAL) != (ssize_t)req.size()) { close(fd); return false; }
+  std::string in;
+  size_t head_end = std::string::npos;
+  const double until = mono() + 120;
+  for (;;) {
+    if (!stream && mono() > until) break;
+    char buf[8192];
+    const ssize_t n = read(fd, buf, sizeof(buf));
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) break;
+    in.append(buf, (size_t)n);
+    if (head_end == std::string::npos && (head_end = in.find("\r\n\r\n")) != std::string::npos) {
+      status = (int)strtol(in.c_str() + std::min<size_t>(9, in.size()), nullptr, 10);
+      if (stream && status == 200) { fwrite(in.data() + head_end + 4, 1, in.size() - head_end - 4, stdout); fflush(stdout); in.clear(); head_end = 0; continue; }
+    } else if (stream && status == 200) { fwrite(in.data(), 1, in.size(), stdout); fflush(stdout); in.clear(); }
+  }
+  close(fd);
+  if (head_end == std::string::npos) return false;
+  if (!(stream && status == 200)) body = in.substr(std::min(in.size(), head_end + 4));
+  while (!body.empty() && (body.back() == '\n' || body.back() == '\r')) body.pop_back();
+  return true;
+}
+
+static int client_main(const std::string& command, int argc, char** argv) {
+  // The state of the serve in the working directory: the new default, or the one an earlier sproutd made (whichever has a token).
+  std::string state = getenv("SPROUTD_STATE") ? getenv("SPROUTD_STATE") : is_file("./.wrangler/state/sproutd/admin.token") || !is_file("./.sproutd/admin.token") ? "./.wrangler/state/sproutd" : "./.sproutd";
+  std::vector<std::string> rest;
+  for (int i = 2; i < argc; i++) {
+    if (!strcmp(argv[i], "--state") && i + 1 < argc) state = argv[++i];
+    else rest.push_back(argv[i]);
+  }
+  state = absolute(state);
+  const std::string socket_path = find_admin(state), token_path = state + "/admin.token";
+  auto fail = [&](const std::string& why) { fprintf(stderr, "sproutd: %s (state %s)\n", why.c_str(), state.c_str()); return 1; };
+  if (command == "token" && rest.empty()) {
+    if (!is_file(token_path)) return fail("no admin token yet: start `sproutd serve` once");
+    printf("%s\n", token_path.c_str());  // the path only: the token is not printed
+    return 0;
+  }
+  std::string token;
+  if (!read_file(token_path, token, 256)) return fail("cannot read the admin token " + token_path + " (start `sproutd serve` once, and run this as the same user)");
+  while (!token.empty() && (token.back() == '\n' || token.back() == '\r')) token.pop_back();
+  int status = 0;
+  std::string body;
+  auto call = [&](const char* method, const std::string& path, bool stream = false) {
+    if (!api_request(socket_path, token, method, path, status, body, stream)) { fail("no serve answers on " + socket_path); return false; }
+    if (status == 401) { fail("the admin token was refused (" + token_path + " is not the token of the serve on " + socket_path + ")"); return false; }
+    return true;
+  };
+  auto field = [&](const sproutd::Json& j, const char* name) -> const sproutd::Json* { return j.get(name); };
+  auto parse = [&](sproutd::Json& j) { std::string why; if (!sproutd::parse_jsonc(body, j, why)) { fail("the answer was not JSON: " + why); return false; } return true; };
+  if (command == "health" || command == "status") {
+    if (!call("GET", "/status")) { printf("{\"ok\":false}\n"); return 1; }
+    if (status != 200) { printf("{\"ok\":false}\n"); return 1; }
+    if (command == "status") { printf("%s\n", body.c_str()); return 0; }
+    sproutd::Json j;
+    if (!parse(j)) return 1;
+    const sproutd::Json *apps = field(j, "apps"), *awake = field(j, "awake"), *iso = field(j, "isolation");
+    printf("{\"ok\":true,\"apps\":%d,\"awake\":%d,\"isolation\":%s}\n", apps ? (int)apps->n : 0, awake ? (int)awake->n : 0, Serve::jstr(iso ? iso->s : "unknown").c_str());
+    return 0;
+  }
+  if (command == "list" && rest.empty()) {
+    if (!call("GET", "/apps")) return 1;
+    if (status != 200) return fail("the serve answered " + std::to_string(status) + ": " + body);
+    sproutd::Json j;
+    if (!parse(j)) return 1;
+    for (const auto& app : j.a) {
+      const sproutd::Json *id = field(app, "id"), *st = field(app, "state"), *pid = field(app, "pid"), *version = field(app, "version"), *hosts = field(app, "hosts");
+      std::string line = "app " + (id ? id->s : "?") + " " + (st ? st->s : "?") + (pid && pid->type == sproutd::Json::Num ? " pid:" + std::to_string((long)pid->n) : "") + " " + (version && !version->s.empty() ? version->s : "-");
+      if (hosts) for (const auto& h : hosts->a) line += " " + h.s;
+      printf("%s\n", line.c_str());
+    }
+    printf("ok %zu\n", j.a.size());
+    return 0;
+  }
+  if (command == "isolation" && rest.empty()) {
+    if (!call("GET", "/status")) return 1;
+    sproutd::Json j;
+    if (status != 200 || !parse(j)) return 1;
+    const sproutd::Json* iso = field(j, "isolation");
+    printf("ok isolation %s\n", iso ? iso->s.c_str() : "unknown");
+    return 0;
+  }
+  if (command == "logs" && (rest.size() == 1 || rest.size() == 2)) {
+    if (!call("GET", "/logs/" + rest[0] + (rest.size() == 2 ? "?lines=" + rest[1] : ""))) return 1;
+    if (status != 200) { fprintf(stderr, "sproutd: %s\n", body.c_str()); return 1; }
+    printf("ok %s\n", body.c_str());
+    return 0;
+  }
+  if (command == "reload" && rest.empty()) {
+    if (!call("POST", "/reload")) return 1;
+    printf("%s\n", body.c_str());
+    return status == 200 ? 0 : 1;
+  }
+  if (command == "tail" && !rest.empty()) {
+    // Follows until the serve closes or this process is stopped.
+    std::string ids;
+    for (const auto& r : rest) ids += (ids.empty() ? "" : ",") + r;
+    if (!call("GET", "/tail/" + ids, true)) return 1;
+    if (status != 200) { fprintf(stderr, "sproutd: %s\n", body.c_str()); return 1; }
+    return 0;
+  }
+  usage();
+  return 2;
+}
+
+static int sproutd_main(int argc, char** argv) {
+  signal(SIGPIPE, SIG_IGN);
+  if (argc < 2) { usage(); return 2; }
+  const std::string command = argv[1];
+  if (command == "serve") return serve_main(argc, argv);
+  if (command == "-h" || command == "--help" || command == "help") { fputs(help_text().c_str(), stdout); return 0; }
+  if (command == "list" || command == "health" || command == "status" || command == "isolation" || command == "logs" || command == "tail" || command == "reload" || command == "token") return client_main(command, argc, argv);
+  usage();
+  return 2;
+}
+
+}  // namespace sproutd_cli

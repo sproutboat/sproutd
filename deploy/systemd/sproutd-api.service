@@ -1,0 +1,44 @@
+# The open adapter and host agent (deploy/api-rs; contract in deploy/api-rs/BEHAVIOUR.md):
+# one static binary, so the host needs no Bun.
+[Unit]
+Description=sproutd control adapter and host agent
+After=sproutd.service
+Wants=sproutd.service
+
+[Service]
+Type=simple
+User=sproutd
+Group=sproutd-api
+Environment=SPROUTD_ADMIN_SOCKET=/run/sproutd/admin.sock
+Environment=SPROUTD_ADAPTER_SOCKET=/run/sproutd-adapter/adapter.sock
+Environment=SPROUTD_ADAPTER_TOKEN_FILE=/etc/sproutd/adapter.token
+Environment=SPROUTD_ADAPTER_STATE=/var/lib/sproutd-adapter
+Environment=SPROUTD_STATE=/var/lib/sproutd
+# Group read/write on the socket; the group is the access list.
+Environment=SPROUTD_ADAPTER_SOCKET_MODE=660
+ExecStart=/opt/sproutd/bin/sproutd-api
+Restart=always
+RestartSec=2
+StateDirectory=sproutd-adapter
+StateDirectoryMode=0750
+RuntimeDirectory=sproutd-adapter
+RuntimeDirectoryMode=0750
+# /run/sproutd is the daemon's (0700, same uid); the adapter shares the uid, not the unit.
+ReadWritePaths=/run/sproutd
+ReadOnlyPaths=/var/lib/sproutd
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectHome=yes
+PrivateTmp=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+UMask=0027
+# A static binary with no JIT: it never needs writable-executable memory.
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

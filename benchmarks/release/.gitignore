@@ -1,0 +1,2 @@
+# Runs write here (results/<run-id>/). The published run is committed by hand when it is ready; every other run stays local.
+results/

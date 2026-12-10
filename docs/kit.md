@@ -1,0 +1,251 @@
+# The compile kit
+
+`sproutd` runs modules compiled ahead of time, so an app needs a compiler as well
+as the daemon. The **compile kit** is that compiler in one tarball: everything a
+machine needs to turn a Worker into `module.so`, with no sproutd checkout and no
+Zig, Porffor or BearSSL installed.
+
+One file per release, for every host:
+
+```
+sproutd-kit-<version>.tar.gz
+sproutd-kit-<version>.tar.gz.sha256     # sha256sum format, as the binary tarball has
+```
+
+`<version>` is the release's date version (`2026.12.22` for tag `v2026.12.22`),
+the same version as `sproutd-<version>-linux-x64.tar.gz`. The kit is built by
+`.github/workflows/release.yml` from the same generation as the binary, so a
+module compiled with a release's kit matches the daemon in that release.
+
+## Using it
+
+Most users never run the kit by hand: `sproutd serve ./my-app` and `sproutd build` (the
+front command, `bin/sproutd` in the release, `scripts/sproutd` here) run it for a project whose
+source changed and keep the result by source hash. By hand:
+
+```sh
+tar -xzf sproutd-kit-2026.12.22.tar.gz
+cd sproutd-kit-2026.12.22
+bun ./compile --wrangler ./my-app/wrangler.jsonc --out ./my-app/dist
+sproutd serve ./my-app/dist
+```
+
+`bun` (1.3 or later; the release builds with 1.4.5) must be on `PATH`: the
+kit runs its compile driver and the Porffor compiler on it. Nothing else is
+needed; Zig is fetched on first use (below).
+
+```
+compile --wrangler <file> --out <dir> [--cache <dir>]
+```
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | `--out` holds `module.so`, `wrangler.jsonc` and `build.json`, as `sproutboat build --target sproutd --out` writes them |
+| 2 | **Refused**, nothing written. One JSON object per line on stderr: `{"reason": "...", "field": "..."}`. `field` is the wrangler field (`hyperdrive`, `durable_objects`, `assets.directory`, `main` …), `kit` for a tampered kit, or `arguments` |
+| other | A crash, or a compile that hit its time limit (it says so and is worth one retry) |
+
+A refusal names the app or its wrangler file as the cause and says so in words meant for
+a person. The kit refuses:
+
+- a wrangler field `sproutd serve` has no engine for (`workflows`, `hyperdrive`,
+  `tail_consumers`, `browser`, `containers`, … (the `U` rows of
+  `sproutd serve -h`), and a field it does not know at all: a misspelt field must
+  not be ignored;
+- a Durable Object binding that names a class in another script;
+- a `cloudflare:` module other than `cloudflare:workers` and
+  `cloudflare:sockets` (the two a compiled handler has), and any other imports
+  the bundler cannot resolve;
+- an app the runtime cannot compile: no default export of a `fetch`/`scheduled`/
+  `queue` object or a `WorkerEntrypoint` class, or a malformed
+  `compatibility_date` (a missing or older one is raised to the floor, not
+  refused);
+- static assets the worker reads (`assets.binding`, or `run_worker_first`) that
+  do not fit in the module's ~1 MiB of static data (sproutd has no asset store
+  behind the worker);
+- an app whose compile changes the shared runtime's code (the generation's ABI
+  check): it would change what every app on the daemon runs;
+- a kit file whose SHA-256 is not the one in `manifest.json`.
+
+### How it compiles
+
+The kit carries no copy of the source pipeline. It carries the pipeline's own
+files, at pinned commits, and calls them:
+
+- **`runtime/bundle.ts` and `runtime/node-shims.ts`**: `bundleHandler` and the
+  node built-in shims from sproutboat/cli (`sproutboat build`'s bundler). The
+  app is bundled exactly as the CLI bundles it: the two `cloudflare:` modules
+  external, the `workerd`/`worker` export conditions from the sockets date, and
+  a shim in place of each node built-in that Bun's browser target would otherwise
+  polyfill (those polyfills declare `Buffer`, `process` and `URL` at the app's top
+  level, which changes the shared runtime the app is compiled against);
+- **`runtime/wrap.ts`**: `wrapNativeFetchHandler` from `@sproutboat/runtime`,
+  at the `sproutboat/packages` commit the generation was built from. It rewrites
+  `cloudflare:workers` (static, aliased and `import()`d) into the prelude's
+  globals (`DurableObject`, `WorkerEntrypoint`, `RpcTarget`, `env`),
+  `cloudflare:sockets` into `__sbSockets`, a remaining dynamic `import()` into
+  `__sbDynamicImport`, `import.meta` into a stable object, and wraps the handler
+  the prelude dispatches to, with transport `embedded` and `subtle: "auto"` as the CLI
+  does;
+- **`build/a21/compile-app.ts`**: the repo's own driver, with the same split
+  link the CLI's `compileModule` asks for (`SPROUTD_LINK_SPLIT_KB=1024`, one job
+  per core capped by free memory): without it a large app links as one
+  translation unit on one core, which takes minutes where the split link takes tens of seconds.
+
+So whatever `sproutboat build --target sproutd` compiles, the kit compiles, and
+the ABI check (an app may not change the runtime every app shares) is the same
+check.
+
+Two consequences worth knowing:
+
+- **Compatibility date.** The kit follows the CLI's rule: a Wrangler file's
+  older or missing `compatibility_date` is raised to `WORKERS_COMPAT_FLOOR`
+  (2026-11-22 today), because a Wrangler file always runs with
+  Workers-compatible behaviour, and a later date is kept. The compile says so on
+  stderr, in the CLI's own words:
+  `compat: 2026-11-17 is Cloudflare's date: the build uses 2026-11-22, so handlers get (request, env, ctx) as on Workers`,
+  or `compatibility_date: not set: using 2026-11-22 (Wrangler also picks a date for you)`.
+  The value is read out of the CLI's pinned `wrangler-config.ts` when the kit is
+  packed (`runtime/compat.ts`), so at pack time it is the CLI's own value.
+- **Memory.** An Effect-style app (an Alchemy Worker) peaks at about **2.3 to
+  2.9 GiB** of process-tree RSS while it compiles; a plain app at about 1 GiB.
+  Budget 2.5 GB per concurrent compile, and prefer one at a time.
+
+`--cache <dir>` moves the kit's cache (Zig, the BearSSL headers, the admission
+results and the scratch tree of a failed compile) out of the kit directory. The
+default is `<kit>/.zig/`, so the kit must be writable unless `--cache` is given.
+
+## What is in it
+
+```
+sproutd-kit-<version>/
+  manifest.json      { version, abi, generationDigests, runtime, hostTargets, files: { path: sha256 } }
+  compile            the entry (kit/compile.ts; run it with bun)
+  LICENSE, NOTICE    how the kit may be copied: sproutd's Apache-2.0 text, and the notices of the
+                     third-party code inside (Porffor, BearSSL, and the runtime files from the
+                     sproutboat/packages and sproutboat/cli repositories, all MIT)
+  generation/        what the compile reads of a built generation
+    manifest.json
+    app-0/           the template app: its metadata, its C units (porf.h, porf__main.c,
+                     the shared units), its prelude and worker.js
+    compiler/        the patched Porffor tree the app is compiled with, and its LICENSE
+    native-host/manifest.json
+    native-host/module-a.so     the app module the generation links against: compile-app.ts
+                                reads its presence to know the generation is built
+  build/             the compile driver, copied as it is in the sproutd repo
+    a21/compile-app.ts, a21/build-dynamic-apps.ts, link-app.ts, split-unit.ts, deps.ts
+  vendor/toolchain/a21/compile/   the admission scanner and packer (scan, pack, c-text, …)
+  bearssl/           the pinned BearSSL archive; deps.ts extracts the headers the link reads
+  runtime/           the source pipeline, as the CLI and the runtime ship it:
+    wrap.ts                    @sproutboat/runtime's wrapNativeFetchHandler
+    bundle.ts, node-shims.ts   sproutboat/cli's bundler and node built-in shims
+    sockets-date.ts, compat.ts, node_modules/@sproutboat/runtime/  the two dates, read from their pinned sources
+    PROVENANCE.md              where each file came from, and its SHA-256
+  porffor -> generation/compiler  the same compiler tree, under the name the contract gives it
+  .zig/              created by the first compile: the pinned Zig for this host, and the cache above
+```
+
+The generation part is exactly what `build/a21/compile-app.ts` reads: the frozen
+runtime's ABI (`manifest.json`, `app-0/metadata.json[.bin]`), the template app it
+compares an app's compile against (`app-0/c/`, `app-0/{app,worker,shared-prelude,anchor-ns}.js`),
+the compiler tree (`compiler/compiler/`, whose `render.js` also decides thunk arity),
+`native-host/manifest.json`, which `packAdmitted` reads without the binaries, and
+`native-host/module-a.so`, the module a generation links against (the driver also
+reads its presence as "this generation is built").
+
+The kit therefore **never** contains the daemon (`native-host`), its runtime
+libraries (`libsprout-native.so`, `module-b.so`), the hardened sandbox,
+`deploy/`, `benchmarks/`, `prototype/` or `history/`:
+none of it is read to compile an app. `build/kit.ts` asserts it.
+
+### Zig
+
+Zig is not in the tarball: it is ~55 MB per host, and nothing else in the kit is
+host-specific: the link targets Linux x86-64 (`x86_64-linux-gnu.2.31`) from
+whatever machine runs the compile, so one tarball serves all of them. The first
+`compile` fetches Zig 0.16.0 for the running host into `.zig/`, checks it against
+the SHA-256 pinned in `build/deps.ts` (the same pins the release build uses, and
+the ones ziglang.org publishes), and keeps Zig's licence files with it. The
+hosts `hostTargets` names are `linux-x64`, `linux-arm64`, `macos-arm64` and
+`macos-x64`.
+
+A macOS-hosted compile produces the same Linux x86-64 module as a Linux-hosted
+one (same compiler, same target, same flags); whether the bytes are identical
+across hosts depends on the toolchains and is not claimed.
+
+## The manifest
+
+```json
+{
+  "version": "2026.12.22",
+  "abi": "3e9dad53…",
+  "generationDigests": { "abi": "…", "module-a.so": "…", "libsprout-native.so": "…", "native-host": "…" },
+  "runtime": "bun>=1.3",
+  "hostTargets": ["linux-x64", "linux-arm64", "macos-arm64", "macos-x64"],
+  "files": { "compile": "…", "generation/manifest.json": "…" }
+}
+```
+
+`abi` and `generationDigests` are the generation's four digests from the
+release's `inputs/expected.json`; a module compiled by this kit loads on a daemon
+with the same ABI and no other. `compile` checks every hash in `files` before it
+starts and refuses a kit that does not match, so a truncated download or an
+edited file is caught before a compile is spent.
+
+## Building the kit
+
+```sh
+bun run build out/ci                              # the generation (release.yml does this)
+bun build/kit.ts out/ci 2026.12.22                 # sproutd-kit-2026.12.22.tar.gz + .sha256 in ./
+```
+
+`build/kit.ts` refuses a generation whose four digests differ from
+`inputs/expected.json` (`--allow-new` packs an unqualified one, as `bun run build`
+needs it), refuses a version that is not `YYYY.MM.DD`, and lists every file it
+put in the tarball in `manifest.json`. `LICENSE` (the Apache-2.0 text) and
+`NOTICE` (the third-party notices the MIT files in the kit require) are packed
+at the root, and `compile` re-hashes both like every other file.
+
+The pack is reproducible. The generation files it copies are normalised on the
+way in: the build's absolute paths (checkout, cache, Zig, temporary tree)
+become `<sproutd>`, `<cache>`, `<generation>` and `<tmp>`, and
+`native-host/manifest.json`'s `createdUTC` becomes a fixed value. Every
+file is written with one mode (0644, `compile` 0755), so the tar holds no
+umask, mtime or owner of the packing machine (GNU tar: sorted names, epoch
+mtimes, zeroed owners; a `tar` without those flags, as on macOS, cannot make
+the same bytes). Two packs of one generation give the same tarball, and the
+pack refuses a generation file that still names a home directory. Whether two
+separate builds of the same commit also give the same tarball is not claimed:
+what the release checks is two packs of the one generation it built.
+
+Measured on 2026-12-08, generation `3e9dad53`, on an 8 vCPU cloud VM:
+
+| | |
+| --- | --- |
+| tarball | 6.2 MB; 41 MB unpacked, 260 files; sha256 `2b824619…`, the same on the second pack of the one generation |
+| pack (after the generation build) | 1.2 s |
+| hello app, first compile | 17.6 s cold, 6.2 s warm; 30 KB module (`bd6fc0d0…`, the same on a second compile) |
+| that module on `sproutd serve` | 200, `hello from the kit` |
+
+Measured on 2026-12-07, generation `8764ffd9`, before the re-pin:
+
+| | |
+| --- | --- |
+| plain app (`test/e2e/serve-bindings`), first compile | 16 s cold, 7 s warm; 58 KB module |
+| a Worker with `DurableObject` and `WorkerEntrypoint` from `cloudflare:workers` | 7 s; 40 to 51 KB module |
+| the Alchemy rooms bundle (Effect Worker + DO, 560 KB bundle) | 37 s warm, 223 s cold (Zig and BearSSL fetched, first link); 11.3 MB module |
+| peak process-tree RSS, that bundle | 2.3 to 2.9 GiB |
+| compile on macOS arm64 | 15 s cold (Zig for macOS fetched); the module was byte-identical to the Linux one and served on Linux x86-64 (a Durable Object counting) |
+| Zig in `.zig/` after the first compile | ~455 MB unpacked |
+
+The e2e suite `test/sproutd-serve-bindings-e2e.ts` passed 27/27 against a module
+compiled by the kit alone, in a directory with no sproutd checkout, on that
+generation.
+
+## Not in this slice
+
+- `sproutboat build --target sproutd --kit <dir|version>` (download, verify and
+  cache the kit from a release) is the CLI's own change, built against this
+  contract.
+- `assets.directory` files are not copied into `--out`: `sproutd serve` serves
+  them beside the wrangler file, as it does for the CLI's build.
+- `version_metadata` is read and is not baked in, because there is no artifact digest here.

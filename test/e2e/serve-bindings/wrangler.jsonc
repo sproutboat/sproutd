@@ -1,0 +1,20 @@
+// The example `sproutboat build --target sproutd` and `sproutd serve --experimental` run in test/sproutd-serve-bindings-e2e.ts: one binding of each kind, vars, a secret and static assets.
+{
+  "name": "bindings-demo",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-18",
+  "vars": {
+    "GREETING": "hello",
+    "MODE": "dev",
+    "COUNT": 3, // not a string: compiled into the module
+  },
+  "secrets": { "required": ["API_KEY"] }, // its value is in .dev.vars (see .dev.vars.example)
+  "kv_namespaces": [{ "binding": "KV", "id": "kv_07eda0cba339cb78383f6b8d" }],
+  "d1_databases": [{ "binding": "DB", "database_name": "demo", "database_id": "d1_07eda0cba339cb78383f6b8d" }],
+  "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "demo" }],
+  "durable_objects": { "bindings": [{ "name": "COUNTER", "class_name": "Counter" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Counter"] }],
+  "triggers": { "crons": ["* * * * *"] }, // compiled into the module: the daemon wakes the app at each UTC minute
+  // Static assets: sproutd serve answers from public/ (beside this file) before the worker; env.ASSETS.fetch in the worker reads what the build baked into the module.
+  "assets": { "directory": "public", "binding": "ASSETS", "not_found_handling": "404-page" },
+}

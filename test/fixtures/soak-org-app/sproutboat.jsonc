@@ -1,0 +1,8 @@
+{
+  // Plan 018 soak fixture (test/do-evict-soak.ts): example's shape, one Durable Object per org.
+  // The compatibility date is set by whoever builds it (the eviction gate date, or an older one for the negative control).
+  "name": "soak-org",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-12",
+  "durable_objects": { "ORG": "Org", "EMPTY": "Empty" }
+}

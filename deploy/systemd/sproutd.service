@@ -1,0 +1,50 @@
+# sproutd: many apps on one shared runtime (README.md, "Using it").
+#
+# Installed by hand (deploy/README.md) and updated on its own track: a daemon restart keeps
+# its sockets (`handover`, docs/operations.md, section 4).
+#
+# Host needs: Linux x86-64. In open mode every app runs as the sproutd user, confined by
+# rlimits only (`sandbox open` in sproutd.conf).
+[Unit]
+Description=sproutd, Sproutboat apps on a shared runtime
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sproutd
+Group=sproutd
+# STATE: <id>/ (0700), <id>.versions/ (0711), <id>.log. The daemon creates the app
+# directories itself.
+StateDirectory=sproutd
+StateDirectoryMode=0711
+# The admin socket (0600, no auth beyond file mode) lives here, reachable by the sproutd user only.
+# A supervisor reaches it through sproutd-api, never directly.
+RuntimeDirectory=sproutd
+RuntimeDirectoryMode=0700
+ExecStart=/opt/sproutd/generation/native-host/native-host serve /etc/sproutd/sproutd.conf
+# SIGHUP re-reads the config and applies what changed (apps, hosts, limits).
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=2
+# SIGTERM drains (`drain-ms`, default 30 s) before exiting.
+TimeoutStopSec=45
+
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+SystemCallArchitectures=native
+LockPersonality=yes
+# No UMask: the daemon creates <id>.versions (0711) and the modules in it (0644) with explicit modes.
+LimitNOFILE=65536
+TasksMax=16384
+# Whether sproutd runs under a memory cap of its own is an open decision:
+# the daemon already sets oom_score_adj 1000 on workers so the kernel picks an app before it.
+# MemoryMax=1500M
+# MemorySwapMax=0
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,7 @@
+{
+  // the qualification run (project secrets-utf8): echoes the secrets it was given, so the secrets file formats can be compared byte for byte.
+  "name": "secrets-smoke",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-07",
+  "secrets": ["PLAIN", "SPACES", "EQUALS", "HASH", "MULTI", "BACKSLASH", "CR"],
+}

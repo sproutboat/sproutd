@@ -1,0 +1,2 @@
+# Copy to .dev.vars beside module.so (sproutd serve reads it as the app's secrets).
+API_KEY=sekrit-1

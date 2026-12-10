@@ -1,0 +1,12 @@
+{
+  "name": "d1-heavy",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "survey",
+      "database_id": "00000000-0000-0000-0000-00000000d1d1"
+    }
+  ]
+}

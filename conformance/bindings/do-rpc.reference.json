@@ -1,0 +1,24 @@
+{
+  "reference": "miniflare 4.20260730.0, workerd 1.20260730.1",
+  "compatibilityDate": "2026-07-01",
+  "cases": {
+    "rpcSync": "number:3",
+    "rpcAsync": "number:5",
+    "rpcReturnsPromise": "array:[\"function\",2]",
+    "rpcState": "number:3",
+    "rpcStorage": "object:{\"v\":[1,2]}",
+    "rpcStructuredReturn": "object:{\"d\":{\"$\":\"Date\",\"v\":0},\"m\":{\"$\":\"Map\",\"v\":[[\"k\",1]]},\"u\":{\"$\":\"[object Uint8Array]\",\"v\":[1,2]},\"big\":{\"$\":\"bigint\",\"v\":\"5\"},\"nested\":[{\"x\":{\"$\":\"undefined\"}}]}",
+    "rpcStructuredArgs": "object:{\"d\":{\"$\":\"Date\",\"v\":5},\"m\":{\"$\":\"Map\",\"v\":[[1,\"one\"]]},\"b\":{\"$\":\"[object Uint8Array]\",\"v\":[9]}}",
+    "rpcThrows": "THROWS RangeError: rpc failed",
+    "rpcThrowsAsync": "THROWS TypeError: rpc failed async",
+    "rpcMissingMethod": "THROWS TypeError: The RPC receiver does not implement the method \"nope\".",
+    "rpcPrivateMethod": "string:\"private\"",
+    "rpcGetter": "string:\"getter\"",
+    "rpcCtxEnv": "array:[\"object\",\"object\",\"object\",\"object\",64]",
+    "rpcCallback": "number:21",
+    "rpcFetchStillWorks": "string:\"fetch:/path\"",
+    "rpcNonSerializable": "THROWS DataCloneError: Symbol(s) could not be cloned.",
+    "rpcSetAlarmWithoutHandler": "string:\"TypeError: Your Durable Object class must have an alarm() handler in order to call setAlarm()\"",
+    "rpcGetByName": "number:8"
+  }
+}

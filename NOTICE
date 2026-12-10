@@ -1,0 +1,214 @@
+sproutd
+Copyright 2026 Sproutboat contributors
+
+Licensed under the Apache License, Version 2.0 (the "License"); you may not
+use this file except in compliance with the License. You may obtain a copy of
+the License at http://www.apache.org/licenses/LICENSE-2.0, or in the LICENSE
+file at the root of this distribution.
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+License for the specific language governing permissions and limitations
+under the License.
+
+The Apache License does not grant trademark rights (section 6).
+
+----------------------------------------------------------------------------
+Third-party components
+----------------------------------------------------------------------------
+
+sproutd ships or links the third-party components below. For each, this file
+records the revision it is pinned to, its licence, its copyright line, its
+upstream source, whether its code is linked into a compiled application module
+(a worker), as opposed to only into the sproutd frontend or the build
+toolchain, and whether Sproutboat changed it ("Modified").
+
+The pins and checksums are in build/deps.ts,
+vendor/toolchain/a21/standalone-server/sources.json,
+vendor/toolchain/vendor/porffor-patched.json and inputs/PROVENANCE.md, so a
+released binary and every first-build download can be traced to its upstream
+source. THIRD-PARTY.md is the longer form: full licence texts, the integrity
+pins, and compatibility notes. It should be distributed with binary releases,
+because the MIT and BSD components require their notices to accompany copies.
+
+Modified files, and Apache-2.0 section 4(b): every entry marked "Modified:
+yes" names the files changed and the patch series or build hook that changes
+them. The patched upstream trees are never stored in this repository: they
+are fetched at the pinned revision and patched at build time, and the changes
+are recorded where the tree is distributed (the patch files and the build
+script, both named in the entry). Apache-2.0 section 4(b), which requires
+modified files to carry prominent notices that they were changed, therefore
+applies to uWebSockets and uSockets, the only Apache-2.0 component. If a
+source bundle ever ships those trees already patched, each changed file must
+gain a short "changed by Sproutboat" comment first.
+
+Porffor
+  Revision:  tag alpha-26, commit 8037e56d2b5cdb42cc57625a32766e49b63ce90b
+             (npm 0.0.0-alpha.26), with the 30-patch Sproutboat series from
+             sproutboat-packages/packages/toolchain/porffor-patches applied
+             (series sha256 bbf3439e..., patched tarball sha256 475b9829...)
+  Licence:   MIT
+  Copyright: Copyright (c) 2023-2025 Oliver Medhurst
+  Source:    https://github.com/CanadaHonk/porffor
+  Linked into user apps: yes. The compiled Porffor runtime and the shared
+  prelude are compiled into libsprout-native.so, which every application
+  module links. The compiler itself is a build tool and is not linked into
+  the output. The vendored standalone-server shim and web classes are
+  derived from Porffor-generated code and are covered by this licence.
+  Modified: yes. The 30-patch Sproutboat series above is applied to the
+  upstream alpha-26 tree before it is compiled; the series lives in
+  sproutboat-packages/packages/toolchain/porffor-patches, and the patched
+  tarball's sha256 is pinned in vendor/toolchain/vendor/porffor-patched.json.
+
+uWebSockets and uSockets
+  Revision:  uWebSockets commit
+             360c276d609d59af56ae6932adb95154ace9f15f, with uSockets at the
+             submodule commit ae52d1edea0182de655bde4d445858b3b02d6219
+             that revision pins
+  Licence:   Apache-2.0
+  Copyright: No copyright line is stated in the repositories. The
+             uWebSockets README says "Intellectual property, all rights
+             reserved" and names uNetworking AB; both LICENSE files carry
+             the standard Apache-2.0 "Copyright [yyyy] [name of copyright
+             owner]" appendix placeholder.
+  Source:    https://github.com/uNetworking/uWebSockets
+             https://github.com/uNetworking/uSockets
+  Linked into user apps: no. uWebSockets and uSockets are linked into the
+  frontend (native-host) only; a worker (application module) never links
+  them.
+  Modified: yes, and Apache-2.0 section 4(b) applies. The tree is fetched at
+  the pinned commit and patched at build time, never stored modified here.
+  Three vendored patches change src/App.h, src/Loop.h, src/AsyncSocket.h,
+  src/HttpContext.h and src/HttpParser.h (remove the default 404, shorten
+  error strings, HTTP/1.0 request lines). Two build-time hooks change
+  uSockets/src/loop.c (a paused read) and uSockets/src/bsd.c (the inherited
+  listen socket). The patch files are in
+  vendor/toolchain/a21/standalone-server/uws-patches/; the hooks are applied
+  by build/a21/build-native-host.ts.
+
+BearSSL
+  Revision:  master commit 7bea48e5e850ab4cafbe68d3765cdaba13a86d6f (there
+             is no release after 0.6)
+  Licence:   MIT
+  Copyright: Copyright (c) 2016 Thomas Pornin <pornin@bolet.org>
+  Source:    https://bearssl.org
+  Linked into user apps: yes. BearSSL is compiled into libsprout-native.so
+  and provides TLS and the JWT/crypto primitives the shared runtime uses.
+  Modified: no. The pinned source is compiled unchanged, with include paths
+  only.
+
+SQLite
+  Version:   3.50.4 (the amalgamation)
+  Licence:   Public domain
+  Copyright: none (the SQLite authors have dedicated the code to the public
+             domain; see https://www.sqlite.org/copyright.html)
+  Source:    https://sqlite.org
+  Linked into user apps: yes. SQLite is compiled into libsprout-native.so
+  for the per-app store: KV, Durable Object storage and alarms, queues,
+  R2 metadata and D1.
+  Modified: no. The amalgamation is compiled unchanged; only SQLITE_* build
+  options are set.
+
+Monocypher
+  Version:   4.0.2
+  Licence:   BSD-2-Clause OR CC0-1.0 (dual-licensed; this distribution
+             relies on the BSD-2-Clause option)
+  Copyright: Copyright (c) 2017-2023 Loup Vaillant,
+             Copyright (c) 2017-2019 Michael Savage,
+             Copyright (c) 2017-2023 Fabio Scotoni
+  Source:    https://github.com/LoupVaillant/Monocypher
+  Linked into user apps: yes. Monocypher is embedded in the shared prelude
+  behind crypto.subtle, including the optional Ed25519 module, and is
+  compiled into libsprout-native.so.
+  Modified: yes, in form only: the prelude generator embeds it minified with
+  its comments stripped (see THIRD-PARTY.md). This file carries the
+  copyright and permission notice that the embedded copy omits.
+
+web-streams-polyfill
+  Version:   4.3.0
+  Licence:   MIT
+  Copyright: Copyright (c) 2026 Mattias Buelens
+             Copyright (c) 2016 Diwank Singh Tomer
+  Source:    https://github.com/MattiasBuelens/web-streams-polyfill
+  Linked into user apps: yes. The minified polyfill is embedded in the
+  shared prelude and compiled into libsprout-native.so, which every
+  application module links.
+  Modified: yes, in form only: minified and adapted for Porffor by the
+  prelude generator (dynamic array iterator lookup; see THIRD-PARTY.md).
+  This file carries the copyright and permission notice.
+
+Mozilla CA certificate data (the trust anchors)
+  Revision:  generated from curl's cacert-2026-08-13.pem (sha256
+             f66dff1bdf8f96060b8177976f8b7d9254bc89bc4db933d769f7384d28480bc9),
+             a conversion of the Mozilla CA certificate list
+             (vendor/trust-anchors.c)
+  Licence:   MPL-2.0 (the curl page says the bundle is licensed under the
+             same licence as the Mozilla source file, MPL 2.0; the
+             individual CA certificates remain the property of their owners)
+  Copyright: Mozilla Foundation and the respective certificate authorities
+  Source:    https://curl.se/docs/caextract.html
+             https://hg.mozilla.org/mozilla-central/file/tip/security/nss/lib/ckfw/builtins/certdata.txt
+             (the Mozilla CA list; licence text at
+             https://mozilla.org/MPL/2.0/)
+  Linked into user apps: yes. vendor/trust-anchors.c is compiled into
+  libsprout-native.so and every runtime. The CA data is file-level copyleft:
+  the generated file must remain under MPL-2.0.
+  Modified: no. Generated from the pinned bundle by BearSSL's brssl ta; this
+  entry is its MPL-2.0 notice (the file itself is kept byte-identical to its
+  pinned sha256).
+
+Zig
+  Version:   0.16.0
+  Licence:   MIT (Expat)
+  Copyright: Copyright (c) Zig contributors
+  Source:    https://ziglang.org/download/0.16.0/
+  Linked into user apps: no. Zig is the cross-compiler and linker, part of
+  the build and the future compile kit. If a compile kit ships Zig, it must
+  carry Zig's LICENSE and the licences of the bundled components below.
+  Modified: no.
+
+Zig's compiler-rt
+  Revision:  bundled with Zig 0.16.0 (lib/compiler_rt)
+  Licence:   MIT
+  Copyright: Copyright (c) Zig contributors; portions are ported from musl,
+             Copyright (c) 2005-2020 Rich Felker, et al.
+  Source:    bundled with Zig 0.16.0 (https://ziglang.org)
+  Linked into user apps: yes. The compiler-rt builtins are linked into the
+  generated binaries, application modules included.
+  Modified: no.
+
+LLVM C++ runtime bundled with Zig (libc++, libc++abi, libunwind)
+  Revision:  bundled with Zig 0.16.0
+  Licence:   Apache-2.0 WITH LLVM-exception
+  Copyright: Copyright (c) 2009-2019 by the contributors listed in LLVM's
+             CREDITS.TXT
+  Source:    https://llvm.org (bundled with Zig 0.16.0)
+  Linked into user apps: no. The LLVM C++ runtime is linked statically into
+  native-host, the C++ frontend; application modules are C and do not link
+  it.
+  Modified: no.
+
+glibc (the system C library)
+  Version:   system glibc, minimum 2.31 (the build targets
+             x86_64-linux-gnu.2.31)
+  Licence:   LGPL-2.1-or-later
+  Copyright: Copyright (C) Free Software Foundation, Inc. and the glibc
+             contributors
+  Source:    https://www.gnu.org/software/libc/
+  Linked into user apps: yes, dynamically: native-host, libsprout-native.so
+  and application modules need libc.so.6, libm.so.6, libpthread.so.0,
+  libdl.so.2 and ld-linux-x86-64.so.2. glibc is a system library and is not
+  redistributed with sproutd; dynamic linking under the LGPL does not put
+  sproutd under the LGPL.
+  Modified: no.
+
+----------------------------------------------------------------------------
+First-party components
+----------------------------------------------------------------------------
+
+The modules vendored under vendor/toolchain/ (@sproutboat/toolchain) and the
+shared prelude generated from @sproutboat/runtime are Sproutboat's own code,
+MIT-licensed. They are listed here only so the boundary between first- and
+third-party code is clear; the copyright line is in the LICENSE file of the
+sproutboat-packages repository that they come from.

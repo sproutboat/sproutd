@@ -1,0 +1,25 @@
+{
+  "name": "sproutd-bench-alchemy",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "plan": "bun node_modules/alchemy/bin/alchemy.js plan ./stack.ts --stage \"${ALCHEMY_STAGE:-plan}\" --no-input",
+    "deploy": "bun node_modules/alchemy/bin/alchemy.js deploy ./stack.ts --stage \"${ALCHEMY_STAGE:?set ALCHEMY_STAGE=bench-<run id> so deploy and destroy address the same stage}\" --yes",
+    "destroy": "bun node_modules/alchemy/bin/alchemy.js destroy ./stack.ts --stage \"${ALCHEMY_STAGE:?set ALCHEMY_STAGE=bench-<run id> so destroy addresses the deployed stage}\" --yes"
+  },
+  "dependencies": {
+    "@alchemy.run/hetzner": "2.0.0-beta.87",
+    "@alchemy.run/rivet": "2.0.0-beta.87",
+    "@effect/platform-bun": "4.1.4",
+    "@effect/platform-node": "4.1.4",
+    "alchemy": "2.0.0-beta.87",
+    "effect": "4.1.4",
+    "rivetkit": "3.0.0"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.0",
+    "typescript": "5.9.2"
+  }
+}

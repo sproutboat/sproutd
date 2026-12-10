@@ -1,0 +1,12 @@
+{
+  "name": "sproutd-a5-deps",
+  "private": true,
+  "type": "module",
+  "comment": "Exact versions of every npm package the A5 examples import (test/a5-build.ts installs them with `bun install --frozen-lockfile`). Unpinned installs broke requal when hono 5.0.0 dropped ./cloudflare-workers on 2026-12-08. Bump: edit a version here and run `bun install` in this directory, commit package.json and bun.lock, then rerun a requal.",
+  "dependencies": {
+    "@streamparser/json-whatwg": "0.0.26",
+    "cookie": "2.0.2",
+    "hono": "4.13.24",
+    "openai": "7.71.0"
+  }
+}

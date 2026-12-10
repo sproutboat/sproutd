@@ -1,0 +1,339 @@
+/**
+ * scripts/sproutd, the front command the release ships as bin/sproutd. These tests run it against a stub daemon (prints
+ * its argv) and a stub kit (writes module.so from the source, refuses a source holding BROKEN), with stub buns (sproutd's
+ * own in <version>/bun/bun, and one on PATH) that report a version, so they run the same on macOS and Linux with no build. The real compile and serve are run by hand
+ * against a release (RELEASING.md).
+ */
+import { afterAll, expect, test } from "bun:test";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const script = join(import.meta.dir, "../scripts/sproutd");
+const root = mkdtempSync(join(tmpdir(), "sproutd-dispatcher-test-"));
+afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+const STUB_KIT = `
+const a = process.argv;
+const w = a[a.indexOf("--wrangler") + 1], o = a[a.indexOf("--out") + 1];
+const fs = require("fs"), path = require("path");
+const src = fs.readFileSync(path.join(path.dirname(w), "src/index.js"), "utf8");
+fs.appendFileSync(process.env.KIT_LOG, w + "\\n");
+fs.writeFileSync(process.env.KIT_LOG + ".cache", a.includes("--cache") ? a[a.indexOf("--cache") + 1] : "");
+if (src.includes("BROKEN")) {
+  console.error(JSON.stringify({ reason: "the app did not compile:\\nsrc/index.js:3:7: unexpected token", field: "compile" }));
+  process.exit(2);
+}
+fs.mkdirSync(o, { recursive: true });
+fs.writeFileSync(o + "/module.so", "module of " + src);
+fs.writeFileSync(o + "/build.json", "{}");
+fs.copyFileSync(w, o + "/wrangler.jsonc");
+console.error("compatibility_date: not set: using 2026-11-22");
+console.log("{}");
+`;
+
+let n = 0;
+const stubBun = (version: string) => `#!/bin/sh\n[ "$1" = --version ] && { echo ${version}; exit 0; }\nexec "${process.execPath}" "$@"\n`;
+
+/**
+ * A fresh install layout: <ver>/daemon/{sproutd,bin/sproutd}, <ver>/kit, <ver>/bun/bun (sproutd's own Bun, unless
+ * privateBun is false: a --no-bun install), a bin dir linking to the front command, HOME, and a tools dir on PATH that
+ * holds a bun only when pathBun names a version.
+ */
+function layout(privateBun = true, pathBun: string | null = null) {
+  const dir = join(root, `t${n++}`);
+  const ver = join(dir, "share/sproutd/2026.12.10");
+  mkdirSync(join(ver, "daemon/bin"), { recursive: true });
+  mkdirSync(join(ver, "kit"), { recursive: true });
+  mkdirSync(join(dir, "bin"));
+  mkdirSync(join(dir, "tools"));
+  mkdirSync(join(dir, "home"));
+  writeFileSync(join(ver, "daemon/bin/sproutd"), readFileSync(script));
+  chmodSync(join(ver, "daemon/bin/sproutd"), 0o755);
+  writeFileSync(join(ver, "daemon/sproutd"), `#!/bin/sh\necho "DAEMON $(basename "$0") $*"\n`);
+  chmodSync(join(ver, "daemon/sproutd"), 0o755);
+  writeFileSync(join(ver, "kit/compile"), STUB_KIT);
+  writeFileSync(join(ver, "kit/manifest.json"), `{"version":"2026.12.10"}\n`);
+  symlinkSync(join(dir, "share/sproutd/2026.12.10"), join(dir, "share/sproutd/current"));
+  symlinkSync(join(dir, "share/sproutd/current/daemon/bin/sproutd"), join(dir, "bin/sproutd"));
+  if (privateBun) {
+    mkdirSync(join(ver, "bun"));
+    writeFileSync(join(ver, "bun/bun"), stubBun("1.4.5"));
+    chmodSync(join(ver, "bun/bun"), 0o755);
+  }
+  // The tools a run may use: the system's (sh, find, sort, ...) and, when asked, a bun on PATH that reports pathBun.
+  if (pathBun !== null) {
+    writeFileSync(join(dir, "tools/bun"), stubBun(pathBun));
+    chmodSync(join(dir, "tools/bun"), 0o755);
+  }
+  return { dir, kit: join(ver, "kit"), privateBun: join(ver, "bun"), log: join(dir, "kit.log") };
+}
+
+function project(dir: string, name: string, source = "export default { fetch() { return new Response('hi') } }") {
+  mkdirSync(join(dir, name, "src"), { recursive: true });
+  writeFileSync(join(dir, name, "wrangler.jsonc"), `{ "name": "${name}", "main": "src/index.js" }\n`);
+  writeFileSync(join(dir, name, "src/index.js"), source);
+  return join(dir, name);
+}
+
+function run(l: ReturnType<typeof layout>, args: string[], extraEnv: Record<string, string> = {}) {
+  const p = Bun.spawnSync([join(l.dir, "bin/sproutd"), ...args], {
+    cwd: l.dir,
+    env: { PATH: `${join(l.dir, "tools")}:/usr/bin:/bin`, HOME: join(l.dir, "home"), KIT_LOG: l.log, TMPDIR: l.dir, ...extraEnv },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  return { code: p.exitCode, out: p.stdout.toString(), err: p.stderr.toString() };
+}
+const compiles = (l: ReturnType<typeof layout>) => (existsSync(l.log) ? readFileSync(l.log, "utf8").split("\n").filter(Boolean).length : 0);
+
+test("the script is POSIX sh: dash and sh parse it", () => {
+  for (const sh of ["sh", "dash"]) {
+    if (Bun.which(sh) === null) continue;
+    expect(Bun.spawnSync([sh, "-n", script]).exitCode).toBe(0);
+  }
+});
+
+test("shellcheck has nothing to say", () => {
+  if (Bun.which("shellcheck") === null) return;
+  const p = Bun.spawnSync(["shellcheck", "-s", "sh", "--severity=warning", script], { stdout: "pipe" });
+  expect(p.stdout.toString()).toBe("");
+  expect(p.exitCode).toBe(0);
+});
+
+test("other commands go to the daemon unchanged, under the name sproutd", () => {
+  const l = layout(false);
+  expect(run(l, ["status", "--state", "x y"]).out).toBe("DAEMON sproutd status --state x y\n");
+  expect(run(l, ["list"]).out).toBe("DAEMON sproutd list\n");
+  expect(run(l, ["tail", "visits"]).out).toBe("DAEMON sproutd tail visits\n");
+  expect(run(l, []).out).toBe("DAEMON sproutd \n");
+  expect(compiles(l)).toBe(0);
+});
+
+test("a project is compiled into PROJECT/.sproutboat/build/sproutd, then served with the arguments as given", () => {
+  const l = layout();
+  const p = project(l.dir, "visits");
+  const r = run(l, ["serve", "--listen", "0.0.0.0:8787", "./visits", "--memory-mb", "64"]);
+  expect(r.code).toBe(0);
+  expect(r.out).toBe("DAEMON sproutd serve --listen 0.0.0.0:8787 ./visits --memory-mb 64\n");
+  expect(r.err).toContain("compiling visits");
+  expect(r.err).toContain("compatibility_date: not set"); // the kit's notes are shown
+  const out = join(p, ".sproutboat/build/sproutd");
+  expect(readdirSync(out).sort()).toEqual(["build.json", "module.so", "source.sha256"]);
+  expect(readFileSync(join(out, "module.so"), "utf8")).toContain("module of export default");
+  expect(compiles(l)).toBe(1);
+  // The kit's cache (Zig and the like) is outside the install, so a re-install keeps it.
+  expect(readFileSync(l.log + ".cache", "utf8")).toMatch(new RegExp(`^${join(l.dir, "home/.cache/sproutd/kit-")}[0-9a-f]{16}$`));
+});
+
+test("unchanged source compiles nothing, even with no bun; a change compiles again; going back is a cache hit", () => {
+  const l = layout();
+  const p = project(l.dir, "visits");
+  expect(run(l, ["serve", "./visits"]).code).toBe(0);
+  rmSync(l.privateBun, { recursive: true });
+  const again = run(l, ["serve", "./visits/wrangler.jsonc"]);
+  expect(again.code).toBe(0);
+  expect(again.err).toContain("visits is up to date");
+  expect(again.out).toBe("DAEMON sproutd serve ./visits/wrangler.jsonc\n");
+  expect(compiles(l)).toBe(1);
+
+  // What the daemon reads or writes at serve time is not source: no compile.
+  writeFileSync(join(p, ".dev.vars"), "SECRET=1\n");
+  writeFileSync(join(p, "secrets.env"), "X=1\n");
+  mkdirSync(join(p, ".wrangler/state/sproutd"), { recursive: true });
+  writeFileSync(join(p, ".wrangler/state/sproutd/data"), "x");
+  mkdirSync(join(p, "node_modules/dep"), { recursive: true });
+  writeFileSync(join(p, "node_modules/dep/index.js"), "x");
+  expect(run(l, ["serve", "./visits"]).err).toContain("up to date");
+
+  // An edit needs a compile, and so bun.
+  const first = readFileSync(join(p, "src/index.js"), "utf8");
+  writeFileSync(join(p, "src/index.js"), first + "\n// edited\n");
+  const noBun = run(l, ["serve", "./visits"]);
+  expect(noBun.code).toBe(1);
+  expect(noBun.out).toBe("");
+  mkdirSync(l.privateBun);
+  writeFileSync(join(l.privateBun, "bun"), stubBun("1.4.5"));
+  chmodSync(join(l.privateBun, "bun"), 0o755);
+  expect(run(l, ["serve", "./visits"]).err).toContain("compiling visits");
+  expect(readFileSync(join(p, ".sproutboat/build/sproutd/module.so"), "utf8")).toContain("// edited");
+  expect(compiles(l)).toBe(2);
+
+  // Back to the first source: the build is in the cache, so no compile and no bun.
+  writeFileSync(join(p, "src/index.js"), first);
+  rmSync(l.privateBun, { recursive: true });
+  const back = run(l, ["serve", "./visits"]);
+  expect(back.code).toBe(0);
+  expect(compiles(l)).toBe(2);
+  expect(readFileSync(join(p, ".sproutboat/build/sproutd/module.so"), "utf8")).not.toContain("// edited");
+});
+
+test("the kit's version is part of the hash: a new kit compiles again", () => {
+  const l = layout();
+  project(l.dir, "visits");
+  run(l, ["serve", "./visits"]);
+  writeFileSync(join(l.kit, "manifest.json"), `{"version":"2026.12.11"}\n`);
+  expect(run(l, ["serve", "./visits"]).err).toContain("compiling visits");
+  expect(compiles(l)).toBe(2);
+});
+
+test("compiles with sproutd's own Bun by default, even with an old bun on PATH", () => {
+  const l = layout(true, "1.3.14");
+  project(l.dir, "visits");
+  const r = run(l, ["serve", "./visits"]);
+  expect(r.code).toBe(0);
+  expect(compiles(l)).toBe(1);
+});
+
+test("a serve-only install (no own Bun): one clear line on how to get a compiler, and nothing is served", () => {
+  const l = layout(false, "1.4.5");
+  project(l.dir, "visits");
+  const r = run(l, ["serve", "./visits"]);
+  expect(r.code).toBe(1);
+  expect(r.out).toBe("");
+  expect(r.err.trim().split("\n")).toHaveLength(1);
+  expect(r.err).toContain("no compiler installed to compile visits");
+  expect(r.err).toContain("Re-run the installer without --no-bun");
+  expect(r.err).toContain("--use-system-bun");
+  expect(compiles(l)).toBe(0);
+});
+
+test("--use-system-bun (or SPROUTD_USE_SYSTEM_BUN=1): the bun on PATH, refused below 1.4.5, newer ones pass", () => {
+  for (const [v, ok] of [["1.3.14", false], ["1.4.4", false], ["1.4.5", true], ["1.4.10", true], ["1.5.0-canary.1", true], ["2.0.0", true]] as const) {
+    const l = layout(false, v);
+    project(l.dir, "visits");
+    const r = run(l, ["serve", "--use-system-bun", "./visits"]);
+    expect([v, r.code]).toEqual([v, ok ? 0 : 1]);
+    if (ok) expect(r.out).toBe("DAEMON sproutd serve ./visits\n"); // the flag is the front command's
+    else expect(r.err).toContain(`needs Bun 1.4.5 or later, and ${join(l.dir, "tools/bun")} is ${v}`);
+  }
+  const env = layout(false, "1.4.4");
+  project(env.dir, "visits");
+  expect(run(env, ["serve", "./visits"], { SPROUTD_USE_SYSTEM_BUN: "1" }).err).toContain("is 1.4.4");
+  const none = layout(true);
+  project(none.dir, "visits");
+  const r = run(none, ["build", "./visits", "--use-system-bun"]);
+  expect(r.code).toBe(1);
+  expect(r.err).toContain("bun is not on PATH");
+});
+
+test("prebuilt apps (module.so, as the kit writes them) are served as they are, with no bun and no kit", () => {
+  const l = layout(false);
+  rmSync(l.kit, { recursive: true });
+  mkdirSync(join(l.dir, "release/visits"), { recursive: true });
+  for (const f of ["module.so", "wrangler.jsonc", "build.json"]) writeFileSync(join(l.dir, "release/visits", f), "x");
+  const folder = run(l, ["serve", "./release"]);
+  expect(folder.code).toBe(0);
+  expect(folder.out).toBe("DAEMON sproutd serve ./release\n");
+  const one = run(l, ["serve", "./release/visits"]);
+  expect(one.code).toBe(0);
+  expect(one.out).toBe("DAEMON sproutd serve ./release/visits\n");
+});
+
+test("a folder of projects: each one is compiled, only the changed one again, and the folder is served", () => {
+  const l = layout();
+  project(join(l.dir, "apps"), "one");
+  project(join(l.dir, "apps"), "two");
+  mkdirSync(join(l.dir, "apps/notes")); // not an app: left alone
+  const r = run(l, ["serve", "./apps"]);
+  expect(r.code).toBe(0);
+  expect(r.out).toBe("DAEMON sproutd serve ./apps\n");
+  expect(compiles(l)).toBe(2);
+  writeFileSync(join(l.dir, "apps/two/src/index.js"), "export default { fetch() { return new Response('two') } }");
+  const again = run(l, ["serve", "./apps"]);
+  expect(again.err).toContain("one is up to date");
+  expect(again.err).toContain("compiling two");
+  expect(compiles(l)).toBe(3);
+});
+
+test("a compile error: the kit's reason with its file:line, the COMPATIBILITY.md link, a non-zero exit, nothing served", () => {
+  const l = layout();
+  project(l.dir, "visits", "export default {\n  fetch() {\n    BROKEN(\n");
+  const r = run(l, ["serve", "./visits"]);
+  expect(r.code).not.toBe(0);
+  expect(r.out).toBe("");
+  expect(r.err).toContain("visits did not compile");
+  expect(r.err).toContain("compile: the app did not compile:");
+  expect(r.err).toContain("src/index.js:3:7: unexpected token");
+  expect(r.err).toContain("See COMPATIBILITY.md: https://github.com/sproutboat/sproutd/blob/main/COMPATIBILITY.md");
+  expect(existsSync(join(l.dir, "visits/.sproutboat/build/sproutd/module.so"))).toBe(false);
+  expect(existsSync(join(l.dir, "home/.cache/sproutd/apps")) ? readdirSync(join(l.dir, "home/.cache/sproutd/apps")).filter((f) => !f.startsWith(".")) : []).toEqual([]);
+});
+
+test("a wrangler.toml is refused in one line: sproutd reads wrangler.jsonc or wrangler.json", () => {
+  const l = layout();
+  mkdirSync(join(l.dir, "tomlapp"));
+  writeFileSync(join(l.dir, "tomlapp/wrangler.toml"), 'name = "x"\n');
+  const r = run(l, ["serve", "./tomlapp"]);
+  expect(r.code).toBe(1);
+  expect(r.err).toContain("not wrangler.toml");
+  expect(r.err).toContain("COMPATIBILITY.md");
+});
+
+test("--watch is the front command's (the daemon never sees it); option values are never taken for a target", () => {
+  const l = layout();
+  // A directory named like an option's value must not be compiled: `--data-dir visits` is a value, not a target.
+  project(l.dir, "visits");
+  const r = run(l, ["serve", "--data-dir", "visits", "--rescan-ms", "500", "--help"]);
+  expect(r.code).toBe(0);
+  expect(r.out).toContain("DAEMON sproutd serve --help");
+  expect(r.out).toContain("-w, --watch");
+  expect(compiles(l)).toBe(0);
+
+  mkdirSync(join(l.dir, "release/visits"), { recursive: true });
+  writeFileSync(join(l.dir, "release/visits/module.so"), "x");
+  const w = run(l, ["serve", "--data-dir", "visits", "-w", "./release", "--listen", "8788"]);
+  expect(w.code).toBe(0);
+  expect(w.out).toBe("DAEMON sproutd serve --data-dir visits ./release --listen 8788\n");
+  expect(compiles(l)).toBe(0);
+});
+
+test("sproutd build --out writes the compiled app; a folder of projects gives DIR/NAME each; serve DIR needs no bun", () => {
+  const l = layout();
+  project(l.dir, "visits");
+  const one = run(l, ["build", "./visits", "--out", "./release/visits"]);
+  expect(one.code).toBe(0);
+  expect(readdirSync(join(l.dir, "release/visits")).sort()).toEqual(["build.json", "module.so", "wrangler.jsonc"]);
+
+  project(join(l.dir, "apps"), "one");
+  project(join(l.dir, "apps"), "two");
+  const folder = run(l, ["build", "./apps", "--out", "./dist"]);
+  expect(folder.code).toBe(0);
+  expect(readdirSync(join(l.dir, "dist")).sort()).toEqual(["one", "two"]);
+  expect(readdirSync(join(l.dir, "dist/two")).sort()).toEqual(["build.json", "module.so", "wrangler.jsonc"]);
+
+  rmSync(l.privateBun, { recursive: true });
+  expect(run(l, ["serve", "./dist"]).out).toBe("DAEMON sproutd serve ./dist\n");
+});
+
+test("sproutd build of a folder without --out builds each project in place", () => {
+  const l = layout();
+  project(join(l.dir, "apps"), "one");
+  project(join(l.dir, "apps"), "two");
+  const r = run(l, ["build", "./apps"]);
+  expect(r.code).toBe(0);
+  for (const a of ["one", "two"]) expect(existsSync(join(l.dir, "apps", a, ".sproutboat/build/sproutd/module.so"))).toBe(true);
+});
+
+test("sproutd build fails on a compile error, with the link", () => {
+  const l = layout();
+  project(l.dir, "visits", "BROKEN");
+  const r = run(l, ["build", "./visits", "--out", "./release/visits"]);
+  expect(r.code).not.toBe(0);
+  expect(r.err).toContain("COMPATIBILITY.md");
+  expect(existsSync(join(l.dir, "release/visits/module.so"))).toBe(false);
+});
+
+test('a project served as "." is named by its directory (messages and the build cache)', () => {
+  const l = layout();
+  const p = project(l.dir, "visits");
+  const r = Bun.spawnSync([join(l.dir, "bin/sproutd"), "serve", "."], {
+    cwd: p,
+    env: { PATH: `${join(l.dir, "tools")}:/usr/bin:/bin`, HOME: join(l.dir, "home"), KIT_LOG: l.log, TMPDIR: l.dir },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  expect(r.exitCode).toBe(0);
+  expect(r.stderr.toString()).toContain("compiling visits");
+  expect(readdirSync(join(l.dir, "home/.cache/sproutd/apps")).filter((f) => !f.startsWith("."))[0]).toMatch(/^visits-[0-9a-f]{16}$/);
+});

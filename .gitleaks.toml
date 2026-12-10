@@ -1,0 +1,74 @@
+# gitleaks configuration for the sproutd pre-publish gate.
+#
+# Scope: the working tree, not history. The repository starts from a fresh first
+# commit, so history is not carried over; this config is what guards the tree
+# that commit contains.
+#
+# Run it through build/prepublish-check.ts, which parses the report and prints
+# only file:line and rule ids (never a matched value).
+title = "sproutd"
+
+[extend]
+# Upstream's rule set: cloud keys, GitHub/GitLab/Slack tokens, private keys,
+# JWT-shaped strings, basic-auth URLs, and so on.
+useDefault = true
+
+# Project-specific token shapes. Sproutboat's own credentials are prefixed
+# (sbk_ API keys, sbcloud_ cloud tokens, boat_ sandbox ids/tokens,
+# sproutboat_ service tokens); the default set does not know them.
+[[rules]]
+id = "sproutboat-token"
+description = "Sproutboat API, cloud, sandbox or service token"
+regex = '''\b(?:sbk|sbcloud|sproutboat|boat)_[A-Za-z0-9]{24,}\b'''
+keywords = [
+  "sbk_",
+  "sbcloud_",
+  "sproutboat_",
+  "boat_",
+]
+
+[[rules]]
+id = "sproutboat-legacy-api-key"
+description = "Sproutboat legacy API key assignment"
+regex = '''(?i)(?:api[_-]?key|token|secret)\s*[:=]\s*["']?(?:sbk|sbcloud|sproutboat)_[A-Za-z0-9]{16,}'''
+keywords = [
+  "api_key",
+  "api-key",
+  "token",
+  "secret",
+]
+
+[allowlist]
+description = '''
+Generated outputs, dependency trees and test fixtures. Test fixtures are
+checked in on purpose and hold placeholder values, not live credentials;
+keeping them here stops a fixture from being copied into the tree as if it
+were real. Do not add product paths to this list.
+'''
+paths = [
+  '''(^|/)\.git/''',
+  '''(^|/)node_modules/''',
+  '''(^|/)out/''',
+  '''(^|/)bun\.lock$''',
+  '''(^|/)\.gitleaks\.toml$''',
+  # Test fixtures and generated corpus files: hand-written placeholders.
+  '''(^|/)test/fixtures/''',
+  '''(^|/)test/bindings/''',
+  # The Rust crates' record fixtures are deliberately malformed records and
+  # throwaway keys; the tests build a temporary CA and KEK at run time. api-rs
+  # tests/ is not listed: it has no findings, so a real secret there is still scanned.
+  '''(^|/)deploy/api-rs/fixtures/''',
+  '''(^|/)test/corpus/.*\.generated\.js$''',
+  '''(^|/)test/corpus/probes/''',
+  '''(^|/)test/corpus/a5-probes/''',
+  # Conformance cases compare behaviour, not credentials; the suites build
+  # throwaway values at run time.
+  '''(^|/)conformance/''',
+]
+
+# Values that trip the generic-api-key heuristic but are resource ids, not
+# credentials: the host names records `<kind>_<12 hex>`. The same shape is in
+# the record fixtures and the unit tests above.
+regexes = [
+  '''(?i)\b(?:acct|api|blog|app|svc)_[0-9a-f]{8,}\b''',
+]
