@@ -24,7 +24,7 @@
 #   GATE_REF        git ref the installer is fetched from (default: the tag, v<VERSION>). release.yml passes the tagged commit's SHA.
 #   GATE_REPO       the repository the installer is fetched from (default sproutboat/sproutd)
 #   GATE_PORT       the port serve listens on (default 8787)
-#   GATE_WORK       a scratch directory to use instead of a new temporary one (it is emptied first)
+#   GATE_WORK       a new or empty scratch directory to use instead of a temporary one (refused when it holds anything)
 #   GATE_KEEP=1     keep the scratch directory when the script ends
 #   GATE_DRY_RUN=1  check the version and print the plan; download and run nothing (works on any machine)
 #   GATE_PREPARE_ONLY=1  fetch and prepare the apps (their npm installs and builds), then stop: no install, no serve (any machine)
@@ -69,7 +69,7 @@ if [[ ${GATE_PREPARE_ONLY:-} != 1 ]]; then
 fi
 
 WORK=${GATE_WORK:-$(mktemp -d "${TMPDIR:-/tmp}/sproutd-gate.XXXXXX")}
-if [[ -n ${GATE_WORK:-} ]]; then rm -rf "$WORK"; fi
+if [[ -n ${GATE_WORK:-} && -d $WORK && -n $(ls -A "$WORK") ]]; then die "GATE_WORK=$WORK is not empty: give a new or empty directory (it is deleted at the end unless GATE_KEEP=1)"; fi
 mkdir -p "$WORK/home" "$WORK/apps"
 WORK=$(cd "$WORK" && pwd -P)
 

@@ -434,6 +434,16 @@ test("--version reads a release candidate from the folder name (2026.12.10-rc.1,
   }
 });
 
+test("--version reads a release candidate from the install folder's name (<version>/daemon/bin, no VERSION file)", () => {
+  const dir = join(root, `t${n++}`);
+  const bin = join(dir, "share/sproutd/2026.12.10.2-rc.3/daemon/bin");
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, "sproutd"), readFileSync(script));
+  chmodSync(join(bin, "sproutd"), 0o755);
+  const p = Bun.spawnSync([join(bin, "sproutd"), "--version"], { env: { PATH: "/usr/bin:/bin", HOME: dir }, stdout: "pipe" });
+  expect(p.stdout.toString()).toBe("sproutd 2026.12.10.2-rc.3\n");
+});
+
 test("--version does not take -rc.0, -rc.01, -rc, -RC.1, -rc.1.2 or -beta.1 from a folder name", () => {
   for (const v of ["2026.12.10-rc.0", "2026.12.10-rc.01", "2026.12.10-rc", "2026.12.10-RC.1", "2026.12.10-rc.1.2", "2026.12.10-beta.1"]) {
     const dir = join(root, `t${n++}`);
