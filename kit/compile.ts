@@ -99,8 +99,8 @@ export function checkKit(kitRoot: string): KitManifest {
     refuse("kit", `${path} is not JSON: ${String(error).slice(0, 200)}`);
   }
   if (!isObject(manifest) || !isObject(manifest.files)) refuse("kit", `${path} has no "files" map`);
-  if (!isString(manifest.version) || !/^\d{4}\.\d{2}\.\d{2}$/.test(manifest.version))
-    refuse("kit", `${path}: version is not a date version (YYYY.MM.DD)`);
+  if (!isString(manifest.version) || !/^\d{4}\.\d{2}\.\d{2}(\.[1-9]\d*)?$/.test(manifest.version))
+    refuse("kit", `${path}: version is not a date version (YYYY.MM.DD or YYYY.MM.DD.N)`);
   if (!isString(manifest.abi) || !/^[0-9a-f]{64}$/.test(manifest.abi)) refuse("kit", `${path}: abi is not a SHA-256`);
   if (!Array.isArray(manifest.hostTargets) || manifest.hostTargets.length === 0)
     refuse("kit", `${path}: hostTargets is empty`);
