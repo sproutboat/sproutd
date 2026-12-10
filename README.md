@@ -113,6 +113,11 @@ sproutd serve ./release                      # apps compiled already: served as 
 A compile error prints the kit's reason (with the file and line when the compiler gives one)
 and a link to [COMPATIBILITY.md](COMPATIBILITY.md), and exits non-zero.
 
+`sproutd serve` prints little, as workerd does: a line for each app it compiled (`sproutd: compiled chat in 11 s`),
+`sproutd: serving N app(s) on http://127.0.0.1:8787`, one line for each app and its hostnames, then what the apps
+print and any error. Add `--verbose` (or set `SPROUTD_VERBOSE=1`) to also see the compile notes, the notes about each app,
+the state directory, the admin API socket and the isolation report.
+
 The folders are watched: a new module hot-deploys. The new version takes over
 between requests, and a module that fails to load leaves the old one serving. A small
 operator API on a local socket gives status, apps, logs, tail and reload:

@@ -22,7 +22,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Ent
 
 ### Added
 
+- `sproutd serve --verbose` (or `SPROUTD_VERBOSE=1`) prints what a start used to print without being asked: the kit's compile notes, the notes about each app, the state directory, the admin API socket, the isolation report and the open provider's notice, and a line before each compile and for an app that is up to date.
+
 ### Changed
+
+- `sproutd serve` prints little, as workerd does. By default it prints one line for each app it compiled (`sproutd: compiled chat in 11 s`), `sproutd: serving N app(s) on http://127.0.0.1:8787`, and one line for each app and its hostnames, then what the apps print and any error. Errors and refusals are printed as before. The serving line no longer carries the isolation report; `sproutd isolation` and `--verbose` give it. Needs a new generation. `sproutd serve --help` says that `sproutd serve` compiles a project whose source changed.
 
 ### Deprecated
 

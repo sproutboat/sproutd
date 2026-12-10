@@ -26,6 +26,9 @@
 #include SPROUTD_PROVIDER_HEADER
 #define SPROUTD_CLOSED_PROVIDER 1
 #endif
+// `quiet` in the config (`sproutd serve` writes it unless it was run with --verbose): the start notices that are not errors are not printed. Declared here
+// because src/sandbox-open.h reads it too.
+static bool startup_quiet=false;
 #include "sandbox-open.h"
 #include "sha256.h"
 #include "sproutd-serve.h"
@@ -1715,7 +1718,7 @@ static bool same_entry(const AppEntry& a,const AppEntry& b){
   return x.module==y.module && x.secrets==y.secrets && x.cpu==y.cpu && x.wall==y.wall && x.memory==y.memory && x.rate==y.rate && x.burst==y.burst && x.storage==y.storage && x.do_idle==y.do_idle && x.do_max==y.do_max && x.do_wait==y.do_wait && x.capture==y.capture && x.services==y.services && x.assets==y.assets && ha==hb;
 }
 struct Config {
-  std::string runtime,state,admin,egress,egress_deny,trusted_proxies,data_helper,abi,capture_default,capture_baseline,ship_group,store_gate,assets_views;double store_gate_fail=30;long store_shards=0;long port=-1,uids=-1;bool cgroup=false,path_routing=false,request_log=false,lazy=false,owner_lock=false;
+  std::string runtime,state,admin,egress,egress_deny,trusted_proxies,data_helper,abi,capture_default,capture_baseline,ship_group,store_gate,assets_views;double store_gate_fail=30;long store_shards=0;long port=-1,uids=-1;bool cgroup=false,path_routing=false,request_log=false,lazy=false,owner_lock=false,quiet=false;
   double reap=0,log_max_age=7*86400.0,drain=30,shutdown_delay=0,log_rate=4.0*(1<<20);bool ready_path=false;off_t log_max=8<<20;long versions_keep=10;
   // S7: `disk-quota off|on|required` (kernel user quotas on the state filesystem; docs/operations.md, "Disk quota"), what an app with no storage-mb gets, and the most any app may.
   int disk_quota=0;long quota_default_mb=10240,quota_max_mb=1l<<20;
@@ -1818,6 +1821,7 @@ static bool parse_config(const std::string& path,Config& c,bool saved,bool setti
     else if(k=="drain-ms" && w.size()==2){char* e;long v=strtol(w[1].c_str(),&e,10);ok=!*e && v>=0 && v<=900000;c.drain=v/1000.0;}
     else if(k=="shutdown-delay-ms" && w.size()==2){char* e;long v=strtol(w[1].c_str(),&e,10);ok=!*e && v>=0 && v<=120000;c.shutdown_delay=v/1000.0;}
     else if(k=="ready-path" && w.size()==2 && (w[1]=="on" || w[1]=="off"))c.ready_path=w[1]=="on";
+    else if(k=="quiet" && w.size()==1)c.quiet=true;  // no start notices but errors (`sproutd serve` without --verbose)
     else if(k=="versions-keep" && w.size()==2){char* e;c.versions_keep=strtol(w[1].c_str(),&e,10);ok=!*e && c.versions_keep>=0 && c.versions_keep<=1000;}
     else if(k=="abi" && w.size()==2){c.abi=abi_normalize(w[1]);ok=!c.abi.empty();}
     else if(k=="boot" && w.size()==2 && (w[1]=="lazy" || w[1]=="eager"))c.lazy=w[1]=="lazy";
@@ -1997,7 +2001,7 @@ static void activate_for_abi(AppEntry& a){
     if(!current.empty()){if(final_pass())fprintf(stderr,"app %s has no version for abi %s (active %s is abi %s)\n",spec.id.c_str(),daemon_abi.c_str(),spec.version.c_str(),current.c_str());unserved_apps++;}
     return;
   }
-  if(final_pass())fprintf(stderr,"app %s: activated version %s (abi %s) in place of %s (abi %s)\n",spec.id.c_str(),next->id.c_str(),daemon_abi.c_str(),spec.version.c_str(),current.empty()?"unknown":current.c_str());
+  if(final_pass() && !startup_quiet)fprintf(stderr,"app %s: activated version %s (abi %s) in place of %s (abi %s)\n",spec.id.c_str(),next->id.c_str(),daemon_abi.c_str(),spec.version.c_str(),current.empty()?"unknown":current.c_str());
   spec.module=version_module(spec.id,next->id);spec.source=spec.module;spec.version=next->id;
   // The control adapter keeps no secrets file for a version staged for another ABI (it keeps the active version's), so the newest version for this ABI may name a file that
   // is gone. Starting on it would be a 503 (the fork server refuses a missing secrets path): keep the app's current secrets, the active file, which is always kept.
@@ -2030,7 +2034,7 @@ static bool load_config_settings(const char* path,Config& config,bool settings_o
   if(config.runtime.empty() || config.state.empty() || config.port<0 || (!settings_only && config.apps.empty() && config.admin.empty())){fprintf(stderr,"config: needs runtime, state, port and an app or an admin socket\n");return false;}
   daemon_abi=config.abi.empty()?manifest_abi(config.runtime):config.abi;
   if(mkdir(config.state.c_str(),0700) && errno!=EEXIST){fprintf(stderr,"config: cannot create %s\n",config.state.c_str());return false;}
-  sandbox_open_selected=config.sandbox_open?1:0;listen_address=config.listen;
+  sandbox_open_selected=config.sandbox_open?1:0;startup_quiet=config.quiet;listen_address=config.listen;
   uid_base=config.uids;admin_path=config.admin;boot_lazy=config.lazy;assets_views=config.assets_views;{std::string bad;egresslimit::parse_nets(config.egress_deny,own_state->deny,bad);egresslimit::parse_nets(config.trusted_proxies,own_state->trusted,bad);own_state->trusted_text=config.trusted_proxies;}
   // With per-app uids each tenant must reach STATE/ID: traverse, never list.
   if(uid_base>=0 && chmod(config.state.c_str(),0711)){fprintf(stderr,"config: cannot chmod %s\n",config.state.c_str());return false;}
@@ -2085,7 +2089,7 @@ static bool load_config_apps(const char* path,Config& config,bool reparse){
   }
   for(auto& a:config.apps)if(!a.spec.capture.empty())configured_capture[a.spec.id]=a.spec.capture;
   boot_entries=slots;
-  if(!daemon_abi.empty() && final_pass())fprintf(stderr,"abi %s: %zu apps activated into it, %zu with no version for it, %.1f ms in activation\n",daemon_abi.c_str(),activated_apps,unserved_apps,activation_seconds*1000);
+  if(!daemon_abi.empty() && final_pass() && !startup_quiet)fprintf(stderr,"abi %s: %zu apps activated into it, %zu with no version for it, %.1f ms in activation\n",daemon_abi.c_str(),activated_apps,unserved_apps,activation_seconds*1000);
   return true;
 }
 static bool load_config(const char* path,Config& config){return load_config_settings(path,config,false) && load_config_apps(path,config,false);}
@@ -4845,7 +4849,7 @@ int main(int argc,char** argv){
       fprintf(stderr,"isolation: pinned to full (isolation full, or SPROUTD_ISOLATION=full), and this host gives %s; refusing to start. Needs: uids with CAP_SETUID, CAP_SETGID and CAP_CHOWN, Landlock ABI 4 or more, seccomp, cgroup on in a delegated cgroup v2 scope, and disk quotas enforced on the state filesystem; see docs/operations.md, Isolation\n",isolation_report.c_str());
       return 2;
     }
-    fprintf(stderr,"isolation: %s%s\n",isolation_report.c_str(),pinned?" (pinned to full)":"");
+    if(!startup_quiet)fprintf(stderr,"isolation: %s%s\n",isolation_report.c_str(),pinned?" (pinned to full)":"");
   }else if(pinned){fprintf(stderr,"isolation: pinned to full, and this mode starts no per-app workers; refusing to start\n");return 2;}
   {char e[40];snprintf(e,sizeof(e),"%llx-%x",(unsigned long long)epoch_ms(),(unsigned)getpid());stats_epoch=e;}
   stats_rev=(uint64_t)epoch_ms()*1000;  // revisions never go back across a restart, so a caller's `stats * SINCE` from the old daemon cannot hide the new one's apps

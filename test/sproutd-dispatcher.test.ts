@@ -3,6 +3,9 @@
  * its argv) and a stub kit (writes module.so from the source, refuses a source holding BROKEN), with stub buns (sproutd's
  * own in <version>/bun/bun, and one on PATH) that report a version, so they run the same on macOS and Linux with no build. The real compile and serve are run by hand
  * against a release (RELEASING.md).
+ *
+ * serve is quiet, as workerd is: one "compiled NAME in N s" line per compiled app and nothing for an app that is up to date. --verbose (or
+ * SPROUTD_VERBOSE=1) brings back the "compiling" line, "is up to date" and the kit's notes. build prints them always.
  */
 import { afterAll, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -85,6 +88,7 @@ function run(l: ReturnType<typeof layout>, args: string[], extraEnv: Record<stri
   });
   return { code: p.exitCode, out: p.stdout.toString(), err: p.stderr.toString() };
 }
+const COMPILED = (name: string) => new RegExp(`^sproutd: compiled ${name} in \\d+ s\\n$`);
 const compiles = (l: ReturnType<typeof layout>) => (existsSync(l.log) ? readFileSync(l.log, "utf8").split("\n").filter(Boolean).length : 0);
 
 test("the script is POSIX sh: dash and sh parse it", () => {
@@ -116,8 +120,9 @@ test("a project is compiled into PROJECT/.sproutboat/build/sproutd, then served 
   const r = run(l, ["serve", "--listen", "0.0.0.0:8787", "./visits", "--memory-mb", "64"]);
   expect(r.code).toBe(0);
   expect(r.out).toBe("DAEMON sproutd serve --listen 0.0.0.0:8787 ./visits --memory-mb 64\n");
-  expect(r.err).toContain("compiling visits");
-  expect(r.err).toContain("compatibility_date: not set"); // the kit's notes are shown
+  // Exactly one line: the wait is visible as one line per app, and the kit's notes (a raised compatibility_date) are not shown.
+  expect(r.err).toMatch(COMPILED("visits"));
+  expect(r.err.split("\n").filter(Boolean)).toHaveLength(1);
   const out = join(p, ".sproutboat/build/sproutd");
   expect(readdirSync(out).sort()).toEqual(["build.json", "module.so", "source.sha256"]);
   expect(readFileSync(join(out, "module.so"), "utf8")).toContain("module of export default");
@@ -133,7 +138,7 @@ test("unchanged source compiles nothing, even with no bun; a change compiles aga
   rmSync(l.privateBun, { recursive: true });
   const again = run(l, ["serve", "./visits/wrangler.jsonc"]);
   expect(again.code).toBe(0);
-  expect(again.err).toContain("visits is up to date");
+  expect(again.err).toBe(""); // an app that is up to date prints nothing
   expect(again.out).toBe("DAEMON sproutd serve ./visits/wrangler.jsonc\n");
   expect(compiles(l)).toBe(1);
 
@@ -144,7 +149,7 @@ test("unchanged source compiles nothing, even with no bun; a change compiles aga
   writeFileSync(join(p, ".wrangler/state/sproutd/data"), "x");
   mkdirSync(join(p, "node_modules/dep"), { recursive: true });
   writeFileSync(join(p, "node_modules/dep/index.js"), "x");
-  expect(run(l, ["serve", "./visits"]).err).toContain("up to date");
+  expect(run(l, ["serve", "./visits"]).err).toBe("");
 
   // An edit needs a compile, and so bun.
   const first = readFileSync(join(p, "src/index.js"), "utf8");
@@ -155,7 +160,7 @@ test("unchanged source compiles nothing, even with no bun; a change compiles aga
   mkdirSync(l.privateBun);
   writeFileSync(join(l.privateBun, "bun"), stubBun("1.4.5"));
   chmodSync(join(l.privateBun, "bun"), 0o755);
-  expect(run(l, ["serve", "./visits"]).err).toContain("compiling visits");
+  expect(run(l, ["serve", "./visits"]).err).toMatch(COMPILED("visits"));
   expect(readFileSync(join(p, ".sproutboat/build/sproutd/module.so"), "utf8")).toContain("// edited");
   expect(compiles(l)).toBe(2);
 
@@ -173,8 +178,36 @@ test("the kit's version is part of the hash: a new kit compiles again", () => {
   project(l.dir, "visits");
   run(l, ["serve", "./visits"]);
   writeFileSync(join(l.kit, "manifest.json"), `{"version":"2026.12.11"}\n`);
-  expect(run(l, ["serve", "./visits"]).err).toContain("compiling visits");
+  expect(run(l, ["serve", "./visits"]).err).toMatch(COMPILED("visits"));
   expect(compiles(l)).toBe(2);
+});
+
+test("--verbose (or SPROUTD_VERBOSE=1) brings back the compile line, the kit's notes and \"is up to date\"; the daemon gets --verbose", () => {
+  const l = layout();
+  project(l.dir, "visits");
+  const r = run(l, ["serve", "--verbose", "./visits"]);
+  expect(r.code).toBe(0);
+  expect(r.out).toBe("DAEMON sproutd serve --verbose ./visits\n");
+  expect(r.err.split("\n").filter(Boolean)).toEqual([
+    "sproutd: compiling visits ...",
+    "  compatibility_date: not set: using 2026-11-22",
+    expect.stringMatching(/^sproutd: compiled visits in \d+ s$/),
+  ]);
+  const again = run(l, ["serve", "--verbose", "./visits"]);
+  expect(again.err).toBe("sproutd: visits is up to date\n");
+
+  // The environment does the same for the front command; the daemon reads it itself, so the arguments are as given.
+  const env = layout();
+  project(env.dir, "visits");
+  const e = run(env, ["serve", "./visits"], { SPROUTD_VERBOSE: "1" });
+  expect(e.out).toBe("DAEMON sproutd serve ./visits\n");
+  expect(e.err).toContain("sproutd: compiling visits ...");
+  expect(e.err).toContain("compatibility_date: not set");
+  expect(run(env, ["serve", "./visits"], { SPROUTD_VERBOSE: "1" }).err).toBe("sproutd: visits is up to date\n");
+  // Anything but 1 is off.
+  const off = layout();
+  project(off.dir, "visits");
+  expect(run(off, ["serve", "./visits"], { SPROUTD_VERBOSE: "0" }).err).toMatch(COMPILED("visits"));
 });
 
 test("compiles with sproutd's own Bun by default, even with an old bun on PATH", () => {
@@ -238,11 +271,11 @@ test("a folder of projects: each one is compiled, only the changed one again, an
   const r = run(l, ["serve", "./apps"]);
   expect(r.code).toBe(0);
   expect(r.out).toBe("DAEMON sproutd serve ./apps\n");
+  expect(r.err.split("\n").filter(Boolean).sort()).toEqual([expect.stringMatching(/^sproutd: compiled one in \d+ s$/), expect.stringMatching(/^sproutd: compiled two in \d+ s$/)]);
   expect(compiles(l)).toBe(2);
   writeFileSync(join(l.dir, "apps/two/src/index.js"), "export default { fetch() { return new Response('two') } }");
   const again = run(l, ["serve", "./apps"]);
-  expect(again.err).toContain("one is up to date");
-  expect(again.err).toContain("compiling two");
+  expect(again.err).toMatch(COMPILED("two")); // one is up to date: nothing is said of it
   expect(compiles(l)).toBe(3);
 });
 
@@ -288,11 +321,31 @@ test("--watch is the front command's (the daemon never sees it); option values a
   expect(compiles(l)).toBe(0);
 });
 
+test("--watch is quiet too: the watch loop says nothing unless --verbose", () => {
+  const l = layout();
+  project(l.dir, "visits");
+  // A daemon that stays up a moment, so the watch loop beside it has started.
+  const daemon = join(l.dir, "share/sproutd/2026.12.10/daemon/sproutd");
+  writeFileSync(daemon, `#!/bin/sh\nsleep 2\necho "DAEMON $(basename "$0") $*"\n`);
+  chmodSync(daemon, 0o755);
+  const quiet = run(l, ["serve", "-w", "./visits"]);
+  expect(quiet.code).toBe(0);
+  expect(quiet.err).toMatch(COMPILED("visits"));
+  const loud = run(l, ["serve", "-w", "--verbose", "./visits"]);
+  expect(loud.code).toBe(0);
+  expect(loud.out).toBe("DAEMON sproutd serve --verbose ./visits\n");
+  expect(loud.err).toContain("sproutd: watching the source for changes");
+});
+
 test("sproutd build --out writes the compiled app; a folder of projects gives DIR/NAME each; serve DIR needs no bun", () => {
   const l = layout();
   project(l.dir, "visits");
   const one = run(l, ["build", "./visits", "--out", "./release/visits"]);
   expect(one.code).toBe(0);
+  // build is run to see it: the compile line, the kit's notes and where the build went are printed without --verbose.
+  expect(one.err).toContain("sproutd: compiling visits ...");
+  expect(one.err).toContain("compatibility_date: not set");
+  expect(one.err).toContain("sproutd: visits -> ./release/visits");
   expect(readdirSync(join(l.dir, "release/visits")).sort()).toEqual(["build.json", "module.so", "wrangler.jsonc"]);
 
   project(join(l.dir, "apps"), "one");
@@ -334,7 +387,7 @@ test('a project served as "." is named by its directory (messages and the build 
     stderr: "pipe",
   });
   expect(r.exitCode).toBe(0);
-  expect(r.stderr.toString()).toContain("compiling visits");
+  expect(r.stderr.toString()).toMatch(COMPILED("visits"));
   expect(readdirSync(join(l.dir, "home/.cache/sproutd/apps")).filter((f) => !f.startsWith("."))[0]).toMatch(/^visits-[0-9a-f]{16}$/);
 });
 
@@ -359,15 +412,20 @@ test("--version in a tarball unpacked by hand reads the folder's name", () => {
   expect(p.stdout.toString()).toBe("sproutd 2026.12.10\n");
 });
 
-test("--help says sproutd serve compiles a changed project, where the daemon's own help says it never compiles", () => {
+test("--help is the daemon's own text, passed through; the front command adds its options, --verbose among them", () => {
   const l = layout(false);
   const daemon = join(l.dir, "share/sproutd/2026.12.10/daemon/sproutd");
-  writeFileSync(daemon, `#!/bin/sh\necho "and build.json (written by 'sproutboat build --target sproutd'); sproutd serve never compiles. Add .dev.vars"\n`);
+  const line = "and build.json (written by 'sproutd build'). sproutd serve compiles a project first when its source changed. Add .dev.vars";
+  writeFileSync(daemon, `#!/bin/sh\necho "${line}"\n`);
   chmodSync(daemon, 0o755);
-  for (const args of [["--help"], ["-h"], ["serve", "--help"]]) {
+  for (const args of [["--help"], ["-h"]]) {
     const r = run(l, args);
     expect(r.code).toBe(0);
-    expect(r.out).toContain("and build.json (written by 'sproutd build'). sproutd serve compiles a project first when its source changed. Add .dev.vars");
-    expect(r.out).not.toContain("never compiles");
+    expect(r.out).toBe(line + "\n");
   }
+  const serve = run(l, ["serve", "--help"]);
+  expect(serve.code).toBe(0);
+  expect(serve.out.startsWith(line + "\n")).toBe(true);
+  expect(serve.out).toContain("--verbose");
+  expect(serve.out).not.toContain("never compiles");
 });

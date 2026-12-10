@@ -61,7 +61,7 @@ let n = 0;
 async function serve(root: string, args: string[]): Promise<Running> {
   const port = 20000 + Math.floor(Math.random() * 20000);
   const state = join(scratch, `state-${n++}`);
-  const child = spawn(sproutd, ["serve", root, "--state", state, "--runtime", hostDir, "--listen", `127.0.0.1:${port}`, "--shutdown-delay-ms", "0", ...args], { stdio: ["ignore", "ignore", "pipe"], env: { PATH: process.env.PATH ?? "" } });
+  const child = spawn(sproutd, ["serve", root, "--verbose", "--state", state, "--runtime", hostDir, "--listen", `127.0.0.1:${port}`, "--shutdown-delay-ms", "0", ...args], { stdio: ["ignore", "ignore", "pipe"], env: { PATH: process.env.PATH ?? "" } });
   let text = "";
   child.stderr!.on("data", (d) => (text += d));
   let exited: number | null = null;

@@ -162,6 +162,9 @@ struct Options {
   // The polite stop (workerd's shutdownDelayMs): after the first SIGTERM the daemon goes on serving this long, with /ready already answering 503, before it drains.
   long shutdown_delay_ms = 5000;
   bool experimental = false;  // --experimental: accept the partly served wrangler fields (sproutd::field_table, kind P)
+  // --verbose, or SPROUTD_VERBOSE=1: print what a start also knows (notes about each app, the state directory, the admin API, the isolation report, the open
+  // provider's notice). Without it `sproutd serve` prints the serving line, one line per app, and errors: like workerd, which prints nothing at start.
+  bool verbose = false;
 };
 
 static std::string stamp_of(const std::string& path) {
@@ -383,6 +386,7 @@ struct Serve {
     std::string c = "# written by sproutd serve: do not edit; it is rewritten at every start\n";
     c += "runtime " + o.runtime + "\nstate " + data + "\nport " + std::to_string(o.port) + "\n";
     if (o.listen_host != "127.0.0.1") c += "listen " + o.listen_host + "\n";
+    if (!o.verbose) c += "quiet\n";  // the daemon prints no start notices but errors (src/native-host.cpp, `quiet`)
     c += "admin " + admin + "\nsandbox open\nboot lazy\nreap-ms " + std::to_string(o.reap_ms) + "\ndrain-ms 10000\n";
     c += "shutdown-delay-ms " + std::to_string(o.shutdown_delay_ms) + "\nready-path on\n";
     for (const auto& [id, d] : s.apps) {
@@ -409,7 +413,7 @@ struct Serve {
 
   void report(const Scan& s) {
     for (const auto& p : s.problems) if (reported.insert(p).second) say("skipped: " + p);
-    for (const auto& [id, d] : s.apps) for (const auto& n : d.notes) if (reported.insert(id + ": " + n).second) say(id + ": " + n);
+    for (const auto& [id, d] : s.apps) for (const auto& n : d.notes) if (reported.insert(id + ": " + n).second && o.verbose) say(id + ": " + n);
   }
 
   // ---- watching ----
@@ -916,7 +920,7 @@ static std::string fields_help() {
   list("  served from the file (read at serve time; binding names are checked against build.json):", 'S');
   list("  taken by the build (the compiled module carries them; serve has nothing to do):", 'B');
   list("  meaningless when self-hosted (accepted quietly):", 'H');
-  list("  declared, with no engine here (accepted, said once at start; the binding is undefined in the app):", 'U');
+  list("  declared, with no engine here (accepted, said once at start with --verbose; the binding is undefined in the app):", 'U');
   out += "  partly served: need --experimental, and an app that uses one without the flag is refused:\n";
   for (const auto& r : sproutd::field_table()) if (r.kind == 'P') out += std::string("    ") + r.name + ": " + r.caveat + "\n";
   for (const auto& r : sproutd::field_table()) if (r.kind == 'S' && r.caveat[0]) out += std::string("  note: ") + r.name + ": " + r.caveat + "\n";
@@ -934,7 +938,9 @@ static std::string help_text() {
     "\n"
     "TARGET is a wrangler.jsonc, a directory holding one, or a directory of such directories (an apps folder, watched).\n"
     "An app is compiled ahead of time: its directory holds module.so (or .sproutboat/build/sproutd/module.so), the wrangler file,\n"
-    "and build.json (written by 'sproutboat build --target sproutd'); sproutd serve never compiles. Add .dev.vars or secrets.env for secrets.\n"
+    "and build.json (written by 'sproutd build'). sproutd serve compiles a project first when its source changed. Add .dev.vars or secrets.env for secrets.\n"
+    "\n"
+    "Output is plain text, without colours: the serving line, one line per app with its hostnames, what the apps print, and errors.\n"
     "\n"
     "Options:\n"
     "  -s, --socket-addr http=ADDR        Serve on ADDR, as in -s http=*:8080: HOST:PORT, :PORT or PORT, '*' for every interface\n"
@@ -943,6 +949,8 @@ static std::string help_text() {
     "      --state DIR                    an existing PROJECT/.sproutd from an earlier sproutd is kept). --state is the same option\n"
     "  -w, --watch                        Reload when files change (always on: accepted for muscle memory)\n"
     "      --experimental                 Allow the partly served wrangler fields listed below\n"
+    "      --verbose                      Also print what a start knows: notes about each app, the state directory, the admin API, the isolation\n"
+    "                                     report and the open provider's notice (SPROUTD_VERBOSE=1 does the same)\n"
     "      --shutdown-delay-ms N          After the first SIGTERM keep serving N ms (default 5000, 0 to 120000) before the drain;\n"
     "                                     SPROUTD_SHUTDOWN_DELAY_MS sets the default\n"
     "      --runtime DIR                  The generation's native-host directory (default: this executable's)\n"
@@ -1068,6 +1076,7 @@ static int serve_main(int argc, char** argv) {
   if (const char* env = getenv("SPROUTD_SHUTDOWN_DELAY_MS")) {
     if (!parse_number(env, 0, 120000, o.shutdown_delay_ms)) { fprintf(stderr, "sproutd: SPROUTD_SHUTDOWN_DELAY_MS needs a number from 0 to 120000\n"); return 2; }
   }
+  if (const char* env = getenv("SPROUTD_VERBOSE")) o.verbose = !strcmp(env, "1");
   for (int i = 2; i < argc; i++) {
     const std::string a = argv[i];
     auto value = [&](long lo, long hi, long& out) { if (i + 1 >= argc || !parse_number(argv[i + 1], lo, hi, out)) { fprintf(stderr, "sproutd: %s needs a number from %ld to %ld\n", a.c_str(), lo, hi); return false; } i++; return true; };
@@ -1088,6 +1097,7 @@ static int serve_main(int argc, char** argv) {
     else if ((a == "--state" || a == "--data-dir") && i + 1 < argc) o.state = argv[++i];
     else if (a == "-w" || a == "--watch") {}
     else if (a == "--experimental") o.experimental = true;
+    else if (a == "--verbose") o.verbose = true;
     else if (a == "--shutdown-delay-ms") { if (!value(0, 120000, o.shutdown_delay_ms)) return 2; }
     else if (a == "--runtime" && i + 1 < argc) o.runtime = argv[++i];
     else if (a == "--reap-ms") { if (!value(1, 86400000, o.reap_ms)) return 2; }
@@ -1108,8 +1118,8 @@ static int serve_main(int argc, char** argv) {
     const std::string project = is_file(o.targets[0]) ? dirname_of(o.targets[0]) : o.targets[0];
     bool legacy = false;
     o.state = default_state(project, &legacy);
-    if (legacy) say("state: using " + o.state + ", from an earlier sproutd (move it to " + project + "/.wrangler/state/sproutd to use the new default)");
-    else if (!mkdir_p(o.state)) { fprintf(stderr, "sproutd: cannot make %s (--data-dir DIR keeps state elsewhere)\n", o.state.c_str()); return 2; }
+    if (legacy && o.verbose) say("state: using " + o.state + ", from an earlier sproutd (move it to " + project + "/.wrangler/state/sproutd to use the new default)");
+    else if (!legacy && !mkdir_p(o.state)) { fprintf(stderr, "sproutd: cannot make %s (--data-dir DIR keeps state elsewhere)\n", o.state.c_str()); return 2; }
   }
   o.state = absolute(o.state.empty() ? "." : o.state);
   if (!is_dir(dirname_of(o.state))) { fprintf(stderr, "sproutd: %s: no such directory\n", dirname_of(o.state).c_str()); return 2; }
@@ -1138,7 +1148,7 @@ static int serve_main(int argc, char** argv) {
 
   Scan first = scan(o);
   S.report(first);
-  if (first.apps.empty()) say("no app yet: waiting for one to appear in " + (o.targets.size() == 1 ? o.targets[0] : std::string("the targets")));
+  if (first.apps.empty() && o.verbose) say("no app yet: waiting for one to appear in " + (o.targets.size() == 1 ? o.targets[0] : std::string("the targets")));
   std::map<std::string, Deployed> boot;
   const std::string conf_text = S.config_text(first, boot);
   if (!write_atomic(S.conf, conf_text, 0600)) { fprintf(stderr, "sproutd: cannot write %s\n", S.conf.c_str()); return 2; }
@@ -1162,11 +1172,11 @@ static int serve_main(int argc, char** argv) {
   write_atomic(o.state + "/admin.path", S.api + "\n", 0600);
   const std::string shown = o.listen_host == "127.0.0.1" ? "127.0.0.1" : o.listen_host;
   std::string isolation;
-  { std::string r; if (admin_call(S.admin, "isolation", r, 5000) && ok_reply(r)) isolation = r.substr(3); }
+  if (o.verbose) { std::string r; if (admin_call(S.admin, "isolation", r, 5000) && ok_reply(r)) isolation = r.substr(3); }
   say("serving " + std::to_string(first.apps.size()) + " app(s) on http://" + (shown.find(':') != std::string::npos ? "[" + shown + "]" : shown) + ":" + std::to_string(port) + (isolation.empty() ? "" : " (" + isolation + ")"));
   for (const auto& [id, d] : first.apps) say("  " + id + " <- " + Serve::join(d.routes, " "));
   if (o.listen_host != "127.0.0.1" && o.listen_host != "::1") say("listening beyond this machine: the apps run as this user with no sandbox but their limits, and there is no TLS: put a proxy in front of it");
-  say("admin API " + S.api + " (mode 0600; a bearer token from " + S.token_path + " is required); state " + o.state);
+  if (o.verbose) say("admin API " + S.api + " (mode 0600; a bearer token from " + S.token_path + " is required); state " + o.state);
 
   // The loop: events from the folder, signals, and a rescan every --rescan-ms.
   double next_scan = mono() + o.rescan_ms / 1000.0;
