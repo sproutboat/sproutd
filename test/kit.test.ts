@@ -322,6 +322,21 @@ describe("the kit checks its own files", () => {
     expect(manifest.version).toBe("2026.12.22");
   });
 
+  test("a later release of the same day (YYYY.MM.DD.N) passes; .0, leading zeros and letters are refused", () => {
+    for (const version of ["2026.12.22.1", "2026.12.22.12", "2026.12.22.1000"]) {
+      const root = fakeKit();
+      const m = JSON.parse(readFileSync(join(root, "manifest.json"), "utf8"));
+      write(join(root, "manifest.json"), JSON.stringify({ ...m, version }));
+      expect(checkKit(root).version).toBe(version);
+    }
+    for (const version of ["2026.12.22.0", "2026.12.22.01", "2026.12.22.x", "2026.12.22.1.2"]) {
+      const root = fakeKit();
+      const m = JSON.parse(readFileSync(join(root, "manifest.json"), "utf8"));
+      write(join(root, "manifest.json"), JSON.stringify({ ...m, version }));
+      expect(refusal(() => checkKit(root)).refusals[0]!.reason).toMatch(/not a date version/);
+    }
+  });
+
   test("a changed file is refused", () => {
     const root = fakeKit();
     write(join(root, "compile"), "#!/usr/bin/env bun\n// edited\n");
