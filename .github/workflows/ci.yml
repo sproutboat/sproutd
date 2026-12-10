@@ -91,6 +91,16 @@ jobs:
           if command -v shellcheck >/dev/null; then shellcheck -s sh --severity=warning scripts/sproutd scripts/install.sh; else echo "::warning::shellcheck is not on this runner"; fi
           sh -n scripts/sproutd && sh -n scripts/install.sh
           bun test test/sproutd-dispatcher.test.ts test/install-script.test.ts
+      # The release gate (test/release-gate.sh, run by release.yml after a release is published): bash, lint-clean, and its dry run
+      # (the version rule and the plan). The gate itself runs only on a tag, against the published assets.
+      - name: The release gate script
+        run: |
+          if command -v shellcheck >/dev/null; then shellcheck -s bash --severity=warning test/release-gate.sh; else echo "::warning::shellcheck is not on this runner"; fi
+          bash -n test/release-gate.sh
+          GATE_DRY_RUN=1 bash test/release-gate.sh 2026.12.10-rc.1
+          for v in 2026.12.10-rc.0 2026.12.10-rc.01 2026.12.10-rc 2026.12.10-RC.1 2026.12.10-rc.1.2 2026.12.10-beta.1; do
+            if GATE_DRY_RUN=1 bash test/release-gate.sh "$v" >/dev/null 2>&1; then echo "::error::the gate accepted $v"; exit 1; fi
+          done
       # Base (patched Porffor), generation and native host of the generation, from a clean
       # checkout: the four digests must equal inputs/expected.json (inputs/expected-aarch64.json
       # on the arm64 leg; the build exits 1 on a

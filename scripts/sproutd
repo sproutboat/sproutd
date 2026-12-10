@@ -471,11 +471,23 @@ release_version() {
   top=$(basename "$(dirname "$HERE")")
   [ "$top" = daemon ] && top=$(basename "$(dirname "$(dirname "$HERE")")")
   top=${top#sproutd-}; top=${top%-linux-x64}
-  case $top in
-    [0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9]) printf '%s\n' "$top" ;;
-    [0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[1-9]*) case ${top#????.??.??.} in *[!0-9]*) printf 'unknown\n' ;; *) printf '%s\n' "$top" ;; esac ;;
-    *) printf 'unknown\n' ;;
+  if date_version "$top"; then printf '%s\n' "$top"; else printf 'unknown\n'; fi
+}
+
+# YYYY.MM.DD[.N][-rc.K]: the same rule as date_version in scripts/install.sh. N and K are positive integers without leading zeros.
+date_version() {
+  dv=$1
+  case $dv in
+    *-rc.*)
+      case ${dv#*-rc.} in "" | 0* | *[!0-9]*) return 1 ;; esac
+      dv=${dv%%-rc.*}
+      ;;
   esac
+  case $dv in
+    [0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9]) return 0 ;;
+    [0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[1-9]*) case ${dv#????.??.??.} in *[!0-9]*) return 1 ;; esac; return 0 ;;
+  esac
+  return 1
 }
 
 # The daemon's help.

@@ -4,7 +4,7 @@
 //
 //   bun build/kit.ts GENERATION VERSION [--out DIR] [--allow-new]
 //     GENERATION  a built generation (`bun run build out/ci` writes OUT/generation)
-//     VERSION     the release's date version, YYYY.MM.DD or YYYY.MM.DD.N for a later release that day (tag v<version>)
+//     VERSION     the release's date version, YYYY.MM.DD, YYYY.MM.DD.N for a later release that day, and -rc.K after either for a release candidate (tag v<version>)
 //     --out DIR    where sproutd-kit-<version>.tar.gz and its .sha256 go (default: the current directory)
 //     --allow-new  pack a generation whose four digests differ from inputs/expected.json
 //
@@ -432,7 +432,7 @@ export async function pack(options: PackOptions) {
   const given = resolve(options.generation);
   const generation = existsSync(join(given, "generation/manifest.json")) ? join(given, "generation") : given;
   const version = options.version;
-  if (!/^\d{4}\.\d{2}\.\d{2}(\.[1-9]\d*)?$/.test(version)) throw new Error(`version "${version}" is not a date version (YYYY.MM.DD or YYYY.MM.DD.N)`);
+  if (!/^\d{4}\.\d{2}\.\d{2}(\.[1-9]\d*)?(-rc\.[1-9]\d*)?$/.test(version)) throw new Error(`version "${version}" is not a date version (YYYY.MM.DD[.N][-rc.K])`);
   const outDir = resolve(options.outDir ?? process.cwd());
   const name = `sproutd-kit-${version}`;
   const { got, matchesExpected } = generationDigests(generation, undefined, options.allowNew === true);

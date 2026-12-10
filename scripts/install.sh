@@ -15,7 +15,8 @@
 # Needs curl, tar and unzip (not unzip with --no-bun). No sudo, no telemetry. Nothing is written outside PREFIX and a
 # temp directory.
 #
-#   SPROUTD_VERSION=<YYYY.MM.DD[.N]>|latest  release to install (default: the pinned version below)
+#   SPROUTD_VERSION=<YYYY.MM.DD[.N][-rc.K]>|latest  release to install (default: the pinned version below; latest is the newest
+#                                         final release, never a release candidate)
 #   SPROUTD_DOWNLOAD_BASE=<url>           directory that holds the release files, for a mirror (default: the
 #                                         GitHub release download URL of the version)
 #   SPROUTD_NO_BUN=1                      same as --no-bun: no Bun, so no compiling; apps compiled already still serve
@@ -32,11 +33,19 @@ BUN_ZIP=bun-linux-x64.zip
 BUN_SHA256=94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb
 
 die() { printf 'sproutd install: %s\n' "$*" >&2; exit 1; }
-# A version is the UTC date it shipped, plus .N (N = 1, 2, ...) for a later release on the same day: YYYY.MM.DD or YYYY.MM.DD.N.
+# A version is the UTC date it shipped, plus .N (N = 1, 2, ...) for a later release on the same day, plus -rc.K (K = 1, 2, ...) for
+# a release candidate: YYYY.MM.DD[.N][-rc.K]. N and K are positive integers without leading zeros.
 date_version() {
-  case $1 in
+  dv=$1
+  case $dv in
+    *-rc.*)
+      case ${dv#*-rc.} in "" | 0* | *[!0-9]*) return 1 ;; esac
+      dv=${dv%%-rc.*}
+      ;;
+  esac
+  case $dv in
     [0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9]) return 0 ;;
-    [0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[1-9]*) case ${1#????.??.??.} in *[!0-9]*) return 1 ;; esac; return 0 ;;
+    [0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[1-9]*) case ${dv#????.??.??.} in *[!0-9]*) return 1 ;; esac; return 0 ;;
   esac
   return 1
 }
@@ -89,8 +98,10 @@ main() {
   if [ "$ver" = latest ]; then
     ver=$(curl -fsSL --proto '=https' --proto-redir '=https' "https://api.github.com/repos/$REPO/releases/latest" |
       tr ',' '\n' | sed -n 's/.*"tag_name" *: *"v\{0,1\}\([^"]*\)".*/\1/p' | head -n 1) || ver=
+    # GitHub's latest release is never a pre-release; refuse one anyway rather than install a candidate by accident.
+    case $ver in *-rc.*) die "the latest release is '$ver', a release candidate: pass SPROUTD_VERSION=<version> to install one on purpose" ;; esac
   fi
-  date_version "$ver" || die "'$ver' is not a sproutd version (expected YYYY.MM.DD or YYYY.MM.DD.N)"
+  date_version "$ver" || die "'$ver' is not a sproutd version (expected YYYY.MM.DD, YYYY.MM.DD.N, or either with -rc.K)"
 
   base=${SPROUTD_DOWNLOAD_BASE:-https://github.com/$REPO/releases/download/v$ver}; base=${base%/}; proto='=https'
   case $base in

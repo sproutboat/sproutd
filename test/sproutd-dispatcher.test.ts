@@ -422,6 +422,30 @@ test("--version reads a later release of the same day from the folder name (2026
   expect(p.stdout.toString()).toBe("sproutd 2026.12.10.1\n");
 });
 
+test("--version reads a release candidate from the folder name (2026.12.10-rc.1, 2026.12.10.2-rc.12)", () => {
+  for (const v of ["2026.12.10-rc.1", "2026.12.10.2-rc.12"]) {
+    const dir = join(root, `t${n++}`);
+    const top = join(dir, `sproutd-${v}-linux-x64`);
+    mkdirSync(join(top, "bin"), { recursive: true });
+    writeFileSync(join(top, "bin/sproutd"), readFileSync(script));
+    chmodSync(join(top, "bin/sproutd"), 0o755);
+    const p = Bun.spawnSync([join(top, "bin/sproutd"), "--version"], { env: { PATH: "/usr/bin:/bin", HOME: dir }, stdout: "pipe" });
+    expect(p.stdout.toString()).toBe(`sproutd ${v}\n`);
+  }
+});
+
+test("--version does not take -rc.0, -rc.01, -rc, -RC.1, -rc.1.2 or -beta.1 from a folder name", () => {
+  for (const v of ["2026.12.10-rc.0", "2026.12.10-rc.01", "2026.12.10-rc", "2026.12.10-RC.1", "2026.12.10-rc.1.2", "2026.12.10-beta.1"]) {
+    const dir = join(root, `t${n++}`);
+    const top = join(dir, `sproutd-${v}-linux-x64`);
+    mkdirSync(join(top, "bin"), { recursive: true });
+    writeFileSync(join(top, "bin/sproutd"), readFileSync(script));
+    chmodSync(join(top, "bin/sproutd"), 0o755);
+    const p = Bun.spawnSync([join(top, "bin/sproutd"), "--version"], { env: { PATH: "/usr/bin:/bin", HOME: dir }, stdout: "pipe" });
+    expect(p.stdout.toString()).toBe("sproutd unknown\n");
+  }
+});
+
 test("--help is the daemon's own text, passed through; the front command adds its options, --verbose among them", () => {
   const l = layout(false);
   const daemon = join(l.dir, "share/sproutd/2026.12.10/daemon/sproutd");
