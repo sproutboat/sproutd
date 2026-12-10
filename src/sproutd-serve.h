@@ -3,7 +3,7 @@
 //
 //   sproutd serve TARGET... [--listen [HOST:]PORT | -s http=[HOST|*]:PORT] [--state DIR | --data-dir DIR] [--runtime DIR] [--reap-ms N] [--memory-mb N]
 //                           [--cpu-ms N] [--wall-ms N] [--rescan-ms N] [--remove-grace-ms N] [--shutdown-delay-ms N] [--experimental] [-w] [-h]
-//   sproutd status | health | list | isolation | logs ID [LINES] | tail ID... | reload | token [--state DIR]
+//   sproutd status | health | list [--verbose | --json] | isolation | logs ID [LINES] | tail ID... | reload | token [--state DIR]
 //
 // TARGET is a wrangler.jsonc (one app), a directory holding one (one app), or a directory of such directories (an apps folder, watched). An app is
 // compiled ahead of time: its directory holds `module.so` (or `.sproutboat/build/sproutd/module.so`) and the wrangler file, which `sproutboat build` writes
@@ -896,7 +896,7 @@ struct Serve {
 static void usage() {
   fprintf(stderr,
     "usage: sproutd serve [options] TARGET...   (sproutd serve -h lists every option and every wrangler field)\n"
-    "       sproutd status | health | list | isolation | logs ID [LINES] | tail ID... | reload | token [--state DIR]\n"
+    "       sproutd status | health | list [--verbose | --json] | isolation | logs ID [LINES] | tail ID... | reload | token [--state DIR]\n"
     "TARGET: a wrangler.jsonc, a directory with one, or a directory of app directories (watched). Apps are compiled ahead of time (module.so).\n"
     "Listens on 127.0.0.1:8787 unless -s http=ADDR or --listen says otherwise (a public address needs a proxy in front for HTTPS).\n");
 }
@@ -934,13 +934,16 @@ static std::string help_text() {
     "\n"
     "Usage:\n"
     "  sproutd serve [options] TARGET...\n"
-    "  sproutd status | health | list | isolation | logs ID [LINES] | tail ID... | reload | token [--state DIR]\n"
+    "  sproutd status | health | list [--verbose | --json] | isolation | logs ID [LINES] | tail ID... | reload | token [--state DIR]\n"
     "\n"
     "TARGET is a wrangler.jsonc, a directory holding one, or a directory of such directories (an apps folder, watched).\n"
     "An app is compiled ahead of time: its directory holds module.so (or .sproutboat/build/sproutd/module.so), the wrangler file,\n"
     "and build.json (written by 'sproutd build'). sproutd serve compiles a project first when its source changed. Add .dev.vars or secrets.env for secrets.\n"
     "\n"
     "Output is plain text, without colours: the serving line, one line per app with its hostnames, what the apps print, and errors.\n"
+    "\n"
+    "sproutd list prints APP, STATE, PID and MEMORY (PSS in MiB) for each app and a total. --verbose adds each app's version and hostnames and a closing\n"
+    "'ok N' line (SPROUTD_VERBOSE=1 does the same); --json prints one JSON document with every field.\n"
     "\n"
     "Options:\n"
     "  -s, --socket-addr http=ADDR        Serve on ADDR, as in -s http=*:8080: HOST:PORT, :PORT or PORT, '*' for every interface\n"
@@ -1277,6 +1280,56 @@ static bool api_request(const std::string& socket_path, const std::string& token
   return true;
 }
 
+// ---- memory, for `sproutd list` ----
+// Read from /proc where the processes are visible: this client runs as the same user as the serve (the token file says so).
+
+// The proportional set size of a process in KiB, from smaps_rollup (the figure the "idle PSS" rows of the benchmarks sum), or -1 when the process is
+// gone or this user may not read it.
+static long pss_kib(long pid) {
+  std::string t;
+  if (pid <= 0 || !read_file("/proc/" + std::to_string(pid) + "/smaps_rollup", t, 1u << 20)) return -1;
+  size_t at = 0;
+  while (at < t.size()) {
+    size_t end = t.find('\n', at);
+    if (end == std::string::npos) end = t.size();
+    if (!t.compare(at, 4, "Pss:")) return strtol(t.c_str() + at + 4, nullptr, 10);
+    at = end + 1;
+  }
+  return -1;
+}
+
+// ROOT and every process under it (the launcher, the daemon, the fork server, the workers), by the parent links in /proc/*/stat.
+static std::vector<long> process_tree(long root) {
+  std::map<long, std::vector<long>> kids;
+  if (DIR* d = opendir("/proc")) {
+    while (dirent* e = readdir(d)) {
+      if (e->d_name[0] < '1' || e->d_name[0] > '9') continue;
+      char* end = nullptr;
+      const long pid = strtol(e->d_name, &end, 10);
+      std::string st;
+      if (*end || !read_file(std::string("/proc/") + e->d_name + "/stat", st, 16384)) continue;
+      const size_t close_paren = st.rfind(')');  // the name in parentheses may hold anything; the fields follow the last one: " S PPID ..."
+      if (close_paren == std::string::npos || close_paren + 4 >= st.size()) continue;
+      kids[strtol(st.c_str() + close_paren + 4, nullptr, 10)].push_back(pid);
+    }
+    closedir(d);
+  }
+  std::vector<long> out = {root};
+  std::set<long> seen = {root};
+  for (size_t i = 0; i < out.size(); i++) {
+    auto it = kids.find(out[i]);
+    if (it == kids.end()) continue;
+    for (long k : it->second) if (seen.insert(k).second) out.push_back(k);
+  }
+  return out;
+}
+
+static std::string mib_text(long kib) {
+  char b[32];
+  snprintf(b, sizeof(b), "%.1f MiB", (double)kib / 1024.0);
+  return b;
+}
+
 static int client_main(const std::string& command, int argc, char** argv) {
   // The state of the serve in the working directory: the new default, or the one an earlier sproutd made (whichever has a token).
   std::string state = getenv("SPROUTD_STATE") ? getenv("SPROUTD_STATE") : is_file("./.wrangler/state/sproutd/admin.token") || !is_file("./.sproutd/admin.token") ? "./.wrangler/state/sproutd" : "./.sproutd";
@@ -1315,18 +1368,100 @@ static int client_main(const std::string& command, int argc, char** argv) {
     printf("{\"ok\":true,\"apps\":%d,\"awake\":%d,\"isolation\":%s}\n", apps ? (int)apps->n : 0, awake ? (int)awake->n : 0, Serve::jstr(iso ? iso->s : "unknown").c_str());
     return 0;
   }
-  if (command == "list" && rest.empty()) {
+  if (command == "list") {
+    // Default: APP, STATE, PID and MEMORY (PSS in MiB), and one total line. --verbose adds the version and the hostnames and the closing `ok N`
+    // line (SPROUTD_VERBOSE=1 does the same, as for serve). --json is one document with every field.
+    const char* env = getenv("SPROUTD_VERBOSE");
+    bool verbose = env && !strcmp(env, "1"), as_json = false;
+    for (const auto& r : rest) {
+      if (r == "--verbose") verbose = true;
+      else if (r == "--json") as_json = true;
+      else { usage(); return 2; }
+    }
+    if (!call("GET", "/status")) return 1;
+    if (status != 200) return fail("the serve answered " + std::to_string(status) + ": " + body);
+    long launcher = -1, daemon_pid = -1;
+    {
+      sproutd::Json s;
+      if (!parse(s)) return 1;
+      const sproutd::Json *sp = field(s, "pid"), *dp = field(s, "daemon");
+      if (sp && sp->type == sproutd::Json::Num) launcher = (long)sp->n;
+      if (dp && dp->type == sproutd::Json::Num) daemon_pid = (long)dp->n;
+    }
     if (!call("GET", "/apps")) return 1;
     if (status != 200) return fail("the serve answered " + std::to_string(status) + ": " + body);
     sproutd::Json j;
     if (!parse(j)) return 1;
+    struct Row { std::string id, state, version; long pid = -1, kib = -1; std::vector<std::string> hosts; };
+    std::vector<Row> rows;
     for (const auto& app : j.a) {
       const sproutd::Json *id = field(app, "id"), *st = field(app, "state"), *pid = field(app, "pid"), *version = field(app, "version"), *hosts = field(app, "hosts");
-      std::string line = "app " + (id ? id->s : "?") + " " + (st ? st->s : "?") + (pid && pid->type == sproutd::Json::Num ? " pid:" + std::to_string((long)pid->n) : "") + " " + (version && !version->s.empty() ? version->s : "-");
-      if (hosts) for (const auto& h : hosts->a) line += " " + h.s;
+      Row r;
+      r.id = id ? id->s : "?";
+      r.state = st ? st->s : "?";
+      if (pid && pid->type == sproutd::Json::Num) r.pid = (long)pid->n;
+      r.version = version ? version->s : "";
+      if (hosts) for (const auto& h : hosts->a) r.hosts.push_back(h.s);
+      rows.push_back(std::move(r));
+    }
+    // What sproutd holds: the launcher and everything under it (the daemon, the fork server, the awake apps' workers), each process counted once.
+    std::set<long> pids;
+    if (launcher > 0) for (long p : process_tree(launcher)) pids.insert(p);
+    if (daemon_pid > 0) pids.insert(daemon_pid);
+    for (const auto& r : rows) if (r.pid > 0) pids.insert(r.pid);
+    std::map<long, long> pss;
+    long total_kib = 0;
+    for (long p : pids) { pss[p] = pss_kib(p); if (pss[p] >= 0) total_kib += pss[p]; }
+    int awake = 0, unreadable = 0;
+    for (auto& r : rows) {
+      if (r.pid > 0) { r.kib = pss[r.pid]; if (r.kib < 0) unreadable++; }
+      if (r.state == "awake") awake++;
+    }
+    if (launcher > 0 && pss[launcher] < 0) unreadable++;
+    if (daemon_pid > 0 && pss[daemon_pid] < 0) unreadable++;
+    const bool known = !pss.empty() && std::any_of(pss.begin(), pss.end(), [](const std::pair<const long, long>& kv) { return kv.second >= 0; });
+    if (unreadable) fprintf(stderr, "sproutd: the memory of %d process%s is not readable by this user (run this as the user that runs the serve); the total leaves %s out\n", unreadable, unreadable == 1 ? "" : "es", unreadable == 1 ? "it" : "them");
+    if (as_json) {
+      std::string out = "{\"apps\":[";
+      for (size_t i = 0; i < rows.size(); i++) {
+        const Row& r = rows[i];
+        out += std::string(i ? "," : "") + "{\"id\":" + Serve::jstr(r.id) + ",\"state\":" + Serve::jstr(r.state) + ",\"pid\":" + (r.pid >= 0 ? std::to_string(r.pid) : "null") + ",\"version\":" + Serve::jstr(r.version) + ",\"hosts\":[";
+        for (size_t k = 0; k < r.hosts.size(); k++) out += (k ? "," : "") + Serve::jstr(r.hosts[k]);
+        out += std::string("],\"pss_kib\":") + (r.kib >= 0 ? std::to_string(r.kib) : "null") + "}";
+      }
+      out += "],\"awake\":" + std::to_string(awake) + ",\"memory\":{\"pss_kib\":" + (known ? std::to_string(total_kib) : "null") + ",\"processes\":" + std::to_string(pss.size()) + ",\"launcher_pid\":" + (launcher > 0 ? std::to_string(launcher) : "null") + ",\"launcher_pss_kib\":" + (launcher > 0 && pss[launcher] >= 0 ? std::to_string(pss[launcher]) : "null") + ",\"daemon_pid\":" + (daemon_pid > 0 ? std::to_string(daemon_pid) : "null") + ",\"daemon_pss_kib\":" + (daemon_pid > 0 && pss[daemon_pid] >= 0 ? std::to_string(pss[daemon_pid]) : "null") + "}}";
+      printf("%s\n", out.c_str());
+      return 0;
+    }
+    // The table: text columns left, PID and MEMORY right, two spaces between, no trailing spaces.
+    std::vector<std::vector<std::string>> table;
+    if (!rows.empty()) {
+      table.push_back({"APP", "STATE", "PID", "MEMORY"});
+      if (verbose) { table[0].push_back("VERSION"); table[0].push_back("HOSTS"); }
+    }
+    for (const auto& r : rows) {
+      std::vector<std::string> cells = {r.id, r.state, r.pid > 0 ? std::to_string(r.pid) : "", r.pid > 0 ? (r.kib >= 0 ? mib_text(r.kib) : "n/a") : ""};
+      if (verbose) {
+        cells.push_back(r.version.empty() ? "-" : r.version);
+        std::string hosts;
+        for (const auto& h : r.hosts) hosts += (hosts.empty() ? "" : " ") + h;
+        cells.push_back(hosts);
+      }
+      table.push_back(std::move(cells));
+    }
+    std::vector<size_t> width(verbose ? 6 : 4, 0);
+    for (const auto& cells : table) for (size_t c = 0; c < cells.size(); c++) width[c] = std::max(width[c], cells[c].size());
+    for (const auto& cells : table) {
+      std::string line;
+      for (size_t c = 0; c < cells.size(); c++) {
+        const std::string pad(width[c] - cells[c].size(), ' ');
+        line += (c ? "  " : "") + (c == 2 || c == 3 ? pad + cells[c] : cells[c] + pad);
+      }
+      while (!line.empty() && line.back() == ' ') line.pop_back();
       printf("%s\n", line.c_str());
     }
-    printf("ok %zu\n", j.a.size());
+    printf("total (sproutd + %d app%s awake): %s\n", awake, awake == 1 ? "" : "s", known ? mib_text(total_kib).c_str() : "unknown");
+    if (verbose) printf("ok %zu\n", rows.size());
     return 0;
   }
   if (command == "isolation" && rest.empty()) {

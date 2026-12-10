@@ -129,6 +129,20 @@ sproutd logs <id>
 sproutd tail <id>
 ```
 
+`sproutd list` prints one line for each app and a total:
+
+```
+APP     STATE   PID  MEMORY
+chat    awake   412  9.8 MiB
+visits  asleep
+total (sproutd + 1 app awake): 41.3 MiB
+```
+
+MEMORY is the app's proportional set size (PSS) from `/proc/PID/smaps_rollup`, the figure the idle rows of
+the benchmarks use; PID and MEMORY are empty while the app is asleep. The total adds the launcher, the daemon, the fork
+server and the awake apps. `--verbose` adds each app's version and hostnames and a closing `ok N` line, and `--json`
+prints one JSON document with every field.
+
 `sproutd serve -h` lists every option and every wrangler field it reads. Full details are in
 [docs/operations.md](docs/operations.md), section 6.
 

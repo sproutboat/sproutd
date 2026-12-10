@@ -147,9 +147,35 @@ try {
   check("the admin socket is 0600 in a 0700 directory", mode(sock) === 0o600 && mode(resolve(sock, "..")) === 0o700, `${mode(sock).toString(8)} ${mode(resolve(sock, "..")).toString(8)}`);
   const health = cli(s.state, "health");
   check("health: ok, with the apps and the isolation", health.status === 0 && JSON.parse(health.stdout).ok === true && JSON.parse(health.stdout).apps === 6 && /shared-uid/.test(JSON.parse(health.stdout).isolation), health.stdout + health.stderr);
+  // `list` is a short table: APP, STATE, PID and MEMORY (PSS in MiB, empty while asleep) and one total line; the version and the hostnames and `ok N` are behind --verbose,
+  // and --json has every field. An app may be awake or asleep here (the reap delay is short), so every row is checked against its own state.
+  const parseList = (out: string) => { const lines = out.split("\n").filter(Boolean); return { header: lines[0] ?? "", total: lines[lines.length - 1] ?? "", rows: lines.slice(1, -1).map((l) => l.trim().split(/\s+/)) }; };
+  const rowOk = (w: string[]) => (w[1] === "asleep" && w.length === 2) || (w[1] === "awake" && w.length === 5 && /^\d+$/.test(w[2]!) && /^\d+\.\d$/.test(w[3]!) && w[4] === "MiB");
   const list = cli(s.state, "list");
-  check("list names the apps and their hosts", list.status === 0 && /app hello \S+ \S+ .*hello\.test/.test(list.stdout), list.stdout);
-  await g("hello.test", "/pid");
+  const L = parseList(list.stdout);
+  const awakeRows = L.rows.filter((w) => w[1] === "awake").length;
+  check("list: a header, a row for each app (awake: pid and MiB; asleep: neither) and the total line", list.status === 0 && /^APP +STATE +PID +MEMORY$/.test(L.header) && L.rows.length === 6 && L.rows.every(rowOk) && L.rows.some((w) => w[0] === "hello") && new RegExp(`^total \\(sproutd \\+ ${awakeRows} app${awakeRows === 1 ? "" : "s"} awake\\): \\d+\\.\\d MiB$`).test(L.total), list.stdout + list.stderr);
+  check("list: no version, no hostname and no `ok N` line by default", !/hello\.test|[0-9a-f]{16}/.test(list.stdout) && !/^ok /m.test(list.stdout), list.stdout);
+  const vlist = cli(s.state, "list", "--verbose");
+  const VL = vlist.stdout.split("\n").filter(Boolean);
+  check("list --verbose: adds the version and the hostnames, and ends with `ok 6`", vlist.status === 0 && /^APP +STATE +PID +MEMORY +VERSION +HOSTS$/.test(VL[0] ?? "") && VL.some((l) => /^hello\s.*\b[0-9a-f]{16}\b.*hello\.test/.test(l)) && /^total \(sproutd \+ \d+ apps? awake\): /.test(VL[VL.length - 2] ?? "") && VL[VL.length - 1] === "ok 6", vlist.stdout);
+  const evlist = spawnSync(sproutd, ["list", "--state", s.state], { encoding: "utf8", timeout: 20000, env: { ...process.env, SPROUTD_VERBOSE: "1" } });
+  check("list: SPROUTD_VERBOSE=1 is --verbose", evlist.status === 0 && evlist.stdout.trimEnd().endsWith("ok 6") && evlist.stdout.includes("hello.test"), evlist.stdout);
+  const jlist = cli(s.state, "list", "--json");
+  let jdoc: any = null;
+  try { jdoc = JSON.parse(jlist.stdout); } catch {}
+  const helloJson = jdoc?.apps?.find((a: any) => a.id === "hello");
+  check("list --json: one document with every app's id, state, pid, version, hosts and memory, and the totals", jlist.status === 0 && jdoc?.apps?.length === 6 && /^[0-9a-f]{16}$/.test(helloJson?.version) && helloJson.hosts.includes("hello.test") && jdoc.apps.every((a: any) => (a.state === "awake" ? a.pid > 0 && a.pss_kib > 0 : a.pid === null && a.pss_kib === null)) && jdoc.awake === jdoc.apps.filter((a: any) => a.state === "awake").length && jdoc.memory.launcher_pid > 0 && jdoc.memory.daemon_pid > 0 && jdoc.memory.launcher_pss_kib > 0 && jdoc.memory.daemon_pss_kib > 0 && jdoc.memory.pss_kib >= jdoc.memory.launcher_pss_kib + jdoc.memory.daemon_pss_kib, jlist.stdout.slice(0, 300));
+  check("list with an unknown option prints the usage and exits 2", cli(s.state, "list", "--nope").status === 2);
+  // An awake app shows its worker's pid and its memory, and the total counts the awake apps (a worker may be reaped between the request and the listing: try again).
+  let woke: string[] | undefined, wokePid = "", wokeTotal = "";
+  for (let i = 0; i < 6 && !woke; i++) {
+    wokePid = (await g("hello.test", "/pid")).body;
+    const l = parseList(cli(s.state, "list").stdout);
+    woke = l.rows.find((w) => w[0] === "hello" && w[1] === "awake");
+    wokeTotal = l.total;
+  }
+  check("list: an app that answered is awake with its worker's pid and a MiB figure, and the total counts at least it", !!woke && woke[2] === wokePid && Number(woke[3]) > 0 && /^total \(sproutd \+ [1-9]\d* apps? awake\): [1-9]\d*(\.\d)? MiB$/.test(wokeTotal), `${woke?.join(" ")} / ${wokePid} / ${wokeTotal}`);
   const logs = cli(s.state, "logs", "hello", "5");
   check("logs answers for an app", logs.status === 0 && logs.stdout.startsWith("ok ["), logs.stdout + logs.stderr);
 
