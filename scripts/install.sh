@@ -23,7 +23,7 @@
 #   SPROUTD_ALLOW_HTTP=1                  TEST HATCH: with SPROUTD_DOWNLOAD_BASE / SPROUTD_BUN_DOWNLOAD_BASE, allow plain http
 set -eu
 
-DEFAULT_VERSION=2026.12.10
+DEFAULT_VERSION=2026.12.10.1
 REPO=sproutboat/sproutd
 # The Bun the compile kit runs on: oven-sh/bun bun-v1.4.5, asset bun-linux-x64.zip, its SHA-256 as the release's
 # SHASUMS256.txt gives it.
