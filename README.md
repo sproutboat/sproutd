@@ -14,7 +14,7 @@ memory.
   native module. There is no interpreter and no JIT at run time.
 - **One process per app.** Apps share a pre-loaded runtime, and each runs in its own
   process. An idle app stops and wakes on its next request in a few milliseconds.
-- **Low memory per app.** About 12.6 MiB for one app, against workerd's 57.5 MiB. A stopped app
+- **Low memory per app.** About 13.9 MiB for one app, against workerd's 54.4 MiB. A stopped app
   uses almost no memory.
 
 ## Install
@@ -183,10 +183,12 @@ Gaps today:
 - **No WebAssembly yet.**
 - **Partial `nodejs_compat`.** A subset of Node modules works (`node:path`, `url`,
   `querystring`, and more). `cloudflare:node` is missing.
-- **CPU-heavy code is 2 to 6.5 times slower than V8.** sproutd targets many small,
-  mostly idle apps; hot loops run slower.
-- **Compiling costs time and memory.** Each app needs a compile of seconds to a minute, and
-  up to about 1.2 GB of RAM. workerd needs no build step.
+- **CPU-heavy code is slower than on workerd.** It takes 2.7 times workerd's time
+  (geometric mean over 18 workloads). sproutd targets many small, mostly idle apps; hot
+  loops run slower.
+- **Compiling costs time and memory.** The first compile downloads a pinned Zig (about
+  55 MB). After that, an app takes about 10 to 30 seconds and up to about 1 GB of RAM to
+  compile. workerd needs no build step.
 - **`Error.stack` has no frames.**
 
 The full table is in [COMPATIBILITY.md](COMPATIBILITY.md).
@@ -195,37 +197,39 @@ The full table is in [COMPATIBILITY.md](COMPATIBILITY.md).
 
 - **Linux x86-64 only.** The released daemon is x86-64; aarch64 is built in CI but not
   released yet.
-- **About 1 MiB of static data per app.** Data compiled into a module (large tables, inlined
-  assets) has a 1 MiB region; an app over it is refused at compile with
-  `static data exceeds module ABI region`.
+- **About 1 MiB of static data per app.** Data compiled into a module (strings, large
+  tables, inlined assets) has a 1 MiB region, and the shared runtime uses part of it, so an
+  app has 526,128 bytes. An app over it is refused at compile with
+  `static data exceeds module ABI region` ([#23](https://github.com/sproutboat/sproutd/issues/23)).
+- **No `wrangler.toml`.** Use `wrangler.json` or `wrangler.jsonc`
+  ([#37](https://github.com/sproutboat/sproutd/issues/37)).
 
 ### Known issues
 
 - **Unknown keys in a Wrangler file are refused.** Wrangler only warns about a key it does not
   know; sproutd refuses it at compile (exit status 2), and `sproutd serve` skips such an app
-  with one `unknown field` line in its log. Workaround: remove the key.
+  with one `unknown field` line in its log
+  ([#24](https://github.com/sproutboat/sproutd/issues/24)). Workaround: remove the key.
 
 ## Memory and speed
 
-Measured on one Linux server (2 vCPU), capped at 1.5 GiB, against workerd `1.20261201.1`:
+Measured on one Hetzner ccx33 (8 vCPUs, server pinned to one core) on 9 Dec 2026, against
+workerd 2026-12-03. Each number is the median of 3 trials:
 
 | | sproutd | workerd |
 |---|---|---|
-| 1 app | 12.6 MiB | 57.5 MiB |
-| 100 apps | 139 MiB | 249 MiB |
-| apps awake in 1.5 GiB | 1,000 | out of memory at 600 |
-| 1,000 apps deployed, all idle and reaped | 16.7 MiB | n/a |
-| cold start (first request to a stopped app) | 10.5 to 11.5 ms; 2.5 ms to wake a reaped app | 20 to 22 ms per new Worker at start; 2.4 ms to load one |
+| 1 app, idle PSS | 13.9 MiB | 54.4 MiB |
+| 100 apps, idle PSS | 146 MiB | 249.6 MiB |
+| apps awake in a 1.5 GiB cap | 1,000 | 600 |
+| apps awake in a 3 GiB cap | 2,000 | 1,300 |
+| cold start p50 (first request to a stopped app) | 13.7 ms | 32.8 ms |
+| CPU-heavy code (geometric mean, 18 workloads) | 2.7× workerd's time | 1× |
 
-A density run on one host fit 950 apps in 1,536 MiB at about 1,232 MiB, about 1.3 MiB per
-app.
-
-The density run and most high-count rows are single trials on one host. A second-host run
-has not happened yet.
-
-sproutd is behind workerd on CPU-heavy code, compatibility breadth, supported platforms and
-maturity (a young repo on an alpha compiler). It is ahead on apps per server, idle cost,
-per-app limits, isolation between apps and hot deploys. The compatibility table is in
+sproutd is behind workerd on CPU-heavy code, idle CPU with reaping off, wake p99, simple
+request latency (by about 0.1 ms at the median), compatibility breadth, supported platforms
+and maturity (a young repo on an alpha compiler). It is ahead on apps per server, memory per
+app and cold start. The method, every row and where sproutd loses are on the
+[benchmarks page](https://sproutboat.com/docs/benchmarks). The compatibility table is in
 [COMPATIBILITY.md](COMPATIBILITY.md).
 
 ## Building from source
