@@ -114,12 +114,12 @@ jobs:
       - name: The Porffor JIT setting
         run: bun test test/compile-ftl.test.ts
       # The front command (scripts/sproutd, bin/sproutd in the release) and the installer: POSIX sh, lint-clean, and
-      # their unit tests (stub daemon, stub kit, stub bun, a fake GitHub for the latest-release lookup). shellcheck is on GitHub's Ubuntu images.
+      # their unit tests (stub daemon, stub kit, stub bun, a fake GitHub for the latest-release lookup, a fake systemd for sproutd service). shellcheck is on GitHub's Ubuntu images.
       - name: The front command and the installer
         run: |
           if command -v shellcheck >/dev/null; then shellcheck -s sh --severity=warning scripts/sproutd scripts/install.sh; else echo "::warning::shellcheck is not on this runner"; fi
           sh -n scripts/sproutd && sh -n scripts/install.sh
-          bun test test/sproutd-dispatcher.test.ts test/install-script.test.ts
+          bun test test/sproutd-dispatcher.test.ts test/sproutd-service.test.ts test/install-script.test.ts
       # The release workflow file itself, checked with actionlint when the runner has it.
       - name: The release workflow
         run: if command -v actionlint >/dev/null; then actionlint .github/workflows/release.yml; else echo "::notice::actionlint is not on this runner"; fi
@@ -127,7 +127,7 @@ jobs:
       # (the version rule and the plan). The gate itself runs only on a tag, against the published assets.
       - name: The release gate script
         run: |
-          if command -v shellcheck >/dev/null; then shellcheck -s bash --severity=warning test/release-gate.sh test/install-service-vm.sh; else echo "::warning::shellcheck is not on this runner"; fi
+          if command -v shellcheck >/dev/null; then shellcheck -s bash --severity=warning test/release-gate.sh test/sproutd-service-vm.sh; else echo "::warning::shellcheck is not on this runner"; fi
           bash -n test/release-gate.sh
           GATE_DRY_RUN=1 bash test/release-gate.sh 2026.12.10-rc.1
           for v in 2026.12.10-rc.0 2026.12.10-rc.01 2026.12.10-rc 2026.12.10-RC.1 2026.12.10-rc.1.2 2026.12.10-beta.1; do

@@ -10,6 +10,7 @@
 #                                     With inotifywait (inotify-tools, Linux) installed a save is seen at once; else it polls each second
 #   sproutd serve --verbose ...       also print what a start knows (SPROUTD_VERBOSE=1 does the same; see sproutd serve --help)
 #   sproutd build ./my-app [--out DIR]   compile only (for CI): DIR gets module.so, wrangler.jsonc and build.json
+#   sproutd service install [--listen [HOST:]PORT] | uninstall | status    run it as a systemd user service (sproutd service --help)
 #   sproutd --version (or -V)        the release version
 #   sproutd status | list | logs | tail | ...   the daemon's own commands, unchanged
 #
@@ -934,6 +935,273 @@ date_version() {
   return 1
 }
 
+# ---------------------------------------------------------------------------------------------------------------------
+# sproutd service install | uninstall | status: sproutd as a systemd USER unit (docs/operations.md, section 7).
+# Nothing here uses sudo. The unit runs <share>/current/daemon/bin/sproutd serve <share>/apps --state <share>/state --listen ADDR,
+# where <share> is the installer's PREFIX/share/sproutd, found from where this script is installed
+# (<share>/<version>/daemon/bin/sproutd). Output goes to stdout; refusals to stderr.
+# SPROUTD_SYSTEMD_DIR (the directory whose presence says systemd is PID 1, default /run/systemd/system) and SPROUTD_PROC (where /proc
+# is) are test hatches.
+# ---------------------------------------------------------------------------------------------------------------------
+out() { printf '%s\n' "$*"; }
+
+SERVICE_USAGE="usage: sproutd service install [--listen [HOST:]PORT]
+       sproutd service uninstall
+       sproutd service status
+  install    run sproutd as a systemd user service that serves PREFIX/share/sproutd/apps (state in PREFIX/share/sproutd/state), listening
+             on 127.0.0.1:8787 unless --listen says otherwise (a re-run without --listen keeps the installed address). Safe to repeat:
+             nothing changes when nothing changed; after an upgrade (the installer run again) it restarts the service onto the new
+             version. The apps and the state are never touched.
+  uninstall  stop the service and remove the unit; the install, the apps and the state stay
+  status     the unit's state, the address, the folders, linger and what /ready answers (exit 0 when it is running and ready)"
+
+# Linux with systemd as PID 1 and a user manager, run by a user that is not root; or a refusal that creates nothing. Sets
+# XDG_RUNTIME_DIR when a login left it unset. The state of the whole system (is-system-running: "degraded" is common and harmless)
+# is not asked, only that the user manager answers.
+svc_need_user_systemd() {
+  [ "$(uname -s)" = Linux ] || die "service: sproutd runs on Linux only, and this is $(uname -s)."
+  [ "$(id -u)" != 0 ] || die "service: run this as the user that will own the apps, not as root: the service is a systemd user unit, and nothing here needs root."
+  [ -d "${SPROUTD_SYSTEMD_DIR:-/run/systemd/system}" ] && command -v systemctl >/dev/null 2>&1 ||
+    die "service: this needs systemd (as PID 1) and this system does not have it. Run sproutd under your own supervisor instead: sproutd serve DIR --state DIR."
+  if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$(id -u)" ]; then XDG_RUNTIME_DIR=/run/user/$(id -u); export XDG_RUNTIME_DIR; fi
+  systemctl --user show-environment >/dev/null 2>&1 ||
+    die "service: systemd has no user manager for this login. Log in again with ssh (su and sudo -u do not start one), or ask an administrator to run: sudo loginctl enable-linger $(id -un)"
+}
+
+# The installer's folder: sets svc_share (PREFIX/share/sproutd), svc_apps, svc_state, svc_ver (the installed version `current` points
+# at) and svc_unit (the unit file in the user's systemd directory). Refuses a sproutd that is not installed by the installer
+# (unpacked by hand): its path would not go through `current`, and an upgrade could not move it.
+svc_paths() {
+  case $HERE in
+    */daemon/bin) ;;
+    *) die "service: this sproutd was not installed by the install script (it is not in PREFIX/share/sproutd/VERSION/daemon/bin). Install it with: curl -fsSL https://sproutboat.com/sproutd/install.sh | sh" ;;
+  esac
+  svc_share=$(dirname "$(dirname "$(dirname "$HERE")")")
+  [ -x "$svc_share/current/daemon/bin/sproutd" ] ||
+    die "service: $svc_share/current is not an installed sproutd. Install it with: curl -fsSL https://sproutboat.com/sproutd/install.sh | sh"
+  # A path goes into the unit file, so it must be one that systemd reads as it is written.
+  case $svc_share in
+    *[!A-Za-z0-9_./+@:,-]*) die "service: the install folder may only have letters, digits and _ . / + @ : , - in its path (it goes into a systemd unit): '$svc_share'. Install with --prefix DIR for another place." ;;
+  esac
+  svc_apps=$svc_share/apps svc_state=$svc_share/state
+  svc_cur=$(CDPATH='' cd -P "$svc_share/current" 2>/dev/null && pwd) || svc_cur=
+  svc_ver=${svc_cur##*/}
+  svc_uc=${XDG_CONFIG_HOME:-${HOME:+$HOME/.config}}
+  [ -n "$svc_uc" ] || die "service: HOME is not set"
+  svc_unit=$svc_uc/systemd/user/sproutd.service
+}
+
+# --listen [HOST:]PORT: the part after the last colon is a port; nothing that systemd or a shell would read in a word.
+valid_listen() {
+  case $1 in "" | *[!]A-Za-z0-9.:*_[-]*) return 1 ;; esac
+  case ${1##*:} in "" | *[!0-9]*) return 1 ;; esac
+  return 0
+}
+
+# The address in an installed unit's ExecStart, or nothing.
+svc_unit_listen() {
+  [ -f "$svc_unit" ] || return 0
+  svc_kept=$(sed -n 's/^ExecStart=.* --listen \([^ ]*\)$/\1/p' "$svc_unit")
+  if [ -n "$svc_kept" ] && valid_listen "$svc_kept"; then printf '%s\n' "$svc_kept"; fi
+}
+
+# Is linger on for this user? Asks only.
+svc_linger_on() {
+  case $(loginctl show-user "$(id -un)" -p Linger 2>/dev/null) in Linger=yes) return 0 ;; esac
+  return 1
+}
+
+# Turns linger on for this user when the system lets a user do it, never with sudo; says whether it is on after.
+svc_linger_enable() {
+  svc_linger_on && return 0
+  loginctl --no-ask-password enable-linger "$(id -un)" </dev/null >/dev/null 2>&1 || :
+  svc_linger_on
+}
+
+# The probe URL for a listen address: a wildcard is asked on loopback.
+svc_ready_url() {
+  svc_probe=${1%:*} svc_port=${1##*:}
+  case $svc_probe in '*' | 0.0.0.0 | '::' | '[::]') svc_probe=127.0.0.1 ;; esac
+  printf 'http://%s:%s/ready\n' "$svc_probe" "$svc_port"
+}
+
+# True when the daemon the unit runs is not the one `current` points at now: the installer ran again (a new version, or the same
+# folder replaced) and the process still has the old files. The unit text does not say, since it goes through `current`, so the
+# process is asked what it runs: /proc/PID/exe, a file in the daemon folder of one version (daemon/native-host; daemon/sproutd is a
+# link to it), compared with the daemon folder `current` resolves to. A process that has not become the daemon yet (the front
+# command compiling first) is not stale.
+svc_stale() {
+  svc_pid=$(systemctl --user show sproutd.service -p MainPID 2>/dev/null) || return 1
+  svc_pid=${svc_pid#MainPID=}
+  case $svc_pid in '' | 0 | *[!0-9]*) return 1 ;; esac
+  svc_exe=$(readlink "${SPROUTD_PROC:-/proc}/$svc_pid/exe" 2>/dev/null) || return 1
+  svc_gone=0
+  case $svc_exe in *" (deleted)") svc_gone=1; svc_exe=${svc_exe% (deleted)} ;; esac
+  svc_dir=${svc_exe%/*}
+  case $svc_dir in */daemon) ;; *) return 1 ;; esac
+  [ "$svc_gone" = 1 ] && return 0
+  svc_want=$(CDPATH='' cd -P "$svc_share/current/daemon" 2>/dev/null && pwd) || return 1
+  [ "$svc_dir" != "$svc_want" ]
+}
+
+cmd_service_install() {
+  svc_listen=''
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --listen) [ $# -ge 2 ] || die "service install: --listen needs [HOST:]PORT"; svc_listen=$2; shift 2 ;;
+      --listen=*) svc_listen=${1#--listen=}; shift ;;
+      -h | --help) out "$SERVICE_USAGE"; return 0 ;;
+      *) die "service install: unknown option $1 (usage: sproutd service install [--listen [HOST:]PORT])" ;;
+    esac
+  done
+  [ -z "$svc_listen" ] || valid_listen "$svc_listen" || die "service install: --listen takes [HOST:]PORT, such as 127.0.0.1:8787 or 0.0.0.0:8080"
+  svc_need_user_systemd
+  command -v curl >/dev/null 2>&1 || die "service install: curl is required (it asks /ready)"
+  svc_paths
+  # No --listen: an upgrade keeps the address the installed unit has, else 127.0.0.1:8787.
+  if [ -z "$svc_listen" ]; then svc_listen=$(svc_unit_listen); fi
+  svc_listen=${svc_listen:-127.0.0.1:8787}
+  case $svc_listen in *:*) ;; *) svc_listen=127.0.0.1:$svc_listen ;; esac
+  mkdir -p "${svc_unit%/*}" "$svc_apps" "$svc_state" || die "service install: cannot create the unit directory, $svc_apps and $svc_state"
+  chmod 700 "$svc_state"
+  # ExecStart goes through current, so an upgrade is a new current and a restart. KillMode=mixed: SIGTERM goes to the daemon
+  # alone, which drains its own workers (5 s of delay and up to 10 s of drain, see docs/operations.md); what is left after
+  # TimeoutStopSec is killed. Restart=on-failure with a pause, so a taken port does not spin.
+  svc_want=$(cat <<EOF
+[Unit]
+Description=sproutd, the Workers-compatible runtime
+Documentation=https://sproutboat.com/docs/get-started/sproutd
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=$svc_share/current/daemon/bin/sproutd serve $svc_apps --state $svc_state --listen $svc_listen
+Restart=on-failure
+RestartSec=2
+KillMode=mixed
+TimeoutStopSec=20
+SyslogIdentifier=sproutd
+
+[Install]
+WantedBy=default.target
+EOF
+)
+  svc_changed=0
+  if [ -f "$svc_unit" ] && [ "$(cat "$svc_unit")" = "$svc_want" ]; then :
+  else
+    printf '%s\n' "$svc_want" > "$svc_unit.new" && mv "$svc_unit.new" "$svc_unit" || die "service install: cannot write $svc_unit"
+    svc_changed=1
+  fi
+  systemctl --user daemon-reload || die "service install: systemctl --user daemon-reload failed"
+  systemctl --user enable sproutd.service >/dev/null 2>&1 || die "service install: could not enable the unit: see systemctl --user status sproutd"
+  if systemctl --user is-active --quiet sproutd.service; then
+    if [ "$svc_changed" = 1 ]; then out "Restarting sproutd ..."; systemctl --user restart sproutd.service || die "service install: could not restart the service: see journalctl --user -u sproutd"
+    elif svc_stale; then out "The running sproutd is not the installed $svc_ver: restarting onto it ..."; systemctl --user restart sproutd.service || die "service install: could not restart the service: see journalctl --user -u sproutd"
+    else out "The service is running and nothing changed."; fi
+  else
+    out "Starting sproutd ..."; systemctl --user start sproutd.service || die "service install: could not start the service: see journalctl --user -u sproutd"
+  fi
+  svc_url=$(svc_ready_url "$svc_listen")
+  svc_n=0
+  until curl -fsS -o /dev/null --max-time 2 "$svc_url" 2>/dev/null; do
+    svc_n=$((svc_n + 1))
+    [ "$svc_n" -le 60 ] || die "service install: the service started but does not answer on ${svc_url%/ready} yet (a start compiles first when the compiler is installed): see journalctl --user -u sproutd"
+    sleep 1
+  done
+  out "sproutd $svc_ver is serving on $svc_listen (systemd user service sproutd.service)."
+  out
+  out "  apps    $svc_apps      one folder for each app (sproutd serve watches it)"
+  out "  state   $svc_state     the apps' data and the operator socket"
+  out "  unit    $svc_unit"
+  out
+  out "  sproutd service status"
+  out "  journalctl --user -u sproutd -f"
+  out "  sproutd status --state $svc_state"
+  out
+  if svc_linger_enable; then out "Linger is on: the service keeps running after you log out and starts at boot."
+  else
+    out "The service stops when you log out and does not start at boot until linger is on for this user. This never uses sudo;"
+    out "run this once, as a user that has it:"
+    out
+    out "  sudo loginctl enable-linger $(id -un)"
+  fi
+  out
+  if [ -x "$svc_share/current/bun/bun" ]; then out "The compiler is installed, so a project in $svc_apps is compiled when the service starts."
+  else out "Serve-only install: apps must be compiled already (sproutd build elsewhere, then copy the output into $svc_apps)."; fi
+  out "To remove the service and keep everything else: sproutd service uninstall"
+  out
+  out "Docs: https://sproutboat.com/docs/get-started/sproutd"
+}
+
+cmd_service_uninstall() {
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -h | --help) out "$SERVICE_USAGE"; return 0 ;;
+      *) die "service uninstall: unknown option $1" ;;
+    esac
+  done
+  svc_need_user_systemd
+  svc_paths
+  if [ ! -e "$svc_unit" ]; then out "No sproutd service is installed ($svc_unit does not exist). Nothing changed."; return 0; fi
+  # stop first (the daemon drains for up to 15 s), then forget the unit; each step tolerates the one before it having been done.
+  systemctl --user disable --now sproutd.service >/dev/null 2>&1 || :
+  rm -f "$svc_unit"
+  systemctl --user daemon-reload >/dev/null 2>&1 || :
+  systemctl --user reset-failed sproutd.service >/dev/null 2>&1 || :
+  out "Stopped and removed the sproutd service ($svc_unit)."
+  out "Kept: the install ($svc_share), the apps and the state. Run sproutd service install to start it again."
+}
+
+# Read only: nothing is created, started or changed (linger is asked, not turned on).
+cmd_service_status() {
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -h | --help) out "$SERVICE_USAGE"; return 0 ;;
+      *) die "service status: unknown option $1" ;;
+    esac
+  done
+  svc_need_user_systemd
+  svc_paths
+  if [ ! -e "$svc_unit" ]; then
+    out "No sproutd service is installed ($svc_unit does not exist). Run: sproutd service install"
+    return 1
+  fi
+  svc_listen=$(svc_unit_listen); svc_listen=${svc_listen:-unknown}
+  svc_active=$(systemctl --user is-active sproutd.service 2>/dev/null) || :
+  svc_enabled=$(systemctl --user is-enabled sproutd.service 2>/dev/null) || :
+  svc_code=000
+  if [ "$svc_listen" != unknown ] && command -v curl >/dev/null 2>&1; then
+    svc_code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "$(svc_ready_url "$svc_listen")" 2>/dev/null) || svc_code=000
+  fi
+  out "service   ${svc_active:-unknown} (${svc_enabled:-unknown} at login) sproutd.service"
+  out "version   $svc_ver installed"
+  if [ "$svc_active" = active ] && svc_stale; then out "          the running daemon is older than that: run sproutd service install to restart onto $svc_ver"; fi
+  out "listen    $svc_listen"
+  case $svc_code in
+    200) out "ready     yes (/ready answered 200)" ;;
+    000) out "ready     no (/ready did not answer)" ;;
+    *) out "ready     no (/ready answered $svc_code)" ;;
+  esac
+  out "apps      $svc_apps"
+  out "state     $svc_state"
+  out "unit      $svc_unit"
+  if svc_linger_on; then out "linger    on (the service survives logout and starts at boot)"
+  else out "linger    off (the service stops at logout: sudo loginctl enable-linger $(id -un))"; fi
+  [ "$svc_active" = active ] && [ "$svc_code" = 200 ]
+}
+
+cmd_service() {
+  [ $# -gt 0 ] || { out "$SERVICE_USAGE"; return 0; }
+  svc_sub=$1; shift
+  case $svc_sub in
+    install) cmd_service_install "$@" ;;
+    uninstall) cmd_service_uninstall "$@" ;;
+    status) cmd_service_status "$@" ;;
+    -h | --help | help) out "$SERVICE_USAGE" ;;
+    *) die "service: unknown command $svc_sub (usage: sproutd service install | uninstall | status)" ;;
+  esac
+}
+
 # The daemon's help.
 daemon_help() {
   [ -x "$DAEMON" ] || die "the daemon is not at $DAEMON (SPROUTD_DAEMON=PATH names it)"
@@ -947,6 +1215,7 @@ main() {
     -h | --help) daemon_help "$@" ;;
     serve) shift; cmd_serve "$@" ;;
     build) shift; cmd_build "$@" ;;
+    service) shift; cmd_service "$@" ;;
     *)
       [ -x "$DAEMON" ] || die "the daemon is not at $DAEMON (SPROUTD_DAEMON=PATH names it)"
       exec "$DAEMON" "$@" ;;

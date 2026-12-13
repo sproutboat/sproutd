@@ -414,23 +414,32 @@ The isolation report reads `shared-uid missing=uid-per-app,landlock-abi-4,seccom
 
 **Checks.** `test/sproutd-wrangler-test.cpp` (the file reader and the field table, any machine), `bun test/sproutd-serve-smoke.ts NATIVE_HOST_DIR` (a stand-in runtime, no root: routing, localhost by default and `--listen`, the report and the pin, the rlimits a worker has, a runaway allocation, the CPU budget, sleeping apps, 20 hot deploys under load with no failed request, a folder and a symlink swap, an app added and removed, the operator API and its token, vars, `.dev.vars`, `secrets.env` and `build.json`, `-h`, unknown fields, `--experimental`, `-s`/`--data-dir`, the default state directory, `/ready` and the polite stop, static assets with hostile paths, releases behind `current`, `POST /reload/ID` and its rows, a switch of `current` under load and across a request in flight, and a build the daemon rolls back that serve does not deploy again), `test/assets-serve-test.cpp` (the path rules, any machine), and by hand `bun test/sproutd-serve-apps.ts NATIVE_HOST_DIR MODULES_DIR` (real compiled apps behind hostnames with `curl --resolve`, deploys under load, and 100 or 1,000 sleeping apps' memory) and `bun test/sproutd-serve-bindings-e2e.ts NATIVE_HOST_DIR DIST` (the app in `test/e2e/serve-bindings`, built by `sproutboat build --target sproutd`: vars, a secret, KV, D1, R2, a Durable Object and a cron answer, state survives a restart of serve, a var and a secret changed in the files are live without a new module, and the token).
 
-## 7. As a service on one server: `install.sh --service`
+## 7. As a service on one server: `sproutd service install`
 
-On a Linux server, the installer can also set sproutd up as a systemd **user** service, run by the same user that owns the apps. Nothing in it needs root: the installer never uses sudo, and a deploy tool that copies files to the server needs no sudo either. It is open mode ([section 6](#6-open-mode-sproutd-serve-as-a-normal-user)): the apps run as that user with no sandbox but their limits.
+On a Linux server, `sproutd service install` sets sproutd up as a systemd **user** service, run by the same user that owns the apps. Nothing in it needs root: it never uses sudo, and a deploy tool that copies files to the server needs no sudo either. It is open mode ([section 6](#6-open-mode-sproutd-serve-as-a-normal-user)): the apps run as that user with no sandbox but their limits.
 
 ```
-curl -fsSL https://sproutboat.com/sproutd/install.sh | sh -s -- --service
+curl -fsSL https://sproutboat.com/sproutd/install.sh | sh
+sproutd service install
 ```
 
-It needs a Linux x86-64 server with glibc and systemd as PID 1, run as a normal user (not root) in a login that has a systemd user manager. An ssh login has one; `su` and `sudo -u` do not start one. On a machine with no systemd, on ARM, or as root it stops before anything is downloaded and says why. There is no ARM release yet.
+The installer is the usual one and has no service mode; the service is a command of the `sproutd` it installs. It needs a Linux x86-64 server with glibc and systemd as PID 1, run as a normal user (not root) in a login that has a systemd user manager. An ssh login has one; `su` and `sudo -u` do not start one. On a machine with no systemd, or as root, it stops before anything is created and says why. It must be the `sproutd` the installer put in `PREFIX/bin`: one unpacked by hand is refused, because its path does not go through `current` and an upgrade could not move it.
 
-**What it does.** The usual install under `PREFIX` (default `~/.local`), serve-only (no Bun, no compiler; `--with-bun` adds them), then:
+```
+sproutd service install [--listen [HOST:]PORT]
+sproutd service uninstall
+sproutd service status
+```
 
-- makes `PREFIX/share/sproutd/apps` (the folder `sproutd serve` watches, one folder for each app) and `PREFIX/share/sproutd/state` (0700: the apps' data, the operator socket and its token);
+**What `install` does.**
+
+- makes `PREFIX/share/sproutd/apps` (the folder `sproutd serve` watches, one folder for each app) and `PREFIX/share/sproutd/state` (0700: the apps' data, the operator socket and its token), with `PREFIX` the prefix the installer used (default `~/.local`);
 - writes `~/.config/systemd/user/sproutd.service`, enables it and starts it;
 - waits until `/ready` answers on the listen address, and prints the paths and the commands below.
 
-The unit (with `%PREFIX%` the absolute prefix, as the installer writes it):
+The service serves what the install has: with the compiler (the installer's default; `--no-bun` leaves it out), a project folder in `apps` is compiled when the service starts; without it, `apps` holds apps compiled already (`sproutd build` elsewhere, then copy the output).
+
+The unit (with `%PREFIX%` the absolute prefix):
 
 ```
 [Unit]
@@ -456,7 +465,7 @@ WantedBy=default.target
 - `KillMode=mixed` sends SIGTERM to the daemon alone. It answers `/ready` 503 for 5 s, drains for at most 10 s ([section 6](#6-open-mode-sproutd-serve-as-a-normal-user), "Readiness and stopping") and exits; `TimeoutStopSec=20` covers both with room. A stop takes about 5 s when no request is in flight.
 - The output goes to the user's journal: `journalctl --user -u sproutd -f`. `sproutd logs ID` and `sproutd tail ID` work as before.
 
-**Linger.** A user service stops when its user's last login ends and does not start at boot, unless linger is on for that user. The installer checks it, tries `loginctl enable-linger` as the user (many systems allow that), and if that is refused it prints the one line that needs sudo and does not run it:
+**Linger.** A user service stops when its user's last login ends and does not start at boot, unless linger is on for that user. `install` checks it, tries `loginctl enable-linger` as the user (many systems allow that), and if that is refused it prints the one line that needs sudo and does not run it:
 
 ```
 sudo loginctl enable-linger $USER
@@ -464,19 +473,24 @@ sudo loginctl enable-linger $USER
 
 Until that has been run the service runs only while the user is logged in. With linger on, the user manager starts at boot, before any login, and starts the service.
 
-**Running it again.** The installer is safe to repeat:
+**Running it again.** `sproutd service install` is safe to repeat:
 
-- the same version, nothing changed: nothing is downloaded, nothing on disk is replaced and the service is not restarted;
-- a newer version, or a changed unit or `--listen`: the new version is installed beside the old ones, `current` moves and the service restarts;
+- nothing changed: the unit is not rewritten and the service is not restarted;
+- a changed unit or `--listen`: the unit is rewritten and the service restarts;
+- after an upgrade: run the installer again (a newer version is installed beside the old ones and `current` moves), then `sproutd service install`. The running daemon is not the one `current` points at now, which `install` sees by asking the process what it runs (`/proc/PID/exe`), so it restarts the service onto the new one. The same holds when the installer replaced the files of the same version;
 - a stopped service is started;
 - the apps folder and the state are never touched, and the old version folders stay (delete the ones you do not need under `PREFIX/share/sproutd`).
 
+The installer does not touch a version that is installed completely: running it again for the same version downloads nothing and replaces no file, so a running service keeps the files it uses. To repair an install, delete its folder under `PREFIX/share/sproutd` and run the installer again.
+
 An upgrade is a restart, not the no-drop swap an app deploy gets: requests in flight finish during the drain, and a request that arrives between the stop and the start fails. Durable Object storage is kept; in-memory state and open WebSockets are not.
+
+**`status`** shows the unit's state (active or not, enabled or not), the installed version and whether the running daemon is older, the listen address, the apps and state folders, the unit file, whether linger is on, and what `/ready` answers. It changes nothing, and exits 0 only when the service is active and `/ready` answers 200.
 
 **Day to day:**
 
 ```
-systemctl --user status sproutd
+sproutd service status
 systemctl --user restart sproutd
 journalctl --user -u sproutd -f
 sproutd status --state ~/.local/share/sproutd/state
@@ -485,6 +499,6 @@ sproutd list   --state ~/.local/share/sproutd/state
 
 The small commands (`status`, `list`, `reload`, `logs`, ...) look for the state directory in `./.wrangler/state/sproutd` unless `--state DIR` or `SPROUTD_STATE` says otherwise, so name the service's one.
 
-**Removing it.** `install.sh --uninstall-service` stops the service, disables it and deletes the unit file. The install, the apps and the state stay, so `--service` again brings the same server back. To remove the files too, delete `PREFIX/share/sproutd` and `PREFIX/bin/sproutd`.
+**Removing it.** `sproutd service uninstall` stops the service, disables it and deletes the unit file. The install, the apps and the state stay, so `sproutd service install` again brings the same server back. To remove the files too, delete `PREFIX/share/sproutd` and `PREFIX/bin/sproutd`.
 
-**Checks.** `bun test test/install-script.test.ts` runs the installer against a fake release and a fake systemd (refusals, the unit text, linger, a second run, an upgrade, a tampered download, the uninstall). `test/install-service-vm.sh` runs the real thing on a throwaway Linux machine with systemd and sudo: `basic` (install, re-run, upgrade, `--listen`, a stop that drains, uninstall), `logout` (linger on and off, with real ssh logins), and `before-reboot` / `after-reboot`.
+**Checks.** `bun test test/sproutd-service.test.ts` runs the command from a fake install against a fake systemd (the refusals, the unit text, linger, a second run, an upgrade, the status, the uninstall), and `bun test test/install-script.test.ts` the installer. `test/sproutd-service-vm.sh` runs the real thing on a throwaway Linux machine with systemd and sudo: `basic` (install, re-run, upgrade, `--listen`, status, a stop that drains, uninstall), `logout` (linger on and off, with real ssh logins), and `before-reboot` / `after-reboot`.

@@ -144,116 +144,39 @@ test("--no-bun does not need unzip", () => {
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
-// --service and --uninstall-service. A fake `id`, `systemctl` and `loginctl` stand in for the machine's: the refusals and the
-// uninstall run anywhere; the install flow needs the glibc loader the installer checks for, so it runs on Linux only (a fake
-// release is served from a local http server, with SPROUTD_ALLOW_HTTP). The real systemd run is test/install-service-vm.sh.
+// The service is no longer the installer's: `sproutd service install` is (test/sproutd-service.test.ts). The installer has no
+// --service, --uninstall-service, --listen or --with-bun, and says where the service is.
 // ---------------------------------------------------------------------------------------------------------------------
-const idShim = (uid: number) => `#!/bin/sh\ncase "$1" in -u) echo ${uid};; *) echo tester;; esac\n`;
-/** A systemctl that keeps "active" as a file and logs every call; FAKE_UNIT_FAIL makes `--user show-environment` fail. */
-const systemctlShim = `#!/bin/sh
-echo "$*" >> "$FAKE_STATE/calls"
-[ "$1" = --user ] || exit 2
-shift
-case "$1" in
-  show-environment) [ -z "\${FAKE_NO_USER_MANAGER:-}" ] || exit 1 ;;
-  start|restart) touch "$FAKE_STATE/active" ;;
-  disable) rm -f "$FAKE_STATE/active" ;;
-  is-active) [ -e "$FAKE_STATE/active" ] || exit 3 ;;
-esac
-exit 0
-`;
-/** A loginctl with linger as a file; enable-linger works only when FAKE_LINGER_ALLOWED is set. */
-const loginctlShim = `#!/bin/sh
-echo "loginctl $*" >> "$FAKE_STATE/calls"
-case "$*" in
-  *show-user*) echo "Linger=$(cat "$FAKE_STATE/linger" 2>/dev/null || echo no)" ;;
-  *enable-linger*) [ -n "\${FAKE_LINGER_ALLOWED:-}" ] || exit 1; echo yes > "$FAKE_STATE/linger" ;;
-esac
-exit 0
-`;
-const serviceTools = { id: idShim(1000), systemctl: systemctlShim, loginctl: loginctlShim };
-
-function fakeState(): string {
-  return mkdtempSync(join(tmpdir(), "sproutd-install-state-"));
-}
-
 test("an ARM machine is told there is no ARM release yet", () => {
   for (const arch of ["aarch64", "arm64", "armv7l"]) {
-    const r = run({}, ["--service"], arch);
+    const r = run({}, [], arch);
     expect(r.code).toBe(1);
     expect(r.err).toContain("sproutd has no ARM release yet");
     expect(r.err).toContain("Linux x86-64 only");
   }
 });
 
-test("--service refuses a system without systemd, before anything is downloaded or created", () => {
-  const r = run({ SPROUTD_SYSTEMD_DIR: "/nonexistent/systemd", FAKE_STATE: fakeState() }, ["--service"], "x86_64", serviceTools);
-  expect(r.code).toBe(1);
-  expect(r.err).toContain("needs systemd");
-  expect(r.err).not.toContain("Downloading");
-  expect(Bun.spawnSync(["test", "-e", r.home]).exitCode).toBe(1);
-});
-
-test("--service refuses when systemd has no user manager for this login, and says what to do", () => {
-  const r = run({ SPROUTD_SYSTEMD_DIR: tmpdir(), FAKE_STATE: fakeState(), FAKE_NO_USER_MANAGER: "1" }, ["--service"], "x86_64", serviceTools);
-  expect(r.code).toBe(1);
-  expect(r.err).toContain("no user manager");
-  expect(r.err).toContain("sudo loginctl enable-linger");
-  expect(Bun.spawnSync(["test", "-e", r.home]).exitCode).toBe(1);
-});
-
-test("--service refuses to run as root", () => {
-  const r = run({ SPROUTD_SYSTEMD_DIR: tmpdir(), FAKE_STATE: fakeState() }, ["--service"], "x86_64", { ...serviceTools, id: idShim(0) });
-  expect(r.code).toBe(1);
-  expect(r.err).toContain("not as root");
-});
-
-test("--service, --uninstall-service, --listen and --with-bun are checked against each other", () => {
-  const tools = serviceTools;
-  const env = { SPROUTD_SYSTEMD_DIR: tmpdir(), FAKE_STATE: fakeState() };
-  expect(run(env, ["--service", "--uninstall-service"], "x86_64", tools).err).toContain("cannot be used together");
-  expect(run(env, ["--listen", "8080"], "x86_64", tools).err).toContain("--listen is for --service");
-  for (const bad of ["host name:80", "127.0.0.1", "127.0.0.1:", ":x", "a;b:80", "$HOME:80", "127.0.0.1:80%n"]) {
-    const r = run(env, ["--service", "--listen", bad], "x86_64", tools);
-    expect([bad, r.code]).toEqual([bad, 1]);
-    expect(r.err).toContain("--listen takes [HOST:]PORT");
+test("the service options are gone: --service, --uninstall-service, --listen and --with-bun are unknown options", () => {
+  for (const args of [["--service"], ["--uninstall-service"], ["--listen", "8080"], ["--listen=8080"], ["--with-bun"]]) {
+    const r = run({}, args);
+    expect([args, r.code]).toEqual([args, 1]);
+    expect(r.err).toContain("unknown option");
   }
-  const sp = run(env, ["--service", "--prefix", "/opt/my sproutd"], "x86_64", tools);
-  expect(sp.code).toBe(1);
-  expect(sp.err).toContain("goes into a systemd unit");
-  expect(run(env, ["--service", "--listen"], "x86_64", tools).err).toContain("--listen needs");
 });
 
-test("--service is serve-only: it does not need unzip unless --with-bun asks for the compiler", () => {
-  const env = { SPROUTD_SYSTEMD_DIR: tmpdir(), FAKE_STATE: fakeState(), PATH_EXTRA: bareTools() };
-  const serveOnly = run(env, ["--service"], "x86_64", serviceTools);
-  expect(serveOnly.err).not.toContain("unzip");
-  const withBun = run({ ...env, PATH_EXTRA: bareTools() }, ["--service", "--with-bun"], "x86_64", serviceTools);
-  expect(withBun.code).toBe(1);
-  expect(withBun.err).toContain("unzip is required");
+test("--help names the options it has, and the service command", () => {
+  const p = Bun.spawnSync(["/bin/sh", script, "--help"]);
+  const text = p.stdout.toString() + p.stderr.toString();
+  expect(p.exitCode).toBe(0);
+  expect(text).toContain("usage: install.sh [--version X] [--prefix DIR] [--no-bun]");
+  expect(text).toContain("sproutd service install");
+  for (const gone of ["--service", "--uninstall-service", "--listen", "--with-bun"]) expect(text).not.toContain(gone);
 });
 
-test("--uninstall-service stops and removes the unit, keeps the apps, the state and the install, and is safe to repeat", () => {
-  const state = fakeState();
-  const dir = mkdtempSync(join(tmpdir(), "sproutd-install-un-"));
-  const home = join(dir, "home");
-  const unit = join(home, ".config/systemd/user/sproutd.service");
-  mkdirSync(join(home, ".config/systemd/user"), { recursive: true });
-  writeFileSync(unit, "[Service]\n");
-  const apps = join(home, ".local/share/sproutd/apps");
-  mkdirSync(apps, { recursive: true });
-  writeFileSync(join(apps, "keep.txt"), "x");
-  const env = { SPROUTD_SYSTEMD_DIR: tmpdir(), FAKE_STATE: state, HOME: home };
-  const first = run(env, ["--uninstall-service"], "x86_64", serviceTools);
-  expect(first.code).toBe(0);
-  expect(existsSync(unit)).toBe(false);
-  expect(existsSync(join(apps, "keep.txt"))).toBe(true);
-  const calls = readFileSync(join(state, "calls"), "utf8");
-  expect(calls).toContain("--user disable --now sproutd.service");
-  expect(calls).toContain("--user daemon-reload");
-  const second = run(env, ["--uninstall-service"], "x86_64", serviceTools);
-  expect(second.code).toBe(0);
-  expect(existsSync(join(apps, "keep.txt"))).toBe(true);
+test("the script has no service code left", () => {
+  const text = readFileSync(script, "utf8");
+  for (const gone of ["systemctl", "loginctl", "enable-linger", "sproutd.service", "SPROUTD_SYSTEMD_DIR", "--uninstall-service", "--with-bun", "listen_given"]) expect(text).not.toContain(gone);
+  expect(text).toContain("sproutd service install");
 });
 
 // The install flow, with a fake release. Needs the glibc loader the installer insists on, so Linux only.
@@ -280,156 +203,6 @@ function fakeRelease(dir: string, version: string) {
   pack(`sproutd-kit-${version}.tar.gz`, { compile: "#!/bin/sh\n" });
   writeFileSync(join(dir, `sproutd-${version}-checksums.json`), JSON.stringify({ version, files: sums }));
 }
-
-flow("--service install flow (fake release, fake systemd)", () => {
-  /** Serve the fake releases and /ready; count downloads. */
-  function serve(root: string) {
-    const hits: string[] = [];
-    const srv = Bun.serve({
-      port: 0,
-      fetch(req) {
-        const p = new URL(req.url).pathname;
-        if (p === "/ready") return new Response("ok");
-        hits.push(p);
-        const f = Bun.file(join(root, p));
-        return f.size ? new Response(f) : new Response("no", { status: 404 });
-      },
-    });
-    return { srv, hits };
-  }
-
-  /** A fresh machine: a HOME, a fake-systemd state dir, and the releases served locally. */
-  function machine(versions: string[]) {
-    const dir = mkdtempSync(join(tmpdir(), "sproutd-install-flow-"));
-    const rel = join(dir, "rel");
-    for (const v of versions) fakeRelease(rel, v);
-    const { srv, hits } = serve(rel);
-    const state = join(dir, "fake");
-    mkdirSync(state);
-    const home = join(dir, "home");
-    mkdirSync(home);
-    const port = srv.port;
-    const install = async (version: string, extra: string[] = [], env: Record<string, string> = {}) => {
-      const shim = join(dir, "shim");
-      mkdirSync(shim, { recursive: true });
-      writeFileSync(join(shim, "uname"), `#!/bin/sh\ncase "$1" in -s) echo Linux;; -m) echo x86_64;; *) echo Linux;; esac\n`);
-      chmodSync(join(shim, "uname"), 0o755);
-      for (const [n, b] of Object.entries(serviceTools)) {
-        writeFileSync(join(shim, n), b);
-        chmodSync(join(shim, n), 0o755);
-      }
-      const p = Bun.spawn(["/bin/sh", script, "--service", "--listen", `127.0.0.1:${port}`, ...extra], {
-        env: {
-          HOME: home, TMPDIR: dir, PATH: `${shim}:${process.env.PATH}`, FAKE_STATE: state, SPROUTD_SYSTEMD_DIR: dir,
-          SPROUTD_VERSION: version, SPROUTD_DOWNLOAD_BASE: `http://127.0.0.1:${port}`, SPROUTD_ALLOW_HTTP: "1", ...env,
-        },
-        stdout: "pipe", stderr: "pipe",
-      });
-      const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
-      return { out, err, code };
-    };
-    const calls = () => (existsSync(join(state, "calls")) ? readFileSync(join(state, "calls"), "utf8").split("\n").filter(Boolean) : []);
-    return { dir, home, state, srv, hits, port, install, calls, stop: () => srv.stop(true) };
-  }
-
-  test("a fresh install writes the unit, enables and starts it, and waits for /ready", async () => {
-    const m = machine(["2026.12.10.2"]);
-    try {
-      const r = await m.install("2026.12.10.2", [], { FAKE_LINGER_ALLOWED: "1" });
-      expect([r.code, r.err]).toEqual([0, ""]);
-      const share = join(m.home, ".local/share/sproutd");
-      const unit = readFileSync(join(m.home, ".config/systemd/user/sproutd.service"), "utf8");
-      expect(unit).toBe(`[Unit]
-Description=sproutd, the Workers-compatible runtime
-Documentation=https://sproutboat.com/docs/get-started/sproutd
-After=network.target
-
-[Service]
-Type=simple
-ExecStart=${share}/current/daemon/bin/sproutd serve ${share}/apps --state ${share}/state --listen 127.0.0.1:${m.port}
-Restart=on-failure
-RestartSec=2
-KillMode=mixed
-TimeoutStopSec=20
-SyslogIdentifier=sproutd
-
-[Install]
-WantedBy=default.target
-`);
-      expect(readdirSync(share).sort()).toEqual(["2026.12.10.2", "apps", "current", "state"]);
-      expect(existsSync(join(share, "2026.12.10.2/bun"))).toBe(false); // serve-only
-      const c = m.calls().filter((l) => l.startsWith("--user") && !l.includes("show-environment") && !l.includes("is-active"));
-      expect(c).toEqual(["--user daemon-reload", "--user enable sproutd.service", "--user start sproutd.service"]);
-      expect(r.out).toContain("Linger is on");
-      expect(r.out).not.toContain("sudo");
-    } finally { m.stop(); }
-  });
-
-  test("when linger cannot be turned on without sudo, the installer prints the one sudo line and does not run it", async () => {
-    const m = machine(["2026.12.10.2"]);
-    try {
-      const r = await m.install("2026.12.10.2");
-      expect(r.code).toBe(0);
-      expect(r.out).toContain("sudo loginctl enable-linger tester");
-      expect(m.calls().some((l) => l.includes("sudo"))).toBe(false);
-    } finally { m.stop(); }
-  });
-
-  test("a second run changes nothing: no download, no restart, same unit", async () => {
-    const m = machine(["2026.12.10.2"]);
-    try {
-      await m.install("2026.12.10.2");
-      const unitPath = join(m.home, ".config/systemd/user/sproutd.service");
-      const before = readFileSync(unitPath, "utf8");
-      const hitsBefore = m.hits.length;
-      const callsBefore = m.calls().length;
-      const r = await m.install("2026.12.10.2");
-      expect(r.code).toBe(0);
-      expect(r.out).toContain("nothing downloaded");
-      expect(r.out).toContain("nothing changed");
-      expect(m.hits.length).toBe(hitsBefore);
-      expect(readFileSync(unitPath, "utf8")).toBe(before);
-      expect(m.calls().slice(callsBefore).some((l) => /--user (re)?start/.test(l))).toBe(false);
-    } finally { m.stop(); }
-  });
-
-  test("an upgrade keeps the apps and the state, moves current and restarts the unit; a re-run keeps --listen", async () => {
-    const m = machine(["2026.12.10.2", "2026.12.11"]);
-    try {
-      await m.install("2026.12.10.2");
-      const share = join(m.home, ".local/share/sproutd");
-      writeFileSync(join(share, "apps/marker.txt"), "mine");
-      writeFileSync(join(share, "state/admin.token"), "tok");
-      const callsBefore = m.calls().length;
-      // No --listen is given on an upgrade of a unit that has one: the installed address stays. (The helper always passes
-      // --listen, so run the script by hand here.)
-      const shim = join(m.dir, "shim");
-      const p = Bun.spawn(["/bin/sh", script, "--service"], {
-        env: { HOME: m.home, TMPDIR: m.dir, PATH: `${shim}:${process.env.PATH}`, FAKE_STATE: m.state, SPROUTD_SYSTEMD_DIR: m.dir, SPROUTD_VERSION: "2026.12.11", SPROUTD_DOWNLOAD_BASE: `http://127.0.0.1:${m.port}`, SPROUTD_ALLOW_HTTP: "1" },
-        stdout: "pipe", stderr: "pipe",
-      });
-      const [out, code] = await Promise.all([new Response(p.stdout).text(), p.exited]);
-      expect(code).toBe(0);
-      expect(out).toContain(`serving on 127.0.0.1:${m.port}`);
-      expect(readFileSync(join(share, "apps/marker.txt"), "utf8")).toBe("mine");
-      expect(readFileSync(join(share, "state/admin.token"), "utf8")).toBe("tok");
-      expect(Bun.spawnSync(["readlink", join(share, "current")]).stdout.toString().trim()).toBe(join(share, "2026.12.11"));
-      expect(m.calls().slice(callsBefore).some((l) => l === "--user restart sproutd.service")).toBe(true);
-    } finally { m.stop(); }
-  });
-
-  test("a tampered download installs nothing and leaves no unit", async () => {
-    const m = machine(["2026.12.10.2"]);
-    try {
-      writeFileSync(join(m.dir, "rel", "sproutd-kit-2026.12.10.2.tar.gz"), "tampered");
-      const r = await m.install("2026.12.10.2");
-      expect(r.code).toBe(1);
-      expect(r.err).toContain("checksum mismatch");
-      expect(existsSync(join(m.home, ".config/systemd/user/sproutd.service"))).toBe(false);
-      expect(m.calls().some((l) => l.includes("enable"))).toBe(false);
-    } finally { m.stop(); }
-  });
-});
 
 // ---- Which release: the newest final one, asked of GitHub when the script runs (a fake GitHub on a local port) ----
 
@@ -555,20 +328,35 @@ describe("which release: the latest final one, looked up when the script runs", 
     } finally { gh.srv.stop(true); }
   });
 
-  onLinux("--service installs the resolved release", async () => {
-    const root = mkdtempSync(join(tmpdir(), "sproutd-gh-root-"));
-    fakeRelease(root, "2026.12.11");
-    const gh = fakeGithub(root, { web: "2026.12.11" });
-    const state = fakeState();
+  onLinux("the last message says how to run it as a service, with the full path when PREFIX/bin is not on PATH", async () => {
+    const gh = withReleases(["2026.12.11"], { web: "2026.12.11" });
     try {
-      const dir = mkdtempSync(join(tmpdir(), "sproutd-install-gh-"));
-      const shim = join(dir, "shim");
-      mkdirSync(shim, { recursive: true });
-      for (const [n, b] of Object.entries(serviceTools)) { writeFileSync(join(shim, n), b); chmodSync(join(shim, n), 0o755); }
-      const r = await installFrom(gh, ["--service", "--listen", `127.0.0.1:${gh.srv.port}`], { FAKE_STATE: state, SPROUTD_SYSTEMD_DIR: dir }, dir);
+      const r = await installFrom(gh);
       expect([r.code, r.err]).toEqual([0, ""]);
-      expect(r.out).toContain("Latest release: 2026.12.11");
-      expect(current(r.home)).toBe("2026.12.11");
+      const bin = join(r.home, ".local/bin");
+      expect(r.out).toContain("sproutd service install");
+      expect(r.out).toContain(`${bin}/sproutd service install`); // the shim PATH has no ~/.local/bin
+      const dir = mkdtempSync(join(tmpdir(), "sproutd-install-gh-"));
+      const onPath = await installFrom(gh, [], { PATH: `${join(dir, "shim")}:${join(dir, "home/.local/bin")}:${process.env.PATH}` }, dir);
+      expect(onPath.out).toContain("  sproutd service install");
+      expect(onPath.out).not.toContain("/sproutd service install");
+    } finally { gh.srv.stop(true); }
+  });
+
+  onLinux("a second run of an installed version downloads and replaces nothing (a running service keeps its files)", async () => {
+    const gh = withReleases(["2026.12.11"], { web: "2026.12.11" });
+    try {
+      const first = await installFrom(gh);
+      expect([first.code, first.err]).toEqual([0, ""]);
+      const marker = join(first.home, ".local/share/sproutd/2026.12.11/daemon/marker");
+      writeFileSync(marker, "in use");
+      const hits = gh.hits.length;
+      const again = await installFrom(gh, [], {}, first.dir);
+      expect([again.code, again.err]).toEqual([0, ""]);
+      expect(again.out).toContain("already installed");
+      expect(readFileSync(marker, "utf8")).toBe("in use");
+      expect(gh.hits.slice(hits).some((h) => h.includes("/releases/download/"))).toBe(false);
+      expect(current(again.home)).toBe("2026.12.11");
     } finally { gh.srv.stop(true); }
   });
 
@@ -656,7 +444,7 @@ describe("which release: the latest final one, looked up when the script runs", 
 // The website serves a byte-for-byte copy of this script (sproutboat/site, web/public/sproutd/install.sh). Its test pins the same hash.
 // Change this script and this test fails until the hash below is the new one: that is the reminder to copy the script to the site.
 test("the script's hash is the one the website's copy is pinned to", () => {
-  const SITE_COPY_SHA256 = "1650ae6c87a9f51d6e305e25dfa0afbf106a5108a6e5a08b8636111b7a3d01ca";
+  const SITE_COPY_SHA256 = "52b134e5909a2ce8e9cb72fb55eb8c0787694f1f97db39293f5909505065d9f1";
   const got = createHash("sha256").update(readFileSync(script)).digest("hex");
   expect(
     got,
