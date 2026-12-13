@@ -63,8 +63,11 @@ a person. The kit refuses:
 
 - a wrangler field `sproutd serve` has no engine for (`workflows`, `hyperdrive`,
   `tail_consumers`, `browser`, `containers`, … (the `U` rows of
-  `sproutd serve -h`), and a field it does not know at all: a misspelt field must
-  not be ignored;
+  `sproutd serve -h`; `secrets_store_secrets` is one), and a field it does not know at all: a
+  misspelt field must not be ignored. The message is ``<field>: sproutd has no engine for `<field>`:
+  it is a Cloudflare product the daemon does not run``. `sproutd serve` itself accepts an app that
+  is compiled already and whose wrangler file names such a field (it says so once with `--verbose`);
+  only the compile refuses it;
 - a Durable Object binding that names a class in another script;
 - a `cloudflare:` module other than `cloudflare:workers` and
   `cloudflare:sockets` (the two a compiled handler has), and any other imports
