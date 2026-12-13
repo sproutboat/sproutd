@@ -120,6 +120,14 @@ jobs:
           if command -v shellcheck >/dev/null; then shellcheck -s sh --severity=warning scripts/sproutd scripts/install.sh; else echo "::warning::shellcheck is not on this runner"; fi
           sh -n scripts/sproutd && sh -n scripts/install.sh
           bun test test/sproutd-dispatcher.test.ts test/install-script.test.ts
+      # The release workflow's dispatch to sproutboat.com (scripts/notify-site.sh): POSIX sh, lint-clean, and its tests (dry run, a
+      # release candidate refused, a fake gh). The workflow file itself is checked with actionlint when the runner has it.
+      - name: The site dispatch script
+        run: |
+          if command -v shellcheck >/dev/null; then shellcheck -s sh --severity=warning scripts/notify-site.sh; else echo "::warning::shellcheck is not on this runner"; fi
+          sh -n scripts/notify-site.sh
+          bun test test/notify-site.test.ts
+          if command -v actionlint >/dev/null; then actionlint .github/workflows/release.yml; else echo "::notice::actionlint is not on this runner"; fi
       # The release gate (test/release-gate.sh, run by release.yml after a release is published): bash, lint-clean, and its dry run
       # (the version rule and the plan). The gate itself runs only on a tag, against the published assets.
       - name: The release gate script

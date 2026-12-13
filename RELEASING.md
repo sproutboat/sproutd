@@ -31,8 +31,10 @@ which does this automatically, for a candidate and for a final release alike:
    (`scripts/sproutd`), and the licence files (`LICENSE`, `NOTICE`, `THIRD-PARTY.md`) into one tarball and writes its SHA-256.
 4. Packs the compile kit (`sproutd-kit-VERSION.tar.gz`, docs/kit.md) and checks it.
 5. Writes `sproutd-VERSION-checksums.json`: the SHA-256 and size of both tarballs,
-   which `scripts/install.sh` checks each download against.
-6. Publishes the GitHub release with the two tarballs, their `.sha256` files and
+   which `scripts/install.sh` checks each download against, and of `sproutd-install.sh`, the installer
+   stamped with this version (`scripts/install.sh` with its `DEFAULT_VERSION` set to the release; no other line differs).
+   The website's updater verifies the installer it copies against that entry.
+6. Publishes the GitHub release with the two tarballs, their `.sha256` files, `sproutd-install.sh` and
    the checksums file as its assets. A candidate is published with `--prerelease --latest=false`; a final release as a normal release.
 7. Records a SLSA provenance attestation over the tarballs
    (`actions/attest-build-provenance`) in a job of its own. On a private
@@ -84,7 +86,7 @@ The flow, one candidate at a time:
 - When a candidate passes, tag the final release, `v${VERSION}`, on **the same commit** as that candidate, and push it:
   `git tag "v${VERSION}" "v${VERSION}-rc.K^{commit}"`. Do not add commits between the candidate and the final.
 - The workflow builds the final release again from that commit (it is not the same files: the version is inside them) and the gate runs again on the final release's assets.
-- Only when the gate has passed on the final release's assets: move the website installer's `DEFAULT_VERSION`, `scripts/install.sh` and the docs to the new version.
+- Only when the gate has passed on the final release's assets: move `scripts/install.sh`'s `DEFAULT_VERSION` and the docs to the new version. The website's installer is not moved by hand: after the gate passes on a final release, the `notify-site` job sends a `repository_dispatch` (`sproutd-release`) to the site repository, whose workflow copies the release's `sproutd-install.sh` and version and ships them (see "The website follows the release" below). A candidate is never announced.
 
 A final release is published as the latest release when its build finishes, before its gate has run. If the gate fails on a final release, mark it a do-not-use pre-release (the last bullet below) before anyone installs it.
 
@@ -107,11 +109,24 @@ re-test must compile and serve a real app and answer requests. The gate does thi
 - Check `sproutd --version` prints `sproutd ${VERSION}`.
 - Write a Worker with a KV binding (a `wrangler.jsonc` and a fetch handler that counts visits in KV), run `sproutd serve ./app`, and
   `curl` it twice: the count goes up.
-- Only then move the website installer's `DEFAULT_VERSION`, `scripts/install.sh` and the docs to the new version.
+- Only then move `scripts/install.sh`'s `DEFAULT_VERSION` and the docs to the new version (the website follows by itself, below).
 - If the re-test fails, the release stays where it is (tags are immutable): mark it a pre-release, put "Do not use" and the
   reason at the top of its notes, so GitHub's latest stays on the last good release, and ship a fixed one as the next version.
   For a final release the `mark-failed-final` job does this by itself when the gate fails; check it ran, then fix and cut the next
   candidate.
+
+### The website follows the release
+
+`sproutboat.com/sproutd/install.sh` and the version on the /sproutd and /self-host pages come from the latest **final** release, and nobody copies them by hand.
+
+- `notify-site` (the last job of `release.yml`) needs `gate` and skips candidates, so it runs only for a final release whose gate passed. It sends one
+  `repository_dispatch` of type `sproutd-release` to `sproutboat/site` with the tag in `client_payload` (`scripts/notify-site.sh`;
+  `NOTIFY_DRY_RUN=1 scripts/notify-site.sh vVERSION` prints the request without sending).
+- The credential is a GitHub App installed on the site repository only: the repository secrets `SITE_DISPATCH_APP_ID` and `SITE_DISPATCH_APP_PRIVATE_KEY`.
+  `actions/create-github-app-token` turns them into a one-hour token for that repository, with Contents write (what the dispatch API asks for).
+  With the secrets unset the job skips, and the site's own scheduled check (every 30 minutes) finds the release anyway.
+- The event is only a hint: the site reads the latest release from this repository's API itself, and checks the tag, the checksums file, the
+  installer's hash and that the release's gate job passed, before it changes anything.
 
 ## Verifying a download
 
