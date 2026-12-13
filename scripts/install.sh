@@ -2,11 +2,14 @@
 # Install sproutd, the open-source Workers-compatible runtime (Linux x86-64).
 #   curl -fsSL https://sproutboat.com/sproutd/install.sh | sh
 #   curl -fsSL https://sproutboat.com/sproutd/install.sh | sh -s -- --prefix DIR
+#   curl -fsSL https://sproutboat.com/sproutd/install.sh | sh -s -- --version 2026.12.10    (pin a release instead of the latest)
 #   curl -fsSL https://sproutboat.com/sproutd/install.sh | sh -s -- --no-bun     (serve-only: no compiler)
 #   curl -fsSL https://sproutboat.com/sproutd/install.sh | sh -s -- --service    (a systemd user service that serves a folder of apps)
 #   curl -fsSL https://sproutboat.com/sproutd/install.sh | sh -s -- --uninstall-service
 # Docs: https://sproutboat.com/docs/get-started/sproutd
 #
+# Installs the newest FINAL release of sproutboat/sproutd, found when the script runs (nothing in this file names a version; a
+# release candidate is a GitHub pre-release and is never the latest). --version X or SPROUTD_VERSION=X pins one instead.
 # Downloads the daemon and the compile kit from the GitHub release over https, checks both against the
 # release's published SHA-256 files, downloads the pinned Bun the kit compiles with from Bun's own GitHub
 # release and checks it against its pinned SHA-256, and installs them under PREFIX (default ~/.local):
@@ -26,17 +29,19 @@
 # unit and keeps the apps, the state and the install. Needs a Linux with systemd as PID 1 and a user manager (an ssh login has
 # one), and a user that is not root.
 #
-#   SPROUTD_VERSION=<YYYY.MM.DD[.N][-rc.K]>|latest  release to install (default: the pinned version below; latest is the newest
-#                                         final release, never a release candidate)
-#   SPROUTD_DOWNLOAD_BASE=<url>           directory that holds the release files, for a mirror (default: the
-#                                         GitHub release download URL of the version)
+#   --version X                           same as SPROUTD_VERSION=X (the flag wins)
+#   SPROUTD_VERSION=<YYYY.MM.DD[.N][-rc.K]>|latest  release to install (default and `latest`: the newest final release, looked up on
+#                                         GitHub when the script runs, never a release candidate)
+#   SPROUTD_DOWNLOAD_BASE=<url>           directory that holds the release files, for a mirror (default: the GitHub release
+#                                         download URL of the version). A mirror is not asked what is latest: it needs a version.
 #   SPROUTD_NO_BUN=1                      same as --no-bun: no Bun, so no compiling; apps compiled already still serve
 #   SPROUTD_BUN_DOWNLOAD_BASE=<url>       directory that holds bun-linux-x64.zip, for a mirror (default: Bun's GitHub release)
 #   SPROUTD_ALLOW_HTTP=1                  TEST HATCH: with SPROUTD_DOWNLOAD_BASE / SPROUTD_BUN_DOWNLOAD_BASE, allow plain http
+#   SPROUTD_GITHUB_WEB=<url>, SPROUTD_GITHUB_API=<url>   TEST HATCHES: stand-ins for https://github.com and https://api.github.com
+#                                         (plain http only with SPROUTD_ALLOW_HTTP=1)
 #   SPROUTD_SYSTEMD_DIR=<dir>             TEST HATCH: the directory whose presence says systemd is PID 1 (default /run/systemd/system)
 set -eu
 
-DEFAULT_VERSION=2026.12.10.2
 REPO=sproutboat/sproutd
 # The Bun the compile kit runs on: oven-sh/bun bun-v1.4.5, asset bun-linux-x64.zip, its SHA-256 as the release's
 # SHASUMS256.txt gives it.
@@ -204,22 +209,61 @@ EOF
   say "Docs: https://sproutboat.com/docs/get-started/sproutd"
 }
 
+# The version of the newest final release of REPO, asked of GitHub now. Prints it, or dies saying why.
+# The answer comes from the redirect of https://github.com/REPO/releases/latest: GitHub points it at the newest release that is
+# not a pre-release and not a draft, so a release candidate is never it. That is a web page and not the API, so it has no
+# rate limit of 60 requests an hour per address (a shared office, CI or NAT address hits that), and it needs no token. Only the
+# Location header is read, nothing is followed. If it gives no answer, the API's releases/latest is asked, which says the same
+# in JSON, and its rate-limit answer gets its own message.
+latest_version() {
+  web=${SPROUTD_GITHUB_WEB:-https://github.com}; web=${web%/}
+  api=${SPROUTD_GITHUB_API:-https://api.github.com}; api=${api%/}
+  gproto='=https'
+  for u in "$web" "$api"; do
+    case $u in
+      https://*) ;;
+      http://*) [ "${SPROUTD_ALLOW_HTTP:-}" = 1 ] || die "refusing a plain http GitHub URL: sproutd looks up its release over https only"; gproto='=http,https' ;;
+      *) die "the GitHub URL must start with https://" ;;
+    esac
+  done
+  lv=
+  out=$(curl -sS --connect-timeout 15 --max-time 30 --proto "$gproto" -o /dev/null -w '%{http_code} %{redirect_url}' "$web/$REPO/releases/latest" 2>/dev/null) || out=
+  wcode=${out%% *}; loc=${out#* }
+  case $loc in */releases/tag/*) lv=${loc##*/releases/tag/}; lv=${lv#v} ;; esac
+  if [ -z "$lv" ]; then
+    out=$(curl -sS --connect-timeout 15 --max-time 30 --proto "$gproto" -H 'Accept: application/vnd.github+json' -w '\n%{http_code}' "$api/repos/$REPO/releases/latest" 2>/dev/null) || out=
+    acode=$(printf '%s\n' "$out" | sed -n '$p')
+    case $acode in
+      200) lv=$(printf '%s\n' "$out" | tr ',' '\n' | sed -n 's/.*"tag_name" *: *"v\{0,1\}\([^"]*\)".*/\1/p' | sed -n '1p') ;;
+      403 | 429) die "GitHub is rate-limiting this address (the release page answered ${wcode:-nothing}, the API answered $acode), so the latest release cannot be looked up. Wait a while, or pass --version X to install one without the lookup (releases: https://github.com/$REPO/releases)." ;;
+      404) die "github.com/$REPO has no published release to install (the API answered 404). Pass --version X if you know one." ;;
+      "" | 000) die "cannot reach GitHub ($web) to look up the latest release. Check the network and any proxy, or pass --version X to install one without the lookup (releases: https://github.com/$REPO/releases)." ;;
+      *) die "GitHub answered HTTP $acode when asked for the latest release. Try again, or pass --version X to install one without the lookup." ;;
+    esac
+    [ -n "$lv" ] || die "GitHub's answer for the latest release has no tag_name. Pass --version X to install one without the lookup."
+  fi
+  printf '%s\n' "$lv"
+}
+
 main() {
   prefix=${HOME:+$HOME/.local}
   with_bun=1; bun_flag=
   [ "${SPROUTD_NO_BUN:-}" = 1 ] && with_bun=0
-  service=0 uninstall=0 listen=
+  service=0 uninstall=0 listen=''; version_flag=''
   while [ $# -gt 0 ]; do
     case $1 in
       --prefix) [ $# -ge 2 ] || die "--prefix needs a directory"; prefix=$2; shift 2 ;;
       --prefix=*) prefix=${1#--prefix=}; shift ;;
       --no-bun) with_bun=0; bun_flag=no; shift ;;
       --with-bun) bun_flag=with; shift ;;
+      --version) [ $# -ge 2 ] || die "--version needs a version (YYYY.MM.DD[.N][-rc.K]) or latest"; version_flag=$2; shift 2 ;;
+      --version=*) version_flag=${1#--version=}; shift ;;
       --service) service=1; shift ;;
       --uninstall-service) uninstall=1; shift ;;
       --listen) [ $# -ge 2 ] || die "--listen needs [HOST:]PORT"; listen=$2; shift 2 ;;
       --listen=*) listen=${1#--listen=}; shift ;;
-      -h|--help) say "usage: install.sh [--prefix DIR] [--no-bun | --with-bun] [--service [--listen [HOST:]PORT]] [--uninstall-service]"
+      -h|--help) say "usage: install.sh [--version X] [--prefix DIR] [--no-bun | --with-bun] [--service [--listen [HOST:]PORT]] [--uninstall-service]"
+        say "  default: the newest final release, looked up on GitHub when this runs; --version X (or SPROUTD_VERSION=X) pins one"
         say "  default prefix: ~/.local; --no-bun: serve-only, no compiler"
         say "  --service: also install and start a systemd user service that serves PREFIX/share/sproutd/apps (serve-only unless --with-bun;"
         say "             listens on 127.0.0.1:8787 unless --listen says otherwise; run it again to upgrade)"
@@ -259,21 +303,34 @@ main() {
   elif command -v shasum >/dev/null 2>&1; then sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
   else die "sha256sum or shasum is required to check the download"; fi
 
-  ver=${SPROUTD_VERSION:-$DEFAULT_VERSION}
-  if [ "$ver" = latest ]; then
-    ver=$(curl -fsSL --proto '=https' --proto-redir '=https' "https://api.github.com/repos/$REPO/releases/latest" |
-      tr ',' '\n' | sed -n 's/.*"tag_name" *: *"v\{0,1\}\([^"]*\)".*/\1/p' | head -n 1) || ver=
+  # A mirror and the GitHub test hatch: plain http only with the test hatch. Checked before any lookup.
+  base=${SPROUTD_DOWNLOAD_BASE:-}; base=${base%/}; proto='=https'
+  case $base in
+    "" | https://*) ;;
+    http://*) [ "${SPROUTD_ALLOW_HTTP:-}" = 1 ] || die "refusing a plain http URL: sproutd installs over https only"; proto='=http,https' ;;
+    *) die "the download URL must start with https://" ;;
+  esac
+  if [ -z "$base" ] && [ -n "${SPROUTD_GITHUB_WEB:-}" ]; then
+    case $SPROUTD_GITHUB_WEB in
+      https://*) ;;
+      http://*) [ "${SPROUTD_ALLOW_HTTP:-}" = 1 ] || die "refusing a plain http URL: sproutd installs over https only"; proto='=http,https' ;;
+      *) die "the GitHub URL must start with https://" ;;
+    esac
+  fi
+
+  # The release: --version, else SPROUTD_VERSION, else the newest final release as GitHub says today.
+  ver=${version_flag:-${SPROUTD_VERSION:-}}
+  if [ -z "$ver" ] || [ "$ver" = latest ]; then
+    [ -z "$base" ] || die "SPROUTD_DOWNLOAD_BASE (a mirror) cannot say which release is the latest: pass --version X"
+    ver=$(latest_version) || exit 1
     # GitHub's latest release is never a pre-release; refuse one anyway rather than install a candidate by accident.
-    case $ver in *-rc.*) die "the latest release is '$ver', a release candidate: pass SPROUTD_VERSION=<version> to install one on purpose" ;; esac
+    case $ver in *-rc.*) die "the latest release is '$ver', a release candidate: pass --version <version> to install one on purpose" ;; esac
+    date_version "$ver" || die "GitHub's latest release is tagged '$ver', which is not a sproutd version (YYYY.MM.DD[.N]). Pass --version X to install one."
+    say "Latest release: $ver (looked up on GitHub just now; --version X installs another)"
   fi
   date_version "$ver" || die "'$ver' is not a sproutd version (expected YYYY.MM.DD, YYYY.MM.DD.N, or either with -rc.K)"
 
-  base=${SPROUTD_DOWNLOAD_BASE:-https://github.com/$REPO/releases/download/v$ver}; base=${base%/}; proto='=https'
-  case $base in
-    https://*) ;;
-    http://*) [ -n "${SPROUTD_DOWNLOAD_BASE:-}" ] && [ "${SPROUTD_ALLOW_HTTP:-}" = 1 ] || die "refusing a plain http URL: sproutd installs over https only"; proto='=http,https' ;;
-    *) die "the download URL must start with https://" ;;
-  esac
+  [ -n "$base" ] || base=${SPROUTD_GITHUB_WEB:-https://github.com}/$REPO/releases/download/v$ver; base=${base%/}
   bun_base=${SPROUTD_BUN_DOWNLOAD_BASE:-https://github.com/oven-sh/bun/releases/download/bun-v$BUN_VERSION}; bun_base=${bun_base%/}; bun_proto='=https'
   case $bun_base in
     https://*) ;;

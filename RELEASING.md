@@ -11,7 +11,7 @@ GitHub release with one asset per platform (today, Linux x86-64 only).
   `sproutd-YYYY.MM.DD-linux-x64.tar.gz`.
 - The version is the UTC date the release ships. The first release of a day is the plain date (`v2026.12.10`); a later release on the same day adds `.1`, `.2` and so on (`v2026.12.10.1`). `sort -V` orders final releases: 2026.12.10 < 2026.12.10.1 < 2026.12.11.
 - A release candidate adds `-rc.K` to the version it is a candidate for: `v2026.12.10-rc.1`, `v2026.12.10.3-rc.2`. K is a positive integer without leading zeros, and only the lower-case `-rc.` is a candidate (`-rc.0`, `-rc.01`, `-rc`, `-RC.1`, `-rc.1.2` and `-beta.1` are not versions). A candidate sorts before its own final release, as a semver pre-release does: 2026.12.10-rc.1 < 2026.12.10-rc.2 < 2026.12.10 < 2026.12.10.1-rc.1 < 2026.12.10.1. Do not use `sort -V` to order candidates: it does not implement pre-release ordering.
-- A candidate is a GitHub **pre-release** and is never "latest": `SPROUTD_VERSION=latest` and the releases page's latest badge never point at one, and the installer refuses a `latest` that is a candidate. Installing one takes its version, `SPROUTD_VERSION=2026.12.10-rc.1`. Files are named as for a final release (`sproutd-2026.12.10-rc.1-linux-x64.tar.gz`).
+- A candidate is a GitHub **pre-release** and is never "latest": the installer's lookup of the latest release (no version given, or `--version latest`) and the releases page's latest badge never point at one, and the installer refuses a latest that is a candidate. Installing one takes its version, `--version 2026.12.10-rc.1` or `SPROUTD_VERSION=2026.12.10-rc.1`. Files are named as for a final release (`sproutd-2026.12.10-rc.1-linux-x64.tar.gz`).
 - The final release of a candidate is tagged on the **same commit** as its last candidate, with the version of the UTC day it ships: the candidate's version without the suffix when it ships the same day (`v2026.12.12-rc.1` -> `v2026.12.12`), the ship date when it is promoted on a later day (`v2026.12.12-rc.1` promoted on 12-13 -> `v2026.12.13`). The tarballs are not the same bytes (the version is inside them), so the final is built again and the gate runs again on its assets. Everything the release needs, the CHANGELOG entry included, is on that commit before `-rc.1` is tagged.
 - Tags are immutable: once a release is published it is never edited or replaced.
   A change is a new date, so a new tag.
@@ -31,11 +31,11 @@ which does this automatically, for a candidate and for a final release alike:
    (`scripts/sproutd`), and the licence files (`LICENSE`, `NOTICE`, `THIRD-PARTY.md`) into one tarball and writes its SHA-256.
 4. Packs the compile kit (`sproutd-kit-VERSION.tar.gz`, docs/kit.md) and checks it.
 5. Writes `sproutd-VERSION-checksums.json`: the SHA-256 and size of both tarballs,
-   which `scripts/install.sh` checks each download against, and of `sproutd-install.sh`, the installer
-   stamped with this version (`scripts/install.sh` with its `DEFAULT_VERSION` set to the release; no other line differs).
-   The website's updater verifies the installer it copies against that entry.
-6. Publishes the GitHub release with the two tarballs, their `.sha256` files, `sproutd-install.sh` and
-   the checksums file as its assets. A candidate is published with `--prerelease --latest=false`; a final release as a normal release.
+   which `scripts/install.sh` checks each download against.
+6. Publishes the GitHub release with the two tarballs, their `.sha256` files and
+   the checksums file as its assets. (No installer is attached: `scripts/install.sh` has no version in it, so a copy per release
+   would be the same script. The release's own copy is the file at its tag: `https://raw.githubusercontent.com/sproutboat/sproutd/vVERSION/scripts/install.sh`,
+   which the gate runs.) A candidate is published with `--prerelease --latest=false`; a final release as a normal release.
 7. Records a SLSA provenance attestation over the tarballs
    (`actions/attest-build-provenance`) in a job of its own. On a private
    repository this job skips the attestation; re-run the job once the repository
@@ -86,10 +86,9 @@ The flow, one candidate at a time:
 - When a candidate passes, tag the final release, `v${VERSION}`, on **the same commit** as that candidate, and push it:
   `git tag "v${VERSION}" "v${VERSION}-rc.K^{commit}"`. Do not add commits between the candidate and the final.
 - The workflow builds the final release again from that commit (it is not the same files: the version is inside them) and the gate runs again on the final release's assets.
-- Only when the gate has passed on the final release's assets: move `scripts/install.sh`'s `DEFAULT_VERSION` and the docs to the new version. The website's installer is not copied by hand: the site's `sproutd-release` workflow copies the release's `sproutd-install.sh` and version and ships them (see "The website follows the release" below). A candidate is never announced.
-- **Then run the site sync by hand:** `gh workflow run sproutd-release.yml -R sproutboat/site -f dry_run=false`, wait for it to finish (`gh run watch -R sproutboat/site`), and check that `https://sproutboat.com/sproutd/install.sh` has `DEFAULT_VERSION=${VERSION}` and the "Sproutboat: sproutboat-site" deploy check of the commit it pushed succeeded. Run it with `-f dry_run=true` first to see what it would change.
+- Nothing else points at the new version: once the gate has passed on the final release's assets, the release is already what the installer installs (see "The website and the installer" below). Update the docs that name a version, if any. There is no site step.
 
-A final release is published as the latest release when its build finishes, before its gate has run. If the gate fails on a final release, mark it a do-not-use pre-release (the last bullet below) before anyone installs it.
+A final release is published as the latest release when its build finishes, before its gate has run, and the installer installs the latest release, so a user who runs it in that window gets a release whose gate has not finished. The candidate flow above is what makes that safe: the final is the same commit as a candidate that already passed. If the gate fails on a final release, mark it a do-not-use pre-release (the last bullet below) at once: GitHub's latest, and so the installer, falls back to the last good release.
 
 ### The release gate
 
@@ -103,32 +102,26 @@ A final release is published as the latest release when its build finishes, befo
 
 By hand, on such a machine, against a published version: `bash test/release-gate.sh 2026.12.15-rc.1`. `GATE_REF` picks the ref the installer is fetched from, `GATE_KEEP=1` keeps the scratch directory, `GATE_DRY_RUN=1` only checks the version and prints the plan, and `GATE_PREPARE_ONLY=1` fetches and builds the apps on any machine and stops. The gate comes from the tagged commit, so a change to it takes effect with the next candidate.
 
-Before the website or the docs point at the new version, it is re-tested on a fresh Linux x86-64 machine. Installing is not enough: the
+Before the docs point at the new version, it is re-tested on a fresh Linux x86-64 machine. Installing is not enough: the
 re-test must compile and serve a real app and answer requests. The gate does this; by hand it is:
 
 - Install it: `curl -fsSL https://sproutboat.com/sproutd/install.sh | SPROUTD_VERSION=${VERSION} sh`.
 - Check `sproutd --version` prints `sproutd ${VERSION}`.
 - Write a Worker with a KV binding (a `wrangler.jsonc` and a fetch handler that counts visits in KV), run `sproutd serve ./app`, and
   `curl` it twice: the count goes up.
-- Only then move `scripts/install.sh`'s `DEFAULT_VERSION` and the docs to the new version, and run the site sync by hand (below).
 - If the re-test fails, the release stays where it is (tags are immutable): mark it a pre-release, put "Do not use" and the
   reason at the top of its notes, so GitHub's latest stays on the last good release, and ship a fixed one as the next version.
   For a final release the `mark-failed-final` job does this by itself when the gate fails; check it ran, then fix and cut the next
   candidate.
 
-### The website follows the release
+### The website and the installer
 
-`sproutboat.com/sproutd/install.sh` and the version on the /sproutd and /self-host pages come from the latest **final** release, and nobody copies them by hand.
+`sproutboat.com/sproutd/install.sh` is a copy of `scripts/install.sh` that the site repository keeps. It names no version: when a user runs it, it asks GitHub which release is the latest final one and installs that (`--version X` or `SPROUTD_VERSION=X` pins one). So a release needs nothing from the site: no dispatch, no sync workflow, no credential, and no release asset for the installer.
 
-- Today the site's `sproutd-release` workflow is run **by hand** after each final release (the checklist step above). It has no schedule.
-- `notify-site` (the last job of `release.yml`) needs `gate` and skips candidates, so it runs only for a final release whose gate passed. It sends one
-  `repository_dispatch` of type `sproutd-release` to `sproutboat/site` with the tag in `client_payload` (`scripts/notify-site.sh`;
-  `NOTIFY_DRY_RUN=1 scripts/notify-site.sh vVERSION` prints the request without sending).
-- The credential is a GitHub App installed on the site repository only: the repository secrets `SITE_DISPATCH_APP_ID` and `SITE_DISPATCH_APP_PRIVATE_KEY`.
-  `actions/create-github-app-token` turns them into a one-hour token for that repository, with Contents write (what the dispatch API asks for).
-  With the secrets unset the job skips (the state today), and the by-hand run above does the work.
-- The event is only a hint: the site reads the latest release from this repository's API itself, and checks the tag, the checksums file, the
-  installer's hash and that the release's gate job passed, before it changes anything.
+- **How it finds the latest.** It reads the redirect of `https://github.com/sproutboat/sproutd/releases/latest`, which GitHub points at the newest release that is not a pre-release and not a draft. That is a web page, not the API, so the API's 60 requests an hour per address does not apply (a shared office or CI address would hit it). If the redirect gives no answer it asks the API's `releases/latest`, and it says so in plain words when GitHub is unreachable or rate-limiting, with `--version X` as the way out.
+- **What makes a release "latest".** Publishing a final release does, and `--prerelease --latest=false` (a candidate, or `mark-failed-final` after a failed gate) takes it out. That is the whole switch: to stop users getting a release, mark it a pre-release.
+- **When the site's copy changes.** Only when the installer's logic changes, by a pull request to `scripts/install.sh` here and then a copy to `web/public/sproutd/install.sh` in the site repository, byte for byte. Both repositories pin the script's SHA-256 in a test (`test/install-script.test.ts` here, `test/sproutd-installer.test.js` there), so a change to the script fails the test until the hash is updated, and the site's test fails until the copy is. A release does not change it.
+- **Pinned copy of a release.** `https://raw.githubusercontent.com/sproutboat/sproutd/vVERSION/scripts/install.sh` is the installer as that release was tagged; the gate runs it.
 
 ## Verifying a download
 

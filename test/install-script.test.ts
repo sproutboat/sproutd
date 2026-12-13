@@ -60,15 +60,6 @@ test("refuses -rc.0, -rc.01, -rc, -RC.1, -rc.1.2, -beta.1 and a second suffix, b
   }
 });
 
-test("latest never installs a release candidate", () => {
-  // A fake curl that answers the latest-release lookup with a candidate: the installer refuses it before any download.
-  const r = run({ SPROUTD_VERSION: "latest" }, [], "x86_64", {
-    curl: '#!/bin/sh\necho \'{"tag_name": "v2026.12.10-rc.1"}\'\n',
-  });
-  expect(r.code).toBe(1);
-  expect(r.err).toContain("a release candidate");
-});
-
 test("refuses a plain http download URL unless the test hatch is set with a custom base", () => {
   const r = run({ SPROUTD_DOWNLOAD_BASE: "http://127.0.0.1:1/x" });
   expect(r.code).toBe(1);
@@ -437,4 +428,237 @@ WantedBy=default.target
       expect(m.calls().some((l) => l.includes("enable"))).toBe(false);
     } finally { m.stop(); }
   });
+});
+
+// ---- Which release: the newest final one, asked of GitHub when the script runs (a fake GitHub on a local port) ----
+
+type GhMode = {
+  /** What https://github.com/sproutboat/sproutd/releases/latest answers: a version (302 to its tag page), "none" (302 to /releases), or an HTTP status. */
+  web?: string | number;
+  /** What the API's releases/latest answers: a version (200 with its tag_name), or an HTTP status. */
+  api?: string | number;
+};
+
+/** A fake GitHub: the two lookups, plus the release files in ROOT under /sproutboat/sproutd/releases/download/v<version>/. */
+function fakeGithub(root: string, mode: GhMode) {
+  const hits: string[] = [];
+  const srv = Bun.serve({
+    port: 0,
+    fetch(req) {
+      const u = new URL(req.url);
+      if (u.pathname === "/ready") return new Response("ok");
+      hits.push(u.pathname);
+      if (u.pathname === "/sproutboat/sproutd/releases/latest") {
+        const w = mode.web;
+        if (typeof w === "number") return new Response("x", { status: w });
+        const to = w === "none" || w === undefined ? "/sproutboat/sproutd/releases" : `/sproutboat/sproutd/releases/tag/v${w}`;
+        return new Response(null, { status: 302, headers: { location: `${u.origin}${to}` } });
+      }
+      if (u.pathname === "/repos/sproutboat/sproutd/releases/latest") {
+        const a = mode.api;
+        if (typeof a === "number") return new Response(JSON.stringify({ message: "x" }), { status: a });
+        if (a === undefined) return new Response("{}", { status: 404 });
+        return Response.json({ url: "x", tag_name: `v${a}`, name: `sproutd ${a}`, prerelease: false });
+      }
+      const m = u.pathname.match(/^\/sproutboat\/sproutd\/releases\/download\/v[^/]+\/(.+)$/);
+      const f = m ? Bun.file(join(root, m[1]!)) : undefined;
+      return f && f.size ? new Response(f) : new Response("no", { status: 404 });
+    },
+  });
+  return { srv, hits, origin: `http://127.0.0.1:${srv.port}` };
+}
+
+/** Run the installer (serve-only, so no unzip and no Bun download) against a fake GitHub; the fake HOME is returned. */
+async function installFrom(gh: { origin: string }, args: string[] = [], env: Record<string, string> = {}, dir = mkdtempSync(join(tmpdir(), "sproutd-install-gh-"))) {
+  const shim = join(dir, "shim");
+  mkdirSync(shim, { recursive: true });
+  writeFileSync(join(shim, "uname"), `#!/bin/sh\ncase "$1" in -s) echo Linux;; -m) echo x86_64;; *) echo Linux;; esac\n`);
+  chmodSync(join(shim, "uname"), 0o755);
+  const home = join(dir, "home");
+  const p = Bun.spawn(["/bin/sh", script, "--no-bun", ...args], {
+    env: { HOME: home, TMPDIR: dir, PATH: `${shim}:${process.env.PATH}`, SPROUTD_GITHUB_WEB: gh.origin, SPROUTD_GITHUB_API: gh.origin, SPROUTD_ALLOW_HTTP: "1", ...env },
+    stdout: "pipe", stderr: "pipe",
+  });
+  const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+  return { out, err, code, home, dir };
+}
+
+const current = (home: string) => Bun.spawnSync(["readlink", join(home, ".local/share/sproutd/current")]).stdout.toString().trim().split("/").pop();
+// The steps after the lookup need the glibc loader the installer insists on, so those tests run on Linux only.
+const onLinux = existsSync("/lib64/ld-linux-x86-64.so.2") ? test : test.skip;
+
+describe("which release: the latest final one, looked up when the script runs", () => {
+  const withReleases = (versions: string[], mode: GhMode) => {
+    const root = mkdtempSync(join(tmpdir(), "sproutd-gh-root-"));
+    for (const v of versions) fakeRelease(join(root), v);
+    return fakeGithub(root, mode);
+  };
+
+  test("no version baked in: the script names no release", () => {
+    const text = readFileSync(script, "utf8");
+    expect(text).not.toContain("DEFAULT_VERSION");
+    expect(text).not.toMatch(/^[A-Z_]*VERSION=20\d\d\./m);
+  });
+
+  onLinux("with no version it installs the newest final release the redirect names, and never calls the API", async () => {
+    const gh = withReleases(["2026.12.10", "2026.12.10.2"], { web: "2026.12.10.2", api: 500 });
+    try {
+      const r = await installFrom(gh);
+      expect([r.code, r.err]).toEqual([0, ""]);
+      expect(r.out).toContain("Latest release: 2026.12.10.2");
+      expect(current(r.home)).toBe("2026.12.10.2");
+      expect(gh.hits[0]).toBe("/sproutboat/sproutd/releases/latest");
+      expect(gh.hits.some((h) => h.startsWith("/repos/"))).toBe(false);
+      expect(gh.hits.some((h) => h.endsWith("sproutd-2026.12.10.2-linux-x64.tar.gz"))).toBe(true);
+    } finally { gh.srv.stop(true); }
+  });
+
+  onLinux("--version, --version=, SPROUTD_VERSION and latest: a pin asks GitHub nothing; the flag wins over the variable", async () => {
+    const gh = withReleases(["2026.12.10", "2026.12.10.2"], { web: "2026.12.10.2" });
+    try {
+      for (const [args, env] of [[["--version", "2026.12.10"], {}], [["--version=2026.12.10"], {}], [[], { SPROUTD_VERSION: "2026.12.10" }], [["--version", "2026.12.10"], { SPROUTD_VERSION: "2026.12.10.2" }]] as [string[], Record<string, string>][]) {
+        gh.hits.length = 0;
+        const r = await installFrom(gh, args, env);
+        expect([r.code, r.err]).toEqual([0, ""]);
+        expect(current(r.home)).toBe("2026.12.10");
+        expect(r.out).not.toContain("Latest release");
+        expect(gh.hits.some((h) => h.endsWith("/releases/latest"))).toBe(false);
+      }
+      for (const [args, env] of [[["--version", "latest"], {}], [[], { SPROUTD_VERSION: "latest" }]] as [string[], Record<string, string>][]) {
+        const r = await installFrom(gh, args, env);
+        expect(current(r.home)).toBe("2026.12.10.2");
+      }
+    } finally { gh.srv.stop(true); }
+  });
+
+  onLinux("when the release page gives no answer, the API's releases/latest is asked", async () => {
+    const gh = withReleases(["2026.12.11"], { web: 500, api: "2026.12.11" });
+    try {
+      const r = await installFrom(gh);
+      expect([r.code, r.err]).toEqual([0, ""]);
+      expect(current(r.home)).toBe("2026.12.11");
+      expect(gh.hits.filter((h) => h.startsWith("/repos/")).length).toBe(1);
+    } finally { gh.srv.stop(true); }
+  });
+
+  onLinux("the resolved release is checked like a pinned one: a tampered download installs nothing", async () => {
+    const root = mkdtempSync(join(tmpdir(), "sproutd-gh-root-"));
+    fakeRelease(root, "2026.12.11");
+    writeFileSync(join(root, "sproutd-kit-2026.12.11.tar.gz"), "tampered");
+    const gh = fakeGithub(root, { web: "2026.12.11" });
+    try {
+      const r = await installFrom(gh);
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("checksum mismatch");
+      expect(existsSync(join(r.home, ".local/share/sproutd/current"))).toBe(false);
+    } finally { gh.srv.stop(true); }
+  });
+
+  onLinux("--service installs the resolved release", async () => {
+    const root = mkdtempSync(join(tmpdir(), "sproutd-gh-root-"));
+    fakeRelease(root, "2026.12.11");
+    const gh = fakeGithub(root, { web: "2026.12.11" });
+    const state = fakeState();
+    try {
+      const dir = mkdtempSync(join(tmpdir(), "sproutd-install-gh-"));
+      const shim = join(dir, "shim");
+      mkdirSync(shim, { recursive: true });
+      for (const [n, b] of Object.entries(serviceTools)) { writeFileSync(join(shim, n), b); chmodSync(join(shim, n), 0o755); }
+      const r = await installFrom(gh, ["--service", "--listen", `127.0.0.1:${gh.srv.port}`], { FAKE_STATE: state, SPROUTD_SYSTEMD_DIR: dir }, dir);
+      expect([r.code, r.err]).toEqual([0, ""]);
+      expect(r.out).toContain("Latest release: 2026.12.11");
+      expect(current(r.home)).toBe("2026.12.11");
+    } finally { gh.srv.stop(true); }
+  });
+
+  test("GitHub unreachable: a clear message that names --version, and nothing is created", async () => {
+    const r = await installFrom({ origin: "http://127.0.0.1:1" });
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("cannot reach GitHub");
+    expect(r.err).toContain("--version X");
+    expect(existsSync(r.home)).toBe(false);
+  });
+
+  test("rate-limited (the release page 429, the API 403): says so, and names --version", async () => {
+    const gh = withReleases([], { web: 429, api: 403 });
+    try {
+      const r = await installFrom(gh);
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("rate-limiting");
+      expect(r.err).toContain("--version X");
+      expect(existsSync(r.home)).toBe(false);
+    } finally { gh.srv.stop(true); }
+  });
+
+  test("another HTTP error from the API is named, not swallowed", async () => {
+    const gh = withReleases([], { web: 500, api: 502 });
+    try {
+      const r = await installFrom(gh);
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("HTTP 502");
+    } finally { gh.srv.stop(true); }
+  });
+
+  test("a repository with no release: says there is none", async () => {
+    const gh = withReleases([], { web: "none" });
+    try {
+      const r = await installFrom(gh);
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("no published release");
+    } finally { gh.srv.stop(true); }
+  });
+
+  test("a latest that is a release candidate, by the page or by the API, is refused", async () => {
+    for (const mode of [{ web: "2026.12.10-rc.1" }, { web: 500, api: "2026.12.10-rc.1" }] as GhMode[]) {
+      const gh = withReleases([], mode);
+      try {
+        const r = await installFrom(gh);
+        expect(r.code).toBe(1);
+        expect(r.err).toContain("a release candidate");
+      } finally { gh.srv.stop(true); }
+    }
+  });
+
+  test("a latest tag that is not a sproutd version is refused before any URL is built", async () => {
+    const gh = withReleases([], { web: "1.2.3" });
+    try {
+      const r = await installFrom(gh);
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("not a sproutd version");
+    } finally { gh.srv.stop(true); }
+  });
+
+  test("a mirror (SPROUTD_DOWNLOAD_BASE) cannot say what is latest: it needs a version, and nothing asks GitHub", async () => {
+    const gh = withReleases([], { web: "2026.12.10.2" });
+    try {
+      const r = await installFrom(gh, [], { SPROUTD_DOWNLOAD_BASE: "http://127.0.0.1:1/x" });
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("cannot say which release");
+      expect(r.err).toContain("--version X");
+      expect(gh.hits).toEqual([]);
+    } finally { gh.srv.stop(true); }
+  });
+
+  test("--version without a value is an error", async () => {
+    const r = await installFrom({ origin: "http://127.0.0.1:1" }, ["--version"]);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("--version needs a version");
+  });
+
+  test("a plain http GitHub URL is refused without the test hatch", async () => {
+    const r = await installFrom({ origin: "http://127.0.0.1:1" }, [], { SPROUTD_ALLOW_HTTP: "" });
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("plain http");
+  });
+});
+
+// The website serves a byte-for-byte copy of this script (sproutboat/site, web/public/sproutd/install.sh). Its test pins the same hash.
+// Change this script and this test fails until the hash below is the new one: that is the reminder to copy the script to the site.
+test("the script's hash is the one the website's copy is pinned to", () => {
+  const SITE_COPY_SHA256 = "1650ae6c87a9f51d6e305e25dfa0afbf106a5108a6e5a08b8636111b7a3d01ca";
+  const got = createHash("sha256").update(readFileSync(script)).digest("hex");
+  expect(
+    got,
+    "scripts/install.sh changed: copy it to sproutboat/site web/public/sproutd/install.sh, put the new hash in that repo's test/sproutd-installer.test.js, and put it here",
+  ).toBe(SITE_COPY_SHA256);
 });
