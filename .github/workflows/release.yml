@@ -390,7 +390,7 @@ jobs:
   # failed is marked a pre-release by mark-failed-final instead). One repository_dispatch to the site repository (scripts/notify-site.sh);
   # the site re-reads this repository's latest release and re-checks it, so the event only says "look now". The token is a GitHub App
   # installation token for the site repository alone, made here and valid for an hour. This job has no write permission on this repository.
-  # With the App's secrets unset it skips (a fork, or before the App exists) and the site's scheduled check (every 30 minutes) picks the release up.
+  # With the App's secrets unset it skips (a fork, or before the App exists) and the site sync is run by hand (RELEASING.md, "The website follows the release").
   notify-site:
     needs: gate
     if: ${{ !contains(github.ref_name, '-rc.') }}

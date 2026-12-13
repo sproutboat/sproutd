@@ -86,7 +86,8 @@ The flow, one candidate at a time:
 - When a candidate passes, tag the final release, `v${VERSION}`, on **the same commit** as that candidate, and push it:
   `git tag "v${VERSION}" "v${VERSION}-rc.K^{commit}"`. Do not add commits between the candidate and the final.
 - The workflow builds the final release again from that commit (it is not the same files: the version is inside them) and the gate runs again on the final release's assets.
-- Only when the gate has passed on the final release's assets: move `scripts/install.sh`'s `DEFAULT_VERSION` and the docs to the new version. The website's installer is not moved by hand: after the gate passes on a final release, the `notify-site` job sends a `repository_dispatch` (`sproutd-release`) to the site repository, whose workflow copies the release's `sproutd-install.sh` and version and ships them (see "The website follows the release" below). A candidate is never announced.
+- Only when the gate has passed on the final release's assets: move `scripts/install.sh`'s `DEFAULT_VERSION` and the docs to the new version. The website's installer is not copied by hand: the site's `sproutd-release` workflow copies the release's `sproutd-install.sh` and version and ships them (see "The website follows the release" below). A candidate is never announced.
+- **Then run the site sync by hand:** `gh workflow run sproutd-release.yml -R sproutboat/site -f dry_run=false`, wait for it to finish (`gh run watch -R sproutboat/site`), and check that `https://sproutboat.com/sproutd/install.sh` has `DEFAULT_VERSION=${VERSION}` and the "Sproutboat: sproutboat-site" deploy check of the commit it pushed succeeded. Run it with `-f dry_run=true` first to see what it would change.
 
 A final release is published as the latest release when its build finishes, before its gate has run. If the gate fails on a final release, mark it a do-not-use pre-release (the last bullet below) before anyone installs it.
 
@@ -109,7 +110,7 @@ re-test must compile and serve a real app and answer requests. The gate does thi
 - Check `sproutd --version` prints `sproutd ${VERSION}`.
 - Write a Worker with a KV binding (a `wrangler.jsonc` and a fetch handler that counts visits in KV), run `sproutd serve ./app`, and
   `curl` it twice: the count goes up.
-- Only then move `scripts/install.sh`'s `DEFAULT_VERSION` and the docs to the new version (the website follows by itself, below).
+- Only then move `scripts/install.sh`'s `DEFAULT_VERSION` and the docs to the new version, and run the site sync by hand (below).
 - If the re-test fails, the release stays where it is (tags are immutable): mark it a pre-release, put "Do not use" and the
   reason at the top of its notes, so GitHub's latest stays on the last good release, and ship a fixed one as the next version.
   For a final release the `mark-failed-final` job does this by itself when the gate fails; check it ran, then fix and cut the next
@@ -119,12 +120,13 @@ re-test must compile and serve a real app and answer requests. The gate does thi
 
 `sproutboat.com/sproutd/install.sh` and the version on the /sproutd and /self-host pages come from the latest **final** release, and nobody copies them by hand.
 
+- Today the site's `sproutd-release` workflow is run **by hand** after each final release (the checklist step above). It has no schedule.
 - `notify-site` (the last job of `release.yml`) needs `gate` and skips candidates, so it runs only for a final release whose gate passed. It sends one
   `repository_dispatch` of type `sproutd-release` to `sproutboat/site` with the tag in `client_payload` (`scripts/notify-site.sh`;
   `NOTIFY_DRY_RUN=1 scripts/notify-site.sh vVERSION` prints the request without sending).
 - The credential is a GitHub App installed on the site repository only: the repository secrets `SITE_DISPATCH_APP_ID` and `SITE_DISPATCH_APP_PRIVATE_KEY`.
   `actions/create-github-app-token` turns them into a one-hour token for that repository, with Contents write (what the dispatch API asks for).
-  With the secrets unset the job skips, and the site's own scheduled check (every 30 minutes) finds the release anyway.
+  With the secrets unset the job skips (the state today), and the by-hand run above does the work.
 - The event is only a hint: the site reads the latest release from this repository's API itself, and checks the tag, the checksums file, the
   installer's hash and that the release's gate job passed, before it changes anything.
 
