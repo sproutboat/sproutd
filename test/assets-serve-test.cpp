@@ -174,6 +174,22 @@ int main() {
     c.first_all = true;
     check(run(c, "GET", "/about") == "worker", "true");
   }
+  // run_worker_first ["/"] (cloudflare/templates email-routing-template): a one-character pattern is the root path alone; the rest is still the files'.
+  {
+    Conf c = conf();
+    c.first = {"/"};
+    Conf back;
+    std::string err;
+    check(decode(encode(c), back, err) && back.first == c.first, "the token for first=/ round-trips", err + encode(c));
+    check(decode("dir=/x,first=/", back, err) && back.first.size() == 1 && back.first[0] == "/", "a one-character pattern / is accepted", err);
+    check(decode("dir=/x,first=!/", back, err) && back.first.size() == 1 && back.first[0] == "!/", "!/ is accepted", err);
+    check(!decode("dir=/x,first=!", back, err) && !decode("dir=/x,first=", back, err) && !decode("dir=/x,first=a", back, err), "a lone !, an empty pattern and one without a leading / are still refused", err);
+    check(run(c, "GET", "/") == "worker" && run(c, "GET", "/about") == "file:about.html:200" && run(c, "GET", "/blog/") == "file:blog/index.html:200" && run(c, "GET", "/style.css") == "file:style.css:200", "['/']: the worker for the root path only, the files for the rest");
+    c.first = {"/", "!/"};
+    check(run(c, "GET", "/") == "file:index.html:200", "['/', '!/']: the negation takes the root back");
+    c.first = {"!/"};
+    check(!worker_first(c, "/") && !worker_first(c, "/about"), "['!/'] alone sends nothing to the worker");
+  }
   // The file, opened safely.
   {
     char tmpl[] = "/tmp/assets-serve-test-XXXXXX";

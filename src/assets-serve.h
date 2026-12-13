@@ -112,7 +112,7 @@ inline bool decode(const std::string& token, Conf& out, std::string& err) {
     else if (key == "worker") { if (value != "0" && value != "1") { err = "worker is 0 or 1"; return false; } out.worker = value == "1"; }
     else if (key == "first") {
       if (value == "all") out.first_all = true;
-      else if (value.size() >= 2 && (value[0] == '/' || (value[0] == '!' && value[1] == '/'))) out.first.push_back(value);
+      else if (!value.empty() && (value[0] == '/' || (value.size() >= 2 && value[0] == '!' && value[1] == '/'))) out.first.push_back(value);  // "/" alone is a pattern: the root path
       else { err = "first is all or a pattern that starts with / or !/"; return false; }
     } else { err = "unknown key " + key; return false; }
   }

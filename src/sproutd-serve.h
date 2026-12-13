@@ -1058,7 +1058,7 @@ static std::string fields_help() {
   list("  served from the file (read at serve time; binding names are checked against build.json):", 'S');
   list("  taken by the build (the compiled module carries them; serve has nothing to do):", 'B');
   list("  meaningless when self-hosted (accepted quietly):", 'H');
-  list("  declared, with no engine here (accepted, said once at start with --verbose; the binding is undefined in the app):", 'U');
+  list("  no engine here (the build refuses them; serve takes only an app already compiled that names one, and says so at start with --verbose):", 'U');
   out += "  partly served: need --experimental, and an app that uses one without the flag is refused:\n";
   for (const auto& r : sproutd::field_table()) if (r.kind == 'P') out += std::string("    ") + r.name + ": " + r.caveat + "\n";
   for (const auto& r : sproutd::field_table()) if (r.kind == 'S' && r.caveat[0]) out += std::string("  note: ") + r.name + ": " + r.caveat + "\n";

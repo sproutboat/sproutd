@@ -733,6 +733,12 @@ try {
     writeFileSync(join(root, "api", "public", "about.html"), "<h1>api about</h1>");
     writeFileSync(join(root, "api", "public", "style.css"), "api css");
     check("run_worker_first ['/*', '!/about']: the worker for everything but /about", await until("api", async () => text(await raw(p, "GET /style.css", {}, "api.localhost")) === "api v1", 15000) && text(await raw(p, "GET /about", {}, "api.localhost")) === "<h1>api about</h1>");
+    // run_worker_first ["/"] (cloudflare/templates email-routing-template, #68): the worker for the root path only.
+    app(root, "rootfirst", "rootfirst v1", `{"name": "rootfirst", "main": "x.js", "assets": {"directory": "public", "run_worker_first": ["/"]}}`);
+    mkdirSync(join(root, "rootfirst", "public"), { recursive: true });
+    writeFileSync(join(root, "rootfirst", "public", "index.html"), "<h1>root file</h1>");
+    writeFileSync(join(root, "rootfirst", "public", "about.html"), "<h1>root about</h1>");
+    check("run_worker_first ['/']: the worker for / only, the files for the other paths", await until("rootfirst", async () => text(await raw(p, "GET /", {}, "rootfirst.localhost")) === "rootfirst v1", 15000) && text(await raw(p, "GET /about", {}, "rootfirst.localhost")) === "<h1>root about</h1>" && text(await raw(p, "GET /index.html", {}, "rootfirst.localhost")) !== "rootfirst v1", a.stderr().slice(-300));
     // An app with no worker: every miss is the frontend's.
     app(root, "files", "unused", `{"name": "files", "assets": {"directory": "dist", "not_found_handling": "single-page-application"}}`);
     mkdirSync(join(root, "files", "dist"), { recursive: true });
