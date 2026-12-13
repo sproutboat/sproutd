@@ -385,3 +385,78 @@ The isolation report reads `shared-uid missing=uid-per-app,landlock-abi-4,seccom
 **The operator API.** `STATE/admin.sock` (0600 in the 0700 state directory, the path in `STATE/admin.path`; a long state path gets a short private directory under `/tmp`) speaks HTTP, one request per connection, and needs `Authorization: Bearer TOKEN`. The token is 32 random bytes in hex, made on the first start into `STATE/admin.token` (0600, never printed, kept across restarts; delete the file to rotate it: the next start makes a new one) and a peer of another uid is refused. Routes: `GET /status` (pid, daemon pid, uptime, listen address, isolation, app counts), `GET /apps` (each app's id, state, pid, version and hosts), `GET /logs/ID?lines=N` (the last N lines, a JSON array, N up to 1000), `GET /tail/ID[,ID...]` or `/tail/*` (JSON lines until the client closes) and `POST /reload` (rescan the targets now and deploy what changed, without waiting for two equal scans). `curl --unix-socket STATE/admin.sock -H "Authorization: Bearer $(cat STATE/admin.token)" http://sproutd/status` does it from a shell; the commands `sproutd status|health|list|isolation|logs|tail|reload` do the same with the token file, and `sproutd token` prints the file's path. The daemon's own admin socket (`STATE/daemon.sock`, the line protocol above) is internal: only `sproutd serve` talks to it.
 
 **Checks.** `test/sproutd-wrangler-test.cpp` (the file reader and the field table, any machine), `bun test/sproutd-serve-smoke.ts NATIVE_HOST_DIR` (a stand-in runtime, no root: routing, localhost by default and `--listen`, the report and the pin, the rlimits a worker has, a runaway allocation, the CPU budget, sleeping apps, 20 hot deploys under load with no failed request, a folder and a symlink swap, an app added and removed, the operator API and its token, vars, `.dev.vars`, `secrets.env` and `build.json`, `-h`, unknown fields, `--experimental`, `-s`/`--data-dir`, the default state directory, `/ready` and the polite stop, static assets with hostile paths), `test/assets-serve-test.cpp` (the path rules, any machine), and by hand `bun test/sproutd-serve-apps.ts NATIVE_HOST_DIR MODULES_DIR` (real compiled apps behind hostnames with `curl --resolve`, deploys under load, and 100 or 1,000 sleeping apps' memory) and `bun test/sproutd-serve-bindings-e2e.ts NATIVE_HOST_DIR DIST` (the app in `test/e2e/serve-bindings`, built by `sproutboat build --target sproutd`: vars, a secret, KV, D1, R2, a Durable Object and a cron answer, state survives a restart of serve, a var and a secret changed in the files are live without a new module, and the token).
+
+## 7. As a service on one server: `install.sh --service`
+
+On a Linux server, the installer can also set sproutd up as a systemd **user** service, run by the same user that owns the apps. Nothing in it needs root: the installer never uses sudo, and a deploy tool that copies files to the server needs no sudo either. It is open mode ([section 6](#6-open-mode-sproutd-serve-as-a-normal-user)): the apps run as that user with no sandbox but their limits.
+
+```
+curl -fsSL https://sproutboat.com/sproutd/install.sh | sh -s -- --service
+```
+
+It needs a Linux x86-64 server with glibc and systemd as PID 1, run as a normal user (not root) in a login that has a systemd user manager. An ssh login has one; `su` and `sudo -u` do not start one. On a machine with no systemd, on ARM, or as root it stops before anything is downloaded and says why. There is no ARM release yet.
+
+**What it does.** The usual install under `PREFIX` (default `~/.local`), serve-only (no Bun, no compiler; `--with-bun` adds them), then:
+
+- makes `PREFIX/share/sproutd/apps` (the folder `sproutd serve` watches, one folder for each app) and `PREFIX/share/sproutd/state` (0700: the apps' data, the operator socket and its token);
+- writes `~/.config/systemd/user/sproutd.service`, enables it and starts it;
+- waits until `/ready` answers on the listen address, and prints the paths and the commands below.
+
+The unit (with `%PREFIX%` the absolute prefix, as the installer writes it):
+
+```
+[Unit]
+Description=sproutd, the Workers-compatible runtime
+Documentation=https://sproutboat.com/docs/get-started/sproutd
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=%PREFIX%/share/sproutd/current/daemon/bin/sproutd serve %PREFIX%/share/sproutd/apps --state %PREFIX%/share/sproutd/state --listen 127.0.0.1:8787
+Restart=on-failure
+RestartSec=2
+KillMode=mixed
+TimeoutStopSec=20
+SyslogIdentifier=sproutd
+
+[Install]
+WantedBy=default.target
+```
+
+- It listens on `127.0.0.1:8787`. `--listen [HOST:]PORT` changes it (`--listen 0.0.0.0:8080` for every interface). There is no TLS: put a proxy in front of anything that is not on the machine. A re-run without `--listen` keeps the address the installed unit has.
+- `ExecStart` goes through `current`, so an upgrade is a new `current` and a restart.
+- `KillMode=mixed` sends SIGTERM to the daemon alone. It answers `/ready` 503 for 5 s, drains for at most 10 s ([section 6](#6-open-mode-sproutd-serve-as-a-normal-user), "Readiness and stopping") and exits; `TimeoutStopSec=20` covers both with room. A stop takes about 5 s when no request is in flight.
+- The output goes to the user's journal: `journalctl --user -u sproutd -f`. `sproutd logs ID` and `sproutd tail ID` work as before.
+
+**Linger.** A user service stops when its user's last login ends and does not start at boot, unless linger is on for that user. The installer checks it, tries `loginctl enable-linger` as the user (many systems allow that), and if that is refused it prints the one line that needs sudo and does not run it:
+
+```
+sudo loginctl enable-linger $USER
+```
+
+Until that has been run the service runs only while the user is logged in. With linger on, the user manager starts at boot, before any login, and starts the service.
+
+**Running it again.** The installer is safe to repeat:
+
+- the same version, nothing changed: nothing is downloaded, nothing on disk is replaced and the service is not restarted;
+- a newer version, or a changed unit or `--listen`: the new version is installed beside the old ones, `current` moves and the service restarts;
+- a stopped service is started;
+- the apps folder and the state are never touched, and the old version folders stay (delete the ones you do not need under `PREFIX/share/sproutd`).
+
+An upgrade is a restart, not the no-drop swap an app deploy gets: requests in flight finish during the drain, and a request that arrives between the stop and the start fails. Durable Object storage is kept; in-memory state and open WebSockets are not.
+
+**Day to day:**
+
+```
+systemctl --user status sproutd
+systemctl --user restart sproutd
+journalctl --user -u sproutd -f
+sproutd status --state ~/.local/share/sproutd/state
+sproutd list   --state ~/.local/share/sproutd/state
+```
+
+The small commands (`status`, `list`, `reload`, `logs`, ...) look for the state directory in `./.wrangler/state/sproutd` unless `--state DIR` or `SPROUTD_STATE` says otherwise, so name the service's one.
+
+**Removing it.** `install.sh --uninstall-service` stops the service, disables it and deletes the unit file. The install, the apps and the state stay, so `--service` again brings the same server back. To remove the files too, delete `PREFIX/share/sproutd` and `PREFIX/bin/sproutd`.
+
+**Checks.** `bun test test/install-script.test.ts` runs the installer against a fake release and a fake systemd (refusals, the unit text, linger, a second run, an upgrade, a tampered download, the uninstall). `test/install-service-vm.sh` runs the real thing on a throwaway Linux machine with systemd and sudo: `basic` (install, re-run, upgrade, `--listen`, a stop that drains, uninstall), `logout` (linger on and off, with real ssh logins), and `before-reboot` / `after-reboot`.

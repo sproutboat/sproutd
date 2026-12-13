@@ -124,7 +124,7 @@ jobs:
       # (the version rule and the plan). The gate itself runs only on a tag, against the published assets.
       - name: The release gate script
         run: |
-          if command -v shellcheck >/dev/null; then shellcheck -s bash --severity=warning test/release-gate.sh; else echo "::warning::shellcheck is not on this runner"; fi
+          if command -v shellcheck >/dev/null; then shellcheck -s bash --severity=warning test/release-gate.sh test/install-service-vm.sh; else echo "::warning::shellcheck is not on this runner"; fi
           bash -n test/release-gate.sh
           GATE_DRY_RUN=1 bash test/release-gate.sh 2026.12.10-rc.1
           for v in 2026.12.10-rc.0 2026.12.10-rc.01 2026.12.10-rc 2026.12.10-RC.1 2026.12.10-rc.1.2 2026.12.10-beta.1; do

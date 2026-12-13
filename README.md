@@ -45,6 +45,21 @@ curl http://hello.localhost:8787/
 A later start with unchanged source compiles nothing. `--use-system-bun` compiles with the
 `bun` on your `PATH` instead (1.4.5 or later).
 
+To run sproutd as a service on a server, add `--service`:
+
+```
+curl -fsSL https://sproutboat.com/sproutd/install.sh | sh -s -- --service
+```
+
+It installs serve-only (`--with-bun` adds the compiler) and a systemd **user** unit, `sproutd.service`, that runs
+`sproutd serve ~/.local/share/sproutd/apps --state ~/.local/share/sproutd/state` on `127.0.0.1:8787` (`--listen [HOST:]PORT`
+changes that), with its logs in `journalctl --user -u sproutd`. It needs systemd and a normal user, never uses sudo, and stops
+with a message on ARM (there is no ARM release yet) or without systemd. The service stops at logout and does not start at
+boot until linger is on; the installer turns it on when it may and otherwise prints the one line to run:
+`sudo loginctl enable-linger $USER`. Run the same command again to upgrade (the apps and the state stay; the service restarts
+when something changed), and `--uninstall-service` removes the unit and keeps everything else. See
+[docs/operations.md](docs/operations.md), section 7.
+
 To install by hand instead, take `sproutd-VERSION-linux-x64.tar.gz`, the kit
 `sproutd-kit-VERSION.tar.gz` and their `.sha256` files from the
 [releases page](https://github.com/sproutboat/sproutd/releases), then check and unpack them:
