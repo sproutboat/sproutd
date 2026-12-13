@@ -24,7 +24,8 @@ function run(env: Record<string, string>, args: string[] = [], arch = "x86_64", 
   }
   const p = Bun.spawnSync(["/bin/sh", script, ...args], {
     // PATH_EXTRA (a test's own tools dir) replaces the system PATH, so a tool can be left out.
-    env: { HOME: join(dir, "home"), TMPDIR: dir, ...env, PATH: `${shim}:${env.PATH_EXTRA ?? process.env.PATH}` },
+    // https_proxy points at a closed port, so a test that reaches the real GitHub by mistake fails at once instead of using the network.
+    env: { HOME: join(dir, "home"), TMPDIR: dir, https_proxy: "http://127.0.0.1:9", ...env, PATH: `${shim}:${env.PATH_EXTRA ?? process.env.PATH}` },
     stderr: "pipe",
     stdout: "pipe",
   });
@@ -101,7 +102,7 @@ test("accepts a later release of the same day (YYYY.MM.DD.N) and goes on to the 
 
 test("--no-bun is an option (serve-only), and a plain http Bun mirror is refused like the release one", () => {
   expect(run({}, ["--no-bun", "--help"]).code).toBe(0);
-  const r = run({ SPROUTD_BUN_DOWNLOAD_BASE: "http://127.0.0.1:1/bun" });
+  const r = run({ SPROUTD_VERSION: "2026.12.10", SPROUTD_BUN_DOWNLOAD_BASE: "http://127.0.0.1:1/bun" });
   expect(r.code).toBe(1);
   expect(r.err).toContain("https only");
 });
