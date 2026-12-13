@@ -2499,7 +2499,7 @@ struct App:Peer {
   // A loaded replacement waiting for the old worker's in-flight requests to finish.
   struct Next {pid_t pid=-1;int socket=-1;AppSpec spec;std::function<void(const std::string&)> done;double since=now(CLOCK_MONOTONIC);uint32_t features=spawn_features;DeployKind kind=DEPLOY_PLAIN;} next;
   void drop_next(const char* why){if(next.pid<0)return;Next n=std::move(next);next=Next{};close(n.socket);retire_async(n.pid);if(n.done)n.done(why);}
-  void swap_to_next(){Next n=std::move(next);next=Next{};adopt(n.pid,n.socket,n.features);const AppSpec before=spec;spec=n.spec;state_dirty=true;if(n.kind==DEPLOY_WATCHED)watch_begin(before);else watch=Watch{};if(n.done)n.done("ok replaced "+spec.id);}
+  void swap_to_next(){Next n=std::move(next);next=Next{};adopt(n.pid,n.socket,n.features);const AppSpec before=spec;spec=n.spec;state_dirty=true;if(n.kind==DEPLOY_WATCHED)watch_begin(before);else{watch=Watch{};if(n.kind!=DEPLOY_ROLLBACK)rolled=Rolled{};}if(n.done)n.done("ok replaced "+spec.id);}
   // Design 023, probation and automatic rollback. For the first requests after a deploy the daemon counts the ones that failed: a worker
   // failure (crash, wall, CPU, memory, a failed start), a 5xx the app answered (an uncaught exception is one), and a refusal while the
   // worker restarts. It trips on 3 failures among the first 5 requests, or on more than half of the first 20, inside WATCH_SECONDS. A trip
@@ -2510,6 +2510,9 @@ struct App:Peer {
   static constexpr double WATCH_SECONDS=60;
   static constexpr unsigned WATCH_EARLY=5,WATCH_EARLY_FAILS=3,WATCH_FIRST=20;
   struct Watch {bool on=false;double began=0;unsigned seen=0,failed=0;} watch;
+  // The last probation rollback of this app: the version the daemon rolled back, when (epoch ms) and why. Kept in memory until a deploy of another version
+  // replaces it, and reported by the admin verb `deploy-status` (sproutd serve shows it on GET /apps and does not send that build again).
+  struct Rolled {std::string version,why;long long at=0;} rolled;
   bool rollback_due=false;std::string rollback_why;unsigned rollback_tries=0;
   void watch_begin(const AppSpec& before);
   void watch_unit(bool failure){
@@ -3502,7 +3505,7 @@ static const Version* rollback_target(const App* app,const std::vector<Version>&
 // ran with the old secrets, and counting the new secrets' first requests against the code (or rolling the code back for a secret set wrong) would blame the wrong
 // change; the one who changed the secrets has the right-secrets deploy as the fix, and a failing secrets-only version stays up (see above).
 void App::watch_begin(const AppSpec& before){
-  watch=Watch{};rollback_due=false;rollback_tries=0;
+  watch=Watch{};rolled=Rolled{};rollback_due=false;rollback_tries=0;
   if(spec.version.empty())return;
   if(!before.version.empty() && before.version==spec.version && before.secrets!=spec.secrets)return;
   const auto list=read_versions(spec.id);
@@ -3523,6 +3526,7 @@ void App::auto_rollback(){
   const std::string bad=spec.version,id=spec.id;
   for(auto& v:list)if(v.id==bad && v.secrets==spec.secrets)v.bad=(long long)epoch_ms();
   write_versions(id,list);
+  rolled=Rolled{bad,why,(long long)epoch_ms()};
   AppSpec back=spec;back.module=version_module(id,target->id);back.source=back.module;back.version=target->id;back.secrets=target->secrets;back.copies=0;  // design 048
   app_log(spec.state,"deploy: version "+bad+" failed its probation ("+why+"); rolling back to version "+target->id+". It is marked rolled back and is not applied again");
   fprintf(stderr,"auto-rollback: %s: version %s -> %s (%s)\n",id.c_str(),bad.c_str(),target->id.c_str(),why.c_str());
@@ -3535,7 +3539,7 @@ void App::auto_rollback(){
   },DEPLOY_ROLLBACK);
   if(!refused.empty())app_log(spec.state,"deploy: rollback of version "+bad+": "+refused);
 }
-static void adopt_app(App* app,pid_t pid,int socket,const AppSpec& spec,DeployKind kind){app->adopt(pid,socket);const AppSpec before=app->spec;app->spec=spec;state_dirty=true;if(kind==DEPLOY_WATCHED)app->watch_begin(before);else app->watch=App::Watch{};app->pump();}
+static void adopt_app(App* app,pid_t pid,int socket,const AppSpec& spec,DeployKind kind){app->adopt(pid,socket);const AppSpec before=app->spec;app->spec=spec;state_dirty=true;if(kind==DEPLOY_WATCHED)app->watch_begin(before);else{app->watch=App::Watch{};if(kind!=DEPLOY_ROLLBACK)app->rolled=App::Rolled{};}app->pump();}
 // A new app's slot is reserved when its deploy starts, so its index (cgroup name, uid)
 // is fixed before its first worker exists; a failed deploy leaves the slot unused.
 static long reserve_app(){auto app=std::make_unique<App>();app->index=(long)apps.size();app->dead=app->removed=true;apps.push_back(std::move(app));return apps.back()->index;}
@@ -3724,6 +3728,8 @@ static std::string describe_apps(){
 //   services ID [BINDING=APP,... | -]  the service bindings of ID (callee app ids on this host)
 //   triggers ID                  {"crons":[...],"due":MS or null,"known":BOOL} (B22)
 //   logs ID [LINES]              the log's last lines as a JSON array (B21)
+//   deploy-status                [{"id","probation":BOOL,"rolledBackVersion","rolledBackAt":MS,"rolledBackReason"}] per app: the version on probation, and the
+//                                daemon's last probation rollback (null fields when none; a deploy of another version clears it)
 //   tail ID... | tail *          "ok tailing N", then JSON event lines until the client
 //                                closes (keep the write side open): log, request, exception
 // Paths must be absolute. Workers cannot reach this socket: seccomp denies AF_UNIX and
@@ -3968,6 +3974,17 @@ struct AdminConn:Peer {
       const std::string refused=start_canary(app,w[2],percent,true,[this](const std::string& line){pending--;reply(line);run();AdminConn::collect();});
       if(refused.empty())pending++;else reply(refused);
       return;
+    }
+    if(w[0]=="deploy-status" && w.size()==1){
+      // sproutd serve: where each app stands after a deploy. `probation` is true while the daemon still judges the version that serves (its first requests); `rolledBack*` is the
+      // last probation rollback (see App::Rolled), null when there is none or a deploy of another version has replaced it.
+      std::string out="ok [";bool first=true;
+      for(auto& app:apps){
+        if(app->removed || app->primary)continue;
+        if(!first)out+=",";first=false;
+        out+="{\"id\":"+json_string(app->spec.id)+",\"probation\":"+(app->watch.on?"true":"false")+",\"rolledBackVersion\":"+(app->rolled.at?json_string(app->rolled.version):std::string("null"))+",\"rolledBackAt\":"+(app->rolled.at?std::to_string(app->rolled.at):std::string("null"))+",\"rolledBackReason\":"+(app->rolled.at?json_string(app->rolled.why):std::string("null"))+"}";
+      }
+      reply(out+"]");return;
     }
     if(w[0]=="versions" && w.size()==2){
       // P3: the stored versions, newest first.

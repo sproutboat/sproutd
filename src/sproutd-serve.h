@@ -3,7 +3,7 @@
 //
 //   sproutd serve TARGET... [--listen [HOST:]PORT | -s http=[HOST|*]:PORT] [--state DIR | --data-dir DIR] [--runtime DIR] [--reap-ms N] [--memory-mb N]
 //                           [--cpu-ms N] [--wall-ms N] [--rescan-ms N] [--remove-grace-ms N] [--shutdown-delay-ms N] [--experimental] [-w] [-h]
-//   sproutd status | health | list [--verbose | --json] | isolation | logs ID [LINES] | tail ID... | reload | token [--state DIR]
+//   sproutd status | health | list [--verbose | --json] | isolation | logs ID [LINES] | tail ID... | reload [ID] | token [--state DIR]
 //
 // TARGET is a wrangler.json, wrangler.jsonc or wrangler.toml (one app; a TOML file is read through the JSON copy the build writes beside the module), a directory holding one (one app), or a directory of such directories (an apps folder, watched). An app is
 // compiled ahead of time: its directory holds `module.so` (or `.sproutboat/build/sproutd/module.so`) and the wrangler file, which `sproutboat build` writes
@@ -146,6 +146,7 @@ static bool ok_reply(const std::string& reply) { return !reply.compare(0, 2, "ok
 
 struct Desired {
   std::string id, dir, module, wrangler;
+  std::string release;  // the release directory's name when the app is served from `current/` (empty for the flat layout)
   std::vector<std::string> routes, services, notes;
   std::string assets;  // the daemon's config token for the app's static assets (assetsrv::encode), empty for none
   // The app's environment (wrangler vars, .dev.vars, secrets.env, merged: the daemon's secrets file as text; empty for none).
@@ -173,13 +174,26 @@ static std::string stamp_of(const std::string& path) {
   return std::to_string((long long)st.st_size) + "." + std::to_string((long long)st.st_mtim.tv_sec) + "." + std::to_string((long long)st.st_mtim.tv_nsec) + "." + std::to_string((unsigned long long)st.st_ino);
 }
 
+// The directory an app's files are read from. An app folder that holds a `current` symbolic link to a directory is served from that release (apps/NAME/current ->
+// releases/TS/): the module, the wrangler file, build.json and the assets come from the release, while `secrets.env` and `.dev.vars` stay in the app folder, so a code
+// deploy never drops the secrets. Without such a link the folder itself is the app (the flat layout). `current` must be a symbolic link: a real directory of that name is
+// an app of its own in an apps folder, and a switch of the link is one atomic rename. A link to a directory with no module in it is not a release (it may be an assets directory).
+static bool is_release_link(const std::string& dir) {
+  struct stat st;
+  // The link must lead to a release, a directory that holds a module: an app whose `current` is a link to its assets directory (wrangler `assets.directory`) is a flat app.
+  return !lstat((dir + "/current").c_str(), &st) && S_ISLNK(st.st_mode) && (is_file(dir + "/current/module.so") || is_file(dir + "/current/.sproutboat/build/sproutd/module.so"));
+}
+static std::string release_dir(const std::string& dir) { return is_release_link(dir) ? dir + "/current" : dir; }
+
 static std::string find_wrangler(const std::string& dir) {
   // Wrangler's order: the first of these wins and the rest are not read (Wrangler's findWranglerConfig).
-  for (const char* n : {"wrangler.json", "wrangler.jsonc", "wrangler.toml"}) if (is_file(dir + "/" + n)) return dir + "/" + n;
+  const std::string base = release_dir(dir);
+  for (const char* n : {"wrangler.json", "wrangler.jsonc", "wrangler.toml"}) if (is_file(base + "/" + n)) return base + "/" + n;
   return "";
 }
 static std::string find_module(const std::string& dir) {
-  for (const char* n : {"module.so", ".sproutboat/build/sproutd/module.so"}) if (is_file(dir + "/" + n)) return dir + "/" + n;
+  const std::string base = release_dir(dir);
+  for (const char* n : {"module.so", ".sproutboat/build/sproutd/module.so"}) if (is_file(base + "/" + n)) return base + "/" + n;
   return "";
 }
 
@@ -255,7 +269,8 @@ static bool read_app(const std::string& dir, const std::string& wrangler_overrid
   } else {
     d.notes.push_back("no build.json beside the module: vars and bindings are whatever the module was built with (`sproutboat build` writes one)");
   }
-  d.stamp = stamp_of(d.module) + "|" + stamp_of(read_from) + "|" + stamp_of(dev_path) + "|" + stamp_of(secrets_path) + "|" + stamp_of(info_path);
+  d.release = is_release_link(dir) ? basename_of(absolute(dir + "/current")) : "";
+  d.stamp = d.release + "|" + stamp_of(d.module) + "|" + stamp_of(read_from) + "|" + stamp_of(dev_path) + "|" + stamp_of(secrets_path) + "|" + stamp_of(info_path);
   return true;
 }
 
@@ -264,6 +279,7 @@ struct Scan {
   std::vector<std::string> problems, watch_dirs;
   std::set<std::string> building;
   std::set<std::string> held;  // directories whose files cannot be served as written right now (a bad wrangler file, a malformed secrets.env)
+  std::map<std::string, std::string> why_held;  // held directory -> what is wrong (`POST /reload/ID` answers with it)
 };
 
 // Every target, now.
@@ -275,14 +291,17 @@ static Scan scan(const Options& o) {
   };
   auto one = [&](const std::string& dir, const std::string& wrangler) {
     s.watch_dirs.push_back(dir);
-    if (!find_module(dir).empty()) s.watch_dirs.push_back(dirname_of(find_module(dir)));
-    else if (is_dir(dir + "/.sproutboat/build/sproutd")) s.watch_dirs.push_back(dir + "/.sproutboat/build/sproutd");
+    // A release (`current/`) is not watched: it is complete before the link is switched, and the switch is a rename in the app folder, which is watched.
+    if (!is_release_link(dir)) {
+      if (!find_module(dir).empty()) s.watch_dirs.push_back(dirname_of(find_module(dir)));
+      else if (is_dir(dir + "/.sproutboat/build/sproutd")) s.watch_dirs.push_back(dir + "/.sproutboat/build/sproutd");
+    }
     Desired d;
     std::string problem;
     bool building = false;
     if (read_app(dir, wrangler, o.experimental, d, problem, building)) add(std::move(d), dir);
     else if (building) s.building.insert(dir);
-    else { s.problems.push_back(problem); s.held.insert(dir); }
+    else { s.problems.push_back(problem); s.held.insert(dir); s.why_held[dir] = problem; }
   };
   for (const std::string& t : o.targets) {
     if (is_file(t)) one(dirname_of(t), t);  // a wrangler file: one app, its directory
@@ -319,6 +338,8 @@ static Scan scan(const Options& o) {
 struct Deployed {
   std::string sha, secrets_sha, hosts, limits, services, assets;
   std::string copy, secrets_copy;  // the staged files' names (in mods/) the daemon was last given
+  // What the daemon was given before the last deploy: the version it goes back to when it rolls the last one back (probation).
+  std::string prev_sha, prev_secrets_sha, prev_copy, prev_secrets_copy;
 };
 
 struct Serve {
@@ -335,6 +356,16 @@ struct Serve {
   std::map<std::string, int> watches;                // directory -> watch descriptor
   std::set<std::string> reported;                    // problems already said
   bool watching = true, inotify_failed = false;
+  // What the last reconcile did to each app it looked at (the row POST /reload answers with).
+  //   result: "deployed" (a module, its environment or its settings were applied), "unchanged", "refused" (the daemon or the files refused it; the previous version serves),
+  //   "rolled_back" (the daemon rolled this build back during probation and it is not sent again until the folder changes).
+  struct Outcome { std::string result = "unchanged", reason, version; };
+  std::map<std::string, Outcome> outcome;
+  // A build the daemon rolled back during its probation: KEY (module sha : secrets sha) is what the folder held then. While the folder holds that same key the build is not
+  // deployed again (a deploy of it would clear the daemon's rolled-back mark and put the bad build back, once a scan).
+  struct RolledBack { std::string key, version, reason; long long at = 0; };
+  std::map<std::string, RolledBack> rolled_back;
+  std::map<std::string, std::string> failed_why;     // app -> why the build in `failed` was refused
 
   // The staged copies of an app's files, kept while its files' stamp does not change: a module is read and hashed when it changes, not every scan.
   struct Staged { std::string stamp, sha, copy, secrets_sha, secrets_copy; };
@@ -489,15 +520,38 @@ struct Serve {
     return n.size() == 19 && !n.compare(16, 3, ".so") ? n.substr(0, 16) : "";
   }
 
-  // One pass. `first`: the daemon has just started from this folder, and `applied` holds what its config said.
-  void reconcile(bool first) {
+  // The daemon's account of each app after a deploy (the admin verb `deploy-status`): whether the version that serves is still on probation, and its last probation rollback.
+  struct DeployStatus { bool probation = false, rolled = false; std::string version, reason; long long at = 0; };
+  bool read_deploy_status(std::map<std::string, DeployStatus>& out) {
+    std::string r;
+    if (!admin_call(admin, "deploy-status", r) || !ok_reply(r) || r.size() < 4) return false;
+    sproutd::Json j;
+    std::string why;
+    if (!sproutd::parse_jsonc(r.substr(3), j, why) || j.type != sproutd::Json::Arr) return false;
+    for (const auto& e : j.a) {
+      const sproutd::Json *id = e.get("id"), *probation = e.get("probation"), *version = e.get("rolledBackVersion"), *at = e.get("rolledBackAt"), *reason = e.get("rolledBackReason");
+      if (!id || id->type != sproutd::Json::Str) continue;
+      DeployStatus d;
+      d.probation = probation && probation->type == sproutd::Json::Bool && probation->b;
+      d.rolled = at && at->type == sproutd::Json::Num;
+      if (d.rolled) { d.at = (long long)at->n; if (version && version->type == sproutd::Json::Str) d.version = version->s; if (reason && reason->type == sproutd::Json::Str) d.reason = reason->s; }
+      out[id->s] = d;
+    }
+    return true;
+  }
+
+  // One pass. `first`: the daemon has just started from this folder, and `applied` holds what its config said. `only`: look at that app alone (POST /reload/ID): the others
+  // are not deployed, and nothing is removed.
+  void reconcile(bool first, const std::string& only = "") {
     Scan s = scan(o);
     report(s);
     watch(s);
+    outcome.clear();
     std::map<std::string, Live> live;
     if (!read_list(live)) { say("the daemon did not answer `list`"); return; }
     const double now = mono();
     for (const auto& [id, d] : s.apps) {
+      if (!only.empty() && id != only) continue;
       missing_since.erase(id);
       app_dir[id] = d.dir;
       // A file still being written: wait until it is the same at two scans.
@@ -507,12 +561,41 @@ struct Serve {
       const bool in_config = first && applied.count(id);
       if (!in_config && !trust_stamps && seen != d.stamp) { dirty_again = true; continue; }
       Staged st;
-      if (!staged(d, st)) continue;
+      if (!staged(d, st)) { outcome[id] = {"refused", "cannot read " + d.module, ""}; continue; }
       const std::string &sha = st.sha, &copy = st.copy, &secrets_sha = st.secrets_sha, &secrets_copy = st.secrets_copy;
       const std::string version = sha.substr(0, 16);
       const std::string key = sha + ":" + secrets_sha;
       Deployed& dep = applied[id];
+      // The daemon serves another version than the one this process last gave it, and it says it rolled that one back during probation: remember the build, so that
+      // the folder (which still holds it) is not deployed again. The daemon's mark is cleared by a deploy of the same module, which is what the next lines would send.
+      if (have != live.end() && !dep.sha.empty() && vid_of(have->second.module) != dep.sha.substr(0, 16)) {
+        std::map<std::string, DeployStatus> status;
+        auto it = read_deploy_status(status) ? status.find(id) : status.end();
+        if (it != status.end() && it->second.rolled && it->second.version == dep.sha.substr(0, 16)) {
+          RolledBack rb;
+          rb.key = dep.sha + ":" + dep.secrets_sha;
+          rb.version = it->second.version;
+          rb.reason = it->second.reason;
+          rb.at = it->second.at;
+          rolled_back[id] = rb;
+          say("rolled back " + id + " " + rb.version + " (the daemon's probation: " + rb.reason + "); not deployed again until the folder changes");
+          // What the daemon went back to is what this process gave it before (when the live module says so); otherwise it is not known.
+          if (!dep.prev_sha.empty() && vid_of(have->second.module) == dep.prev_sha.substr(0, 16)) { dep.sha = dep.prev_sha; dep.secrets_sha = dep.prev_secrets_sha; dep.copy = dep.prev_copy; dep.secrets_copy = dep.prev_secrets_copy; }
+          else { dep.sha.clear(); dep.secrets_sha.clear(); }
+          dep.prev_sha.clear();
+        }
+      }
+      auto rb = rolled_back.find(id);
+      if (rb != rolled_back.end() && rb->second.key != key) { rolled_back.erase(rb); rb = rolled_back.end(); }  // the folder changed: judged afresh
       const bool loaded = have != live.end() && vid_of(have->second.module) == version && dep.sha == sha && dep.secrets_sha == secrets_sha;
+      Outcome out;
+      out.version = have != live.end() ? vid_of(have->second.module) : "";
+      if (!loaded && rb != rolled_back.end()) {
+        out = {"rolled_back", rb->second.reason, out.version};
+        outcome[id] = out;
+        continue;
+      }
+      if (!loaded && failed[id] == key) { out = {"refused", failed_why[id], out.version}; }
       if (!loaded && failed[id] != key) {
         std::string line = "deploy " + id + " " + copy + (secrets_copy.empty() ? "" : " " + secrets_copy);
         const std::string r = admin_line(line);
@@ -524,51 +607,62 @@ struct Serve {
           if (!secrets_copy.empty()) keep.insert(basename_of(secrets_copy));
           if (!dep.secrets_copy.empty()) keep.insert(dep.secrets_copy);
           if (have != live.end()) keep.insert(basename_of(have->second.module));
+          if (!dep.sha.empty() && dep.sha != sha) { dep.prev_sha = dep.sha; dep.prev_secrets_sha = dep.secrets_sha; dep.prev_copy = dep.copy; dep.prev_secrets_copy = dep.secrets_copy; }
           dep.sha = sha;
           dep.secrets_sha = secrets_sha;
           dep.copy = basename_of(copy);
           dep.secrets_copy = secrets_copy.empty() ? "" : basename_of(secrets_copy);
           failed.erase(id);
+          failed_why.erase(id);
           if (have == live.end()) have = live.emplace(id, Live{"awake", copy, {}}).first;
           prune(id, keep);
+          out = {"deployed", "", version};
         } else {
           failed[id] = key;
+          failed_why[id] = r;
           say("deploy of " + id + " " + version + " refused (the previous version keeps serving): " + r);
+          out = {"refused", r, out.version};
           std::set<std::string> keep = {basename_of(copy), dep.copy, dep.secrets_copy};
           if (!secrets_copy.empty()) keep.insert(basename_of(secrets_copy));
           if (have != live.end()) keep.insert(basename_of(have->second.module));
           prune(id, keep);
-          if (have == live.end()) continue;
+          if (have == live.end()) { outcome[id] = out; continue; }
         }
       }
-      if (have == live.end()) continue;
+      if (have == live.end()) { outcome[id] = out; continue; }
       // Hosts: the file's routes against the daemon's.
       const std::set<std::string> want(d.routes.begin(), d.routes.end());
       std::string hosts = join(d.routes, " ");
+      // A setting applied counts as a deploy; one refused is said on the row too (the module result stays unless it was "unchanged").
+      auto applied_now = [&]() { if (out.result == "unchanged") out = {"deployed", "", out.version}; };
+      auto refused_now = [&](const std::string& what) { if (out.result == "unchanged" || out.result == "deployed") out = {"refused", what, out.version}; };
       if (have->second.hosts != want) {
         for (const auto& h : have->second.hosts) if (!want.count(h)) admin_line("unhost " + h);
         for (const auto& h : want) if (!have->second.hosts.count(h)) {
           const std::string r = admin_line("host " + id + " " + h);
-          if (!ok_reply(r)) say(id + ": route " + h + " not taken: " + r);
+          if (!ok_reply(r)) { say(id + ": route " + h + " not taken: " + r); refused_now("route " + h + " not taken: " + r); }
         }
         dep.hosts = hosts;
+        applied_now();
       }
       const std::string lim = limits_words(d);
       if (lim != dep.limits && !lim.empty()) {
         const std::string r = admin_line("limits " + id + lim);
-        if (ok_reply(r)) dep.limits = lim; else say(id + ": limits refused: " + r);
+        if (ok_reply(r)) { dep.limits = lim; applied_now(); } else { say(id + ": limits refused: " + r); refused_now("limits refused: " + r); }
       }
       if (d.assets != dep.assets) {
         const std::string r = admin_line("assets " + id + " " + (d.assets.empty() ? "-" : d.assets));
-        if (ok_reply(r)) dep.assets = d.assets; else say(id + ": assets refused: " + r);
+        if (ok_reply(r)) { dep.assets = d.assets; applied_now(); } else { say(id + ": assets refused: " + r); refused_now("assets refused: " + r); }
       }
       const std::string svc = join(d.services, ",");
       if (svc != dep.services) {
         const std::string r = admin_line("services " + id + " " + (svc.empty() ? "-" : svc));
-        if (ok_reply(r)) dep.services = svc; else say(id + ": services refused: " + r);
+        if (ok_reply(r)) { dep.services = svc; applied_now(); } else { say(id + ": services refused: " + r); refused_now("services refused: " + r); }
       }
+      outcome[id] = out;
     }
     // Apps the daemon holds that the folder no longer has: removed after the grace period (never at once: a swap renames the old folder away first).
+    if (!only.empty()) return;
     for (const auto& [id, l] : live) {
       if (s.apps.count(id)) continue;
       bool building_here = false;
@@ -578,7 +672,7 @@ struct Serve {
       auto m = missing_since.emplace(id, now).first;
       if (now - m->second < o.grace_ms / 1000.0) { dirty_again = true; continue; }
       const std::string r = admin_line("remove " + id);
-      if (ok_reply(r)) { say("removed " + id + " (its folder is gone; its data is kept: the admin verb `purge` deletes it)"); applied.erase(id); failed.erase(id); last_stamp.erase(id); missing_since.erase(id); app_dir.erase(id); cache.erase(id); prune(id, {}); }
+      if (ok_reply(r)) { say("removed " + id + " (its folder is gone; its data is kept: the admin verb `purge` deletes it)"); applied.erase(id); failed.erase(id); failed_why.erase(id); rolled_back.erase(id); last_stamp.erase(id); missing_since.erase(id); app_dir.erase(id); cache.erase(id); prune(id, {}); }
       else say("cannot remove " + id + ": " + r);
     }
   }
@@ -586,10 +680,16 @@ struct Serve {
 
   // ---- the operator API: HTTP over a unix socket (0600, in the 0700 directory), a bearer token required ----
   //   GET /status        {"ok":true,"pid","daemon","uptime_s","listen","state","isolation","apps","awake"}
-  //   GET /apps          [{"id","state","pid","version","hosts":[...]}]
+  //   GET /apps          [{"id","state","pid","version","hosts":[...],"probation","rolledBackAt","rolledBackVersion","rolledBackReason"}]
+  //                      `version` is what serves now; `probation` is true while the daemon still judges it (its first requests after a deploy); the rolledBack fields are the
+  //                      daemon's last probation rollback of the app (null when there is none, or after a deploy of another version)
   //   GET /logs/ID[?lines=N]   the app's last lines (a JSON array, N up to 1000, default 100)
   //   GET /tail/ID[,ID...]|*   log lines, requests and exceptions as JSON lines, until the client closes
-  //   POST /reload       rescan the targets now and deploy what changed (an operator who just wrote files does not wait for the scan)
+  //   POST /reload       rescan the targets now and deploy what changed (an operator who just wrote files does not wait for the scan):
+  //                      {"ok":true,"apps":N,"results":[ROW...]}, ROW = {"id","version","result","reason"}, one per app looked at (not apps still waiting for a scan)
+  //   POST /reload/ID    the same for the app ID alone (its id, the wrangler `name`): the row ({"ok":true,"id","version","result","reason"}), 404 for an id with no folder.
+  //                      It answers after the swap, not after probation: "deployed" means the new version serves; the verdict on its first requests is
+  //                      GET /apps (`probation`, `rolledBackAt`, `rolledBackReason`). result: deployed | unchanged | refused | rolled_back.
   // The token is 32 random bytes in hex, made on the first start into STATE/admin.token (0600) and kept: a restart does not change it.
   // The daemon's own admin socket (daemon.sock, same directory) is an internal line protocol; only this process talks to it.
   struct ApiConn { int fd = -1, upstream = -1; std::string in; double deadline = 0; };
@@ -709,7 +809,13 @@ struct Serve {
     return true;
   }
 
+  std::string targets_json() { std::string out = "["; for (size_t i = 0; i < o.targets.size(); i++) out += (i ? "," : "") + jstr(o.targets[i]); return out + "]"; }
   std::string isolation_text() { std::string r; return admin_call(admin, "isolation", r, 5000) && ok_reply(r) && r.size() > 3 ? r.substr(3) : ""; }
+
+  // One app's row of a reload: result deployed | unchanged | refused | rolled_back, and the reason for the last two.
+  std::string result_row(const std::string& id, const Outcome& out, bool request_ok = false) {
+    return std::string("{") + (request_ok ? "\"ok\":true," : "") + "\"id\":" + jstr(id) + ",\"version\":" + (out.version.empty() ? "null" : jstr(out.version)) + ",\"result\":" + jstr(out.result) + ",\"reason\":" + (out.reason.empty() ? "null" : jstr(out.reason)) + "}";
+  }
 
   // One complete request. Returns true when the connection is finished (closed by the caller), false when it became a stream.
   bool api_handle(ApiConn& c) {
@@ -744,19 +850,23 @@ struct Serve {
       long awake = 0;
       for (const auto& r : rows) if (r.state == "awake") awake++;
       const std::string shown = o.listen_host.find(':') != std::string::npos ? "[" + o.listen_host + "]" : o.listen_host;
-      respond_json(c.fd, 200, "OK", "{\"ok\":true,\"pid\":" + std::to_string(getpid()) + ",\"daemon\":" + std::to_string((long)daemon) + ",\"uptime_s\":" + std::to_string((long)(mono() - started)) + ",\"listen\":" + jstr(shown + ":" + std::to_string(port_actual)) + ",\"state\":" + jstr(o.state) + ",\"isolation\":" + jstr(isolation_text()) + ",\"apps\":" + std::to_string(rows.size()) + ",\"awake\":" + std::to_string(awake) + "}");
+      respond_json(c.fd, 200, "OK", "{\"ok\":true,\"pid\":" + std::to_string(getpid()) + ",\"daemon\":" + std::to_string((long)daemon) + ",\"uptime_s\":" + std::to_string((long)(mono() - started)) + ",\"listen\":" + jstr(shown + ":" + std::to_string(port_actual)) + ",\"state\":" + jstr(o.state) + ",\"isolation\":" + jstr(isolation_text()) + ",\"targets\":" + targets_json() + ",\"apps\":" + std::to_string(rows.size()) + ",\"awake\":" + std::to_string(awake) + "}");
       return true;
     }
     if (path == "/apps") {
       if (!need("GET")) return true;
       std::vector<AppRow> rows;
       if (!list_apps(rows)) { respond_json(c.fd, 502, "Bad Gateway", "{\"ok\":false,\"error\":\"the daemon did not answer\"}"); return true; }
+      std::map<std::string, DeployStatus> status;
+      read_deploy_status(status);
       std::string body = "[";
       for (size_t i = 0; i < rows.size(); i++) {
         const AppRow& r = rows[i];
+        const auto st = status.find(r.id);
+        const bool rolled = st != status.end() && st->second.rolled;
         body += std::string(i ? "," : "") + "{\"id\":" + jstr(r.id) + ",\"state\":" + jstr(r.state) + ",\"pid\":" + (r.pid >= 0 ? std::to_string(r.pid) : "null") + ",\"version\":" + jstr(r.version) + ",\"hosts\":[";
         for (size_t k = 0; k < r.hosts.size(); k++) body += (k ? "," : "") + jstr(r.hosts[k]);
-        body += "]}";
+        body += std::string("],\"probation\":") + (st != status.end() && st->second.probation ? "true" : "false") + ",\"rolledBackAt\":" + (rolled ? std::to_string(st->second.at) : "null") + ",\"rolledBackVersion\":" + (rolled ? jstr(st->second.version) : "null") + ",\"rolledBackReason\":" + (rolled ? jstr(st->second.reason) : "null") + "}";
       }
       respond_json(c.fd, 200, "OK", body + "]");
       return true;
@@ -809,10 +919,29 @@ struct Serve {
       trust_stamps = false;
       std::vector<AppRow> rows;
       list_apps(rows);
-      respond_json(c.fd, 200, "OK", "{\"ok\":true,\"apps\":" + std::to_string(rows.size()) + "}");
+      std::string results = "[";
+      for (const auto& [id, out] : outcome) results += std::string(results.size() > 1 ? "," : "") + result_row(id, out);
+      respond_json(c.fd, 200, "OK", "{\"ok\":true,\"apps\":" + std::to_string(rows.size()) + ",\"results\":" + results + "]}");
       return true;
     }
-    respond_json(c.fd, 404, "Not Found", "{\"error\":\"no such route (GET /status, GET /apps, GET /logs/ID, GET /tail/ID, POST /reload)\"}");
+    if (!path.compare(0, 8, "/reload/")) {
+      if (!need("POST")) return true;
+      const std::string id = path.substr(8);
+      if (!id_ok(id)) { respond_json(c.fd, 400, "Bad Request", "{\"error\":\"not an app id\"}"); return true; }
+      trust_stamps = true;
+      dirty_again = false;
+      reconcile(false, id);
+      trust_stamps = false;
+      auto it = outcome.find(id);
+      if (it != outcome.end()) { respond_json(c.fd, 200, "OK", result_row(id, it->second, true)); return true; }
+      // Not an app the folder describes now: a folder that is still being built, or one whose files cannot be served as written, answers with what is wrong.
+      Scan again = scan(o);
+      for (const auto& b : again.building) if (basename_of(b) == id) { respond_json(c.fd, 200, "OK", result_row(id, Outcome{"refused", "no module.so in " + b + " yet (the build has not finished)", ""}, true)); return true; }
+      for (const auto& h : again.held) if (basename_of(h) == id) { respond_json(c.fd, 200, "OK", result_row(id, Outcome{"refused", again.why_held[h], ""}, true)); return true; }
+      respond_json(c.fd, 404, "Not Found", "{\"ok\":false,\"id\":" + jstr(id) + ",\"error\":\"no app with this id in the folders sproutd serve watches\"}");
+      return true;
+    }
+    respond_json(c.fd, 404, "Not Found", "{\"error\":\"no such route (GET /status, GET /apps, GET /logs/ID, GET /tail/ID, POST /reload, POST /reload/ID)\"}");
     return true;
   }
   void api_close(size_t i) {
@@ -905,7 +1034,7 @@ struct Serve {
 static void usage() {
   fprintf(stderr,
     "usage: sproutd serve [options] TARGET...   (sproutd serve -h lists every option and every wrangler field)\n"
-    "       sproutd status | health | list [--verbose | --json] | isolation | logs ID [LINES] | tail ID... | reload | token [--state DIR]\n"
+    "       sproutd status | health | list [--verbose | --json] | isolation | logs ID [LINES] | tail ID... | reload [ID] | token [--state DIR]\n"
     "TARGET: a wrangler.json, wrangler.jsonc or wrangler.toml, a directory with one, or a directory of app directories (watched). Apps are compiled ahead of time (module.so).\n"
     "Listens on 127.0.0.1:8787 unless -s http=ADDR or --listen says otherwise (a public address needs a proxy in front for HTTPS).\n");
 }
@@ -943,7 +1072,7 @@ static std::string help_text() {
     "\n"
     "Usage:\n"
     "  sproutd serve [options] TARGET...\n"
-    "  sproutd status | health | list [--verbose | --json] | isolation | logs ID [LINES] | tail ID... | reload | token [--state DIR]\n"
+    "  sproutd status | health | list [--verbose | --json] | isolation | logs ID [LINES] | tail ID... | reload [ID] | token [--state DIR]\n"
     "\n"
     "TARGET is a wrangler.json, wrangler.jsonc or wrangler.toml, a directory holding one, or a directory of such directories (an apps folder, watched).\n"
     "An app is compiled ahead of time: its directory holds module.so (or .sproutboat/build/sproutd/module.so), the wrangler file,\n"
@@ -1487,10 +1616,15 @@ static int client_main(const std::string& command, int argc, char** argv) {
     printf("ok %s\n", body.c_str());
     return 0;
   }
-  if (command == "reload" && rest.empty()) {
-    if (!call("POST", "/reload")) return 1;
+  if (command == "reload" && rest.size() <= 1) {
+    // `reload` rescans every app. `reload ID` reloads that app and exits 0 for "deployed" or "unchanged", 1 for "refused" or "rolled_back" (the row is printed either way).
+    if (!call("POST", rest.empty() ? "/reload" : "/reload/" + rest[0])) return 1;
     printf("%s\n", body.c_str());
-    return status == 200 ? 0 : 1;
+    if (status != 200 || rest.empty()) return status == 200 ? 0 : 1;
+    sproutd::Json j;
+    if (!parse(j)) return 1;
+    const sproutd::Json* result = field(j, "result");
+    return result && (result->s == "deployed" || result->s == "unchanged") ? 0 : 1;
   }
   if (command == "tail" && !rest.empty()) {
     // Follows until the serve closes or this process is stopped.

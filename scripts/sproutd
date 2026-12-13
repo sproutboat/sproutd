@@ -77,6 +77,7 @@ cache_root() {
 # other (a folder of apps, or nothing yet).
 kind_of() {
   if [ -f "$1/module.so" ]; then echo prebuilt
+  elif [ -L "$1/current" ] && [ -f "$1/current/module.so" ]; then echo prebuilt  # a release folder: current -> releases/TS (docs/operations.md, "The box layout")
   elif [ -f "$1/wrangler.json" ] || [ -f "$1/wrangler.jsonc" ] || [ -f "$1/wrangler.toml" ]; then echo project
   else echo other; fi
 }

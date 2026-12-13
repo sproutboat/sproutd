@@ -18,10 +18,22 @@
 //   /env?name=N  the worker's environment variable N (what a secrets file gives it), or "(unset)"
 //   /spin        loops forever (the per-request CPU budget ends the worker)
 //   /sleep?ms=N  answers after N ms with no CPU
+// The module's text can also make a bad deploy (the first line, read when the worker starts): "fail ..." answers 500 on /, like a handler that throws on its first
+// requests (the daemon's probation rolls such a version back); "init-fail ..." makes the worker's init fail, so the deploy is refused and the old version stays.
 static SproutHostV1 host;
+static int failing;
 static int init(const SproutHostV1* hooks) {
   if (!hooks || hooks->version != 1 || hooks->size != sizeof(*hooks)) return -1;
   host = *hooks;
+  const char* module = getenv("SB_APP_MODULE");
+  int fd = module ? open(module, O_RDONLY | O_CLOEXEC) : -1;
+  if (fd >= 0) {
+    char head[16] = {0};
+    ssize_t got = read(fd, head, sizeof(head) - 1);
+    close(fd);
+    if (got >= 9 && !strncmp(head, "init-fail", 9)) return -1;
+    failing = got >= 4 && !strncmp(head, "fail", 4);
+  }
   return 0;
 }
 static void answer(SproutReply reply, void* context, int status, const char* body) { reply(context, status, NULL, 0, (SproutBytes){body, strlen(body)}); }
@@ -68,6 +80,7 @@ static int dispatch(const SproutRequest* request, SproutReply reply, void* conte
   }
   if (!strcmp(p, "/spin")) { volatile unsigned long x = 0; for (;;) x++; }
   if (!strncmp(p, "/sleep?ms=", 10)) { usleep((useconds_t)atol(p + 10) * 1000); answer(reply, context, 200, "slept"); return 0; }
+  if (failing) { answer(reply, context, 500, "boom"); return 0; }
   const char* module = getenv("SB_APP_MODULE");
   int fd = module ? open(module, O_RDONLY | O_CLOEXEC) : -1;
   if (fd < 0) { answer(reply, context, 500, "no module"); return 0; }

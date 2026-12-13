@@ -8,6 +8,8 @@
 // wrangler fields, --experimental, -s http=ADDR and --data-dir, the default state directory, /ready and the polite stop; section 12: static assets (wrangler `assets`
 // served by the frontend: routing, HTML handling, not-found handling, run_worker_first, conditional and range requests, large files, live edits, hostile paths);
 // section 13: the quiet output (the serving line and one line per app by default; --verbose and SPROUTD_VERBOSE=1 bring the rest back; no colour).
+// Section 14: releases (apps/NAME/current -> releases/TS, secrets.env in the app folder), POST /reload/ID and its rows, a switch of current under load and a request in flight
+// across it, and the daemon's probation (a build rolled back by the daemon is shown on GET /apps and is not deployed again while the folder holds it).
 // The runs of the other sections pass --verbose, so what they read from stderr (the notes, the isolation report, the admin API line) is there.
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -805,6 +807,154 @@ try {
   check("the isolation pin's refusal is printed without --verbose", pin.status !== 0 && /pinned to full/.test(pin.stderr) && /shared-uid/.test(pin.stderr) && !pin.stderr.includes("\x1b"), `${pin.status} ${pin.stderr.slice(0, 400)}`);
   const bad = spawnSync(sproutd, ["serve", root, "--runtime", runtime, "--bogus"], { encoding: "utf8", timeout: 20000 });
   check("a bad option is refused as before, and --verbose is a known option", bad.status === 2 && bad.stderr.includes("unknown option --bogus") && /--verbose/.test(spawnSync(sproutd, ["serve", "-h"], { encoding: "utf8", timeout: 20000 }).stdout), bad.stderr.slice(0, 200));
+}
+
+// ---- 14. releases (apps/NAME/current -> releases/TS), reload of one app, the daemon's probation ----
+// The box layout of docs/operations.md section 6: an app folder holds releases/TS/ (module.so, wrangler.jsonc, ...), a `current` link to one of them and, outside the releases,
+// secrets.env. serve reads the link; a code deploy is a new release and a switch of the link; POST /reload/ID answers after the swap with the app's row.
+{
+  const vidOf = (text: string) => createHash("sha256").update(text + "\n").digest("hex").slice(0, 16);
+  const root = join(scratch, "apps-rel");
+  const release = (name: string, ts: string, text: string, wrangler = `{"name":"${name}","routes":["${name}.test/*"],"workers_dev":false}`) => {
+    const d = join(root, name, "releases", ts);
+    mkdirSync(d, { recursive: true });
+    writeFileSync(join(d, "module.so"), text + "\n");
+    writeFileSync(join(d, "wrangler.jsonc"), wrangler);
+  };
+  // The atomic switch: a new link beside `current`, renamed over it.
+  const point = (name: string, ts: string) => {
+    const tmp = join(root, name, `.current.${Math.random().toString(36).slice(2)}`);
+    symlinkSync(join("releases", ts), tmp);
+    renameSync(tmp, join(root, name, "current"));
+  };
+  const ship = (name: string, ts: string, text: string) => { release(name, ts, text); point(name, ts); };
+  release("rel", "r1", "rel r1");
+  point("rel", "r1");
+  writeFileSync(join(root, "rel", "secrets.env"), "TOKEN=one\n");
+  release("other", "o1", "other o1");
+  point("other", "o1");
+  app(root, "flat", "flat v1", `{"name":"flat","routes":["flat.test/*"],"workers_dev":false}`);  // the flat layout, in the same folder
+  mkdirSync(join(root, "building"));
+  app(root, "held", "held v1", `{"name":"held","routes":["held.test/*"],"workers_dev":false,"bogus_field":1}`);
+  const stateDir = join(scratch, "state-rel");
+  const r = await serve(["--rescan-ms", "200", "--remove-grace-ms", "1000"], root, {}, stateDir);
+  const rows = async () => ((await api(stateDir, "GET", "/apps")).json ?? []) as any[];
+  const row = async (id: string) => (await rows()).find((a) => a.id === id);
+  const g = (host: string, path = "/") => get(r.port, host, path);
+  const reload = (id: string) => api(stateDir, "POST", `/reload/${id}`);
+  const redeploys = (id: string, vid: string) => (r.stderr().match(new RegExp(`redeployed (\\(environment changed\\) )?${id} ${vid}`, "g")) ?? []).length;
+  try {
+    check("an app served from current/ answers, and so does a flat one beside it", (await g("rel.test")).body === "rel r1" && (await g("flat.test")).body === "flat v1" && (await g("other.test")).body === "other o1");
+    check("its version is the module in the release", (await row("rel"))?.version === vidOf("rel r1"), JSON.stringify(await row("rel")));
+    check("secrets.env in the app folder, outside the releases, reaches the app", (await g("rel.test", "/env?name=TOKEN")).body === "one");
+    ship("rel", "r2", "rel r2");
+    check("a switch of current deploys the new release by itself", await until("r2", async () => (await g("rel.test")).body === "rel r2", 10000));
+    check("a code deploy does not drop the secrets", (await g("rel.test", "/env?name=TOKEN")).body === "one");
+    writeFileSync(join(root, "rel", "secrets.env"), "TOKEN=two\n");
+    check("a change of secrets.env alone is live, with the module unchanged", await until("secrets", async () => (await g("rel.test", "/env?name=TOKEN")).body === "two", 10000) && (await g("rel.test")).body === "rel r2" && r.stderr().includes("redeployed (environment changed) rel"));
+    const st = await api(stateDir, "GET", "/status");
+    check("GET /status names the folders it serves", Array.isArray(st.json?.targets) && st.json.targets[0] === root, JSON.stringify(st.json?.targets));
+
+    // The rows POST /reload/ID answers with.
+    ship("rel", "r3", "rel r3");
+    const ok = await reload("rel");
+    check("POST /reload/ID answers after the swap with the row: id, version, result deployed", ok.status === 200 && ok.json?.ok === true && ok.json.id === "rel" && ok.json.version === vidOf("rel r3") && ok.json.result === "deployed" && ok.json.reason === null && (await g("rel.test")).body === "rel r3", ok.text);
+    const same = await reload("rel");
+    check("a second reload of the same folder is unchanged", same.json?.result === "unchanged" && same.json.version === vidOf("rel r3"), same.text);
+    const cliOk = cli(stateDir, "reload", "rel");
+    check("`sproutd reload ID` prints the row and exits 0 for unchanged", cliOk.status === 0 && JSON.parse(cliOk.stdout).result === "unchanged", `${cliOk.status} ${cliOk.stdout}`);
+    check("an unknown app is a 404", (await reload("nope")).status === 404 && (await api(stateDir, "POST", "/reload/bad%20id")).status === 400);
+    const building = await reload("building");
+    check("a folder with no module yet is refused with the reason", building.status === 200 && building.json?.result === "refused" && /no module\.so/.test(building.json.reason), building.text);
+    const held = await reload("held");
+    check("an app whose files cannot be served as written is refused with what is wrong", held.json?.result === "refused" && /bogus_field/.test(held.json.reason) && (await g("held.test")).status === 404, held.text);
+    release("rel", "r4bad", "init-fail r4");
+    point("rel", "r4bad");
+    const refused = await reload("rel");
+    const cliRefused = cli(stateDir, "reload", "rel");
+    check("a module that fails to load is refused, the old version keeps serving, and the row says why", refused.json?.result === "refused" && /rejected|previous worker retained/.test(refused.json.reason) && refused.json.version === vidOf("rel r3") && (await g("rel.test")).body === "rel r3", refused.text);
+    check("a refused build is said once, not tried again, and `sproutd reload ID` exits 1", (await reload("rel")).json?.result === "refused" && (r.stderr().match(/deploy of rel \S+ refused/g) ?? []).length === 1 && cliRefused.status === 1, cliRefused.stdout);
+    ship("rel", "r5", "rel r5");
+
+    // Reload of one app leaves the others alone: other's switch is not applied by the reload of rel (its own scan takes it up after).
+    ship("other", "o2", "other o2");
+    ship("rel", "r6", "rel r6");
+    const one = await reload("rel");
+    check("reloading one app does not deploy another", one.json?.result === "deployed" && (await g("other.test")).body === "other o1", `${one.text} ${(await g("other.test")).body}`);
+    check("the other app takes its own switch on its own scan", await until("o2", async () => (await g("other.test")).body === "other o2", 10000));
+    ship("other", "o3", "other o3");
+    ship("rel", "r7", "rel r7");
+    const all = await api(stateDir, "POST", "/reload");
+    const byId = Object.fromEntries((all.json?.results ?? []).map((x: any) => [x.id, x]));
+    check("POST /reload keeps its answer and adds one row per app", all.json?.ok === true && typeof all.json.apps === "number" && byId.rel?.result === "deployed" && byId.other?.result === "deployed" && byId.flat?.result === "unchanged", all.text);
+
+    // A switch of current under load: no request fails, no client sees an older release after a newer one.
+    const seen: { status: number; body: string; client: number }[] = [];
+    let stop = false;
+    const client = async (n: number) => { while (!stop) { const x = await g("rel.test"); seen.push({ ...x, client: n }); } };
+    const clients = Array.from({ length: 8 }, (_, n) => client(n));
+    await sleep(300);
+    for (let v = 8; v <= 20; v++) { ship("rel", `r${v}`, `rel r${v}`); const x = await reload("rel"); if (x.json?.result !== "deployed") check(`reload ${v} under load deployed`, false, x.text); }
+    stop = true;
+    await Promise.all(clients);
+    const bad = seen.filter((x) => x.status !== 200 || !/^rel r\d+$/.test(x.body));
+    check(`switching current under load: 13 reloads under 8 clients, ${seen.length} requests, none failed`, bad.length === 0 && seen.length > 100 && (await g("rel.test")).body === "rel r20", `${bad.length} failed of ${seen.length}: ${JSON.stringify(bad.slice(0, 3))}`);
+    let backwards = 0;
+    for (let n = 0; n < 8; n++) { let top = 0; for (const x of seen.filter((y) => y.client === n)) { const v = Number(/r(\d+)/.exec(x.body)?.[1] ?? 0); if (v < top) backwards++; top = Math.max(top, v); } }
+    check("a client never sees an older release after a newer one", backwards === 0, `${backwards} went back`);
+
+    // A request in flight when the link is switched is answered by the version it started on.
+    const slow = get(r.port, "rel.test", "/sleep?ms=1500");
+    await sleep(300);
+    ship("rel", "r21", "rel r21");
+    const swapped = await reload("rel");
+    const slept = await slow;
+    check("a request in flight during the swap is not dropped, and the next one is the new release", slept.status === 200 && slept.body === "slept" && swapped.json?.result === "deployed" && (await g("rel.test")).body === "rel r21", `${slept.status} ${slept.body} ${swapped.text}`);
+
+    // The daemon's probation, for a flat folder and for a release folder. A build that fails its first requests is rolled back by the daemon;
+    // the folder still holds it, and it must not be sent again.
+    for (const layout of ["flat", "current"] as const) {
+      const name = `loop${layout}`;
+      const send = (ts: string, text: string) => {
+        if (layout === "flat") { if (!existsSync(join(root, name))) app(root, name, text, `{"name":"${name}","routes":["${name}.test/*"],"workers_dev":false}`); else drop(root, name, text); }
+        else ship(name, ts, text);
+      };
+      const label = `${layout} layout:`;
+      send("p0", "good v0");
+      check(`${label} a new app is served`, await until("p0", async () => (await g(`${name}.test`)).body === "good v0", 10000));
+      send("p1", "good v1");
+      check(`${label} a good redeploy is served`, await until("p1", async () => (await row(name))?.version === vidOf("good v1"), 10000) && (await g(`${name}.test`)).body === "good v1");
+      send("p2", "fail v2");
+      check(`${label} the bad build is deployed, and is on probation`, await until("p2", async () => (await row(name))?.version === vidOf("fail v2"), 10000) && (await row(name))?.probation === true, JSON.stringify(await row(name)));
+      for (let i = 0; i < 6; i++) await g(`${name}.test`);
+      const rolled = await until("rolled back", async () => (await row(name))?.rolledBackAt != null, 8000);
+      const after = await row(name);
+      check(`${label} GET /apps shows the rollback, its version and why, and the version that serves`, rolled && after.version === vidOf("good v1") && after.rolledBackVersion === vidOf("fail v2") && /\d+ of the first \d+ requests failed/.test(after.rolledBackReason) && after.probation === false, JSON.stringify(after));
+      await sleep(3000);
+      check(`${label} the folder still holds the bad build, and serve does not send it again`, redeploys(name, vidOf("fail v2")) === 1 && (await row(name))?.version === vidOf("good v1") && (await g(`${name}.test`)).body === "good v1", `${redeploys(name, vidOf("fail v2"))} deploys; ${JSON.stringify(await row(name))}`);
+      check(`${label} serve says so once`, (r.stderr().match(new RegExp(`rolled back ${name} ${vidOf("fail v2")}`, "g")) ?? []).length === 1, r.stderr().split("\n").filter((l) => l.includes(name)).slice(-6).join("|"));
+      if (layout === "current") {
+        const again = await reload(name);
+        check(`${label} POST /reload/ID says rolled_back with the reason, and does not deploy`, again.json?.result === "rolled_back" && /requests failed/.test(again.json.reason) && again.json.version === vidOf("good v1") && redeploys(name, vidOf("fail v2")) === 1, again.text);
+        const cliRb = cli(stateDir, "reload", name);
+        check(`${label} \`sproutd reload ID\` exits 1 for rolled_back`, cliRb.status === 1 && JSON.parse(cliRb.stdout).result === "rolled_back", cliRb.stdout);
+        // What a deploy tool does after "rolled back": relink to the previous release. Nothing is deployed, the app is unchanged.
+        const deploysBefore = (r.stderr().match(/redeployed /g) ?? []).length;
+        point(name, "p1");
+        const back = await reload(name);
+        check(`${label} relinking to the release that serves is unchanged, with no new deploy`, back.json?.result === "unchanged" && back.json.version === vidOf("good v1") && (r.stderr().match(/redeployed /g) ?? []).length === deploysBefore, back.text);
+      }
+      send("p3", "good v3");
+      check(`${label} a change in the folder ends the hold: the next build is deployed and the rollback record is gone`, await until("p3", async () => (await row(name))?.version === vidOf("good v3"), 10000) && (await row(name))?.rolledBackAt === null && (await g(`${name}.test`)).body === "good v3", JSON.stringify(await row(name)));
+    }
+    check("no build was refused by the daemon during probation", !/deploy of loop\S+ \S+ refused/.test(r.stderr()), r.stderr().split("\n").filter((l) => /loop/.test(l)).slice(-4).join("|"));
+  } finally { await r.stop().catch(() => 0); }
+
+  // A single app folder with current/ is a target of its own (not taken for a folder of apps).
+  const one = await serve(["--rescan-ms", "200"], join(root, "rel"));
+  try {
+    check("serve DIR works on one app folder that holds current/", (await get(one.port, "rel.test", "/")).body === "rel r21" && /serving 1 app/.test(one.stderr()), one.stderr().slice(0, 300));
+  } finally { await one.stop().catch(() => 0); }
 }
 
 rmSync(scratch, { recursive: true, force: true });
