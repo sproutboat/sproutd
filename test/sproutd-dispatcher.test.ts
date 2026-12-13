@@ -477,6 +477,30 @@ test("sproutd build --out writes the compiled app; a folder of projects gives DI
   expect(run(l, ["serve", "./dist"]).out).toBe("DAEMON sproutd serve ./dist\n");
 });
 
+test("sproutd build --out copies the static assets into the output, and a deleted asset does not linger", () => {
+  const l = layout();
+  const p = project(l.dir, "visits");
+  // A comment and a trailing comma, as wrangler.jsonc allows: the directory is read from the file, not matched as text.
+  writeFileSync(join(p, "wrangler.jsonc"), `{\n  // the app\n  "name": "visits", "main": "src/index.js",\n  "assets": { "directory": "./public", },\n}\n`);
+  mkdirSync(join(p, "public/css"), { recursive: true });
+  writeFileSync(join(p, "public/index.html"), "<h1>hi</h1>");
+  writeFileSync(join(p, "public/css/site.css"), "body{}");
+  writeFileSync(join(p, "public/gone.txt"), "gone");
+  const one = run(l, ["build", "./visits", "--out", "./release/visits"]);
+  expect(one.code).toBe(0);
+  expect(one.err).not.toContain("has static assets");
+  expect(readdirSync(join(l.dir, "release/visits")).sort()).toEqual(["build.json", "module.so", "public", "wrangler.jsonc"]);
+  expect(readFileSync(join(l.dir, "release/visits/public/index.html"), "utf8")).toBe("<h1>hi</h1>");
+  expect(readFileSync(join(l.dir, "release/visits/public/css/site.css"), "utf8")).toBe("body{}");
+
+  rmSync(join(p, "public/gone.txt"));
+  writeFileSync(join(p, "public/index.html"), "<h1>two</h1>");
+  const two = run(l, ["build", "./visits", "--out", "./release/visits"]);
+  expect(two.code).toBe(0);
+  expect(readFileSync(join(l.dir, "release/visits/public/index.html"), "utf8")).toBe("<h1>two</h1>");
+  expect(existsSync(join(l.dir, "release/visits/public/gone.txt"))).toBe(false);
+});
+
 test("sproutd build of a folder without --out builds each project in place", () => {
   const l = layout();
   project(join(l.dir, "apps"), "one");

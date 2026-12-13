@@ -9,7 +9,7 @@
 #                                     a compile runs kills it and compiles the newest source; the stale build is never swapped in.
 #                                     With inotifywait (inotify-tools, Linux) installed a save is seen at once; else it polls each second
 #   sproutd serve --verbose ...       also print what a start knows (SPROUTD_VERBOSE=1 does the same; see sproutd serve --help)
-#   sproutd build ./my-app [--out DIR]   compile only (for CI): DIR gets module.so, wrangler.jsonc and build.json
+#   sproutd build ./my-app [--out DIR]   compile only (for CI): DIR gets module.so, wrangler.jsonc, build.json and the static assets
 #   sproutd --version (or -V)        the release version
 #   sproutd status | list | logs | tail | ...   the daemon's own commands, unchanged
 #
@@ -334,6 +334,46 @@ prune_cache() {
 place() {
   if [ -f "$2" ] && cmp -s "$1" "$2"; then return 0; fi
   cp "$1" "$2.tmp.$$" && mv -f "$2.tmp.$$" "$2"
+}
+
+# copy_assets DIR DEST WRANGLER_JSONC: copy the app's static assets (assets.directory, relative to the wrangler
+# file) into a build --out folder, at the path the wrangler file names, so the folder serves on another machine
+# as it is. Returns 1 when there is nothing to copy here: no assets, no Bun to read the wrangler file with (a
+# cached build on a serve-only install), or a directory that is not a plain folder inside the project (an
+# absolute path, "." itself, or one that climbs out with "..": copying that beside the output is not this
+# command's to do, and the caller says so). The copy replaces any earlier one, so a file deleted from the
+# assets does not linger in the output.
+copy_assets() {
+  # compile_to_cache runs in a subshell, so the Bun it found is not in $BUN here: find it again, without
+  # need_bun's refusal (a cached build on a serve-only install keeps the note instead of failing).
+  bun=$BUN
+  if [ -z "$bun" ]; then
+    if [ -n "${SPROUTD_BUN:-}" ]; then bun=$SPROUTD_BUN
+    elif [ "$USE_SYSTEM_BUN" = 1 ]; then bun=$(command -v bun 2>/dev/null) || bun=
+    elif [ -x "$HERE/../../bun/bun" ]; then bun=$HERE/../../bun/bun; fi
+  fi
+  [ -n "$bun" ] && [ -x "$bun" ] || return 1
+  # shellcheck disable=SC2016 # JavaScript, not shell
+  rel=$("$bun" -e '
+    const [file] = process.argv.slice(1);
+    let config;
+    try { config = Bun.JSONC.parse(await Bun.file(file).text()); } catch { process.exit(1); }
+    const dir = config && typeof config === "object" && config.assets && typeof config.assets === "object" ? config.assets.directory : undefined;
+    if (typeof dir !== "string" || dir === "") process.exit(1);
+    console.log(dir);
+  ' "$3" 2>/dev/null) || return 1
+  case $rel in /*) return 1 ;; esac
+  while case $rel in ./*) true ;; *) false ;; esac; do rel=${rel#./}; done
+  case $rel in '' | . | .. | ../* | */.. | */../*) return 1 ;; esac
+  src=$1/$rel
+  [ -d "$src" ] || return 1
+  src_abs=$(CDPATH='' cd -P "$src" 2>/dev/null && pwd) || return 1
+  dest_abs=$(CDPATH='' cd -P "$2" 2>/dev/null && pwd) || return 1
+  # An output folder inside the assets (or the assets folder itself) would copy into itself.
+  case $dest_abs in "$src_abs" | "$src_abs"/*) return 1 ;; esac
+  mkdir -p "$(dirname "$2/$rel")" || die "cannot make $(dirname "$2/$rel")"
+  rm -rf "$2/$rel"
+  cp -RL "$src" "$2/$rel" || die "cannot copy the static assets from $src to $2/$rel"
 }
 
 # ensure_built DIR [WRANGLER]: the project's build is the one for its current source, compiling when it is not.
@@ -863,8 +903,9 @@ cmd_build() {
         printf '%s\n' "usage: sproutd build TARGET [--out DIR] [--use-system-bun]
   TARGET is a project (a wrangler.json, wrangler.jsonc or wrangler.toml, or its directory) or a folder of projects.
   Without --out, the build goes to PROJECT/.sproutboat/build/sproutd/, where sproutd serve PROJECT finds it.
-  With --out, DIR gets module.so, wrangler.jsonc and build.json (a folder of projects: DIR/NAME for each), which
-  sproutd serve DIR serves anywhere. --use-system-bun compiles with the bun on PATH (Bun $BUN_MIN or later)."
+  With --out, DIR gets module.so, wrangler.jsonc, build.json and the app's static assets (assets.directory, when
+  it is a folder inside the project; a folder of projects: DIR/NAME for each), which sproutd serve DIR serves
+  anywhere. --use-system-bun compiles with the bun on PATH (Bun $BUN_MIN or later)."
         exit 0 ;;
       -*) die "build: unknown option $1 (usage: sproutd build TARGET [--out DIR])" ;;
       *) targets=$targets$1$nl; shift ;;
@@ -896,7 +937,7 @@ cmd_build() {
       mkdir -p "$dest" || die "cannot make $dest"
       rm -f "$dest/wrangler.json"
       for f in wrangler.jsonc build.json module.so; do place "$from/$f" "$dest/$f"; done
-      if grep -q '"assets"' "$from/wrangler.jsonc" 2>/dev/null; then
+      if grep -q '"assets"' "$from/wrangler.jsonc" 2>/dev/null && ! copy_assets "$dir" "$dest" "$from/wrangler.jsonc"; then
         say "sproutd: note: $(app_name "$dir") has static assets: copy its assets.directory into $dest too (the build does not)"
       fi
       say "sproutd: $(app_name "$dir") -> $dest"
