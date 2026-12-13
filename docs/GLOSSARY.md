@@ -358,3 +358,4 @@ Examples: per-request budgets polled every 100 ms until a control plane exists
 x86-64 denylist seccomp filter (the hardened provider). Some of the notes are
 security-relevant: they name places where the open or hardened model is deliberately
 coarse.
+
