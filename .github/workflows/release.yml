@@ -255,8 +255,9 @@ jobs:
             exit 1
           fi
           # A release candidate is a pre-release and never "latest" (the installer installs the latest release when it is not told a version, and a candidate must never be it).
-          # A final release is published as before.
-          flags=()
+          # A final release is published NOT latest too: the installer follows GitHub's latest, so a final becomes latest only after its
+          # gate passes (the mark-latest job below). Until then `install.sh` keeps installing the previous release.
+          flags=(--latest=false)
           notes="sproutd ${VERSION} for Linux x86-64 (open mode), built from ${GITHUB_SHA} by .github/workflows/release.yml."
           case "$VERSION" in
             *-rc.*) flags=(--prerelease --latest=false); notes="Release candidate. $notes It is tested by the release gate before the final release is tagged on the same commit; do not use it in production." ;;
@@ -342,7 +343,24 @@ jobs:
           GATE_REF: ${{ github.sha }}
         run: bash test/release-gate.sh "${TAG#v}"
 
-  # A final release whose gate failed stays published (tags are immutable), but must not stay "latest": mark it a pre-release and
+  # A final release whose gate passed becomes GitHub's "latest", which is what `install.sh` installs when it is not told a version. It was
+  # published with --latest=false, so users never get a final before its gate has passed. A candidate never reaches this job.
+  mark-latest:
+    needs: gate
+    if: ${{ needs.gate.result == 'success' && !contains(github.ref_name, '-rc.') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Make the release latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --latest
+
+  # A final release whose gate failed stays published (tags are immutable), but must not become "latest" (it was published with
+  # --latest=false): mark it a pre-release and
   # put "Do not use" with the gate run at the top of its notes, so GitHub's latest falls back to the last good release. A candidate
   # is a pre-release already. This is the only job here with write access, and it runs only after a failed gate on a final tag.
   mark-failed-final:
