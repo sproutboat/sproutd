@@ -166,6 +166,8 @@ jobs:
         run: c++ -std=c++17 -Wall -Wextra -Werror -o "$RUNNER_TEMP/sproutd-wrangler-test" test/sproutd-wrangler-test.cpp && "$RUNNER_TEMP/sproutd-wrangler-test"
       - name: Static assets and the safe open
         run: c++ -std=c++17 -Wall -Wextra -Werror -o "$RUNNER_TEMP/assets-serve-test" test/assets-serve-test.cpp && "$RUNNER_TEMP/assets-serve-test"
+- name: Listen port probe
+        run: c++ -std=c++17 -Wall -Wextra -Werror -o "$RUNNER_TEMP/listen-probe-test" test/listen-probe-test.cpp && "$RUNNER_TEMP/listen-probe-test"
       # What the frontend accepts of a worker's reply (src/reply-rules.h).
       - name: Reply rules
         run: c++ -std=c++17 -Wall -Wextra -Werror -o "$RUNNER_TEMP/reply-rules-test" test/reply-rules-test.cpp && "$RUNNER_TEMP/reply-rules-test"
@@ -262,7 +264,7 @@ jobs:
           for t in \
             host-routes-test fork-guard-test config-dropin-test gate-client-test not-owner-test shard-test \
             log-stamp-test egress-limit-test isolation-test parent-guard-test app-copies-test \
-            sproutd-wrangler-test assets-serve-test reply-rules-test body-hold-test; do
+            sproutd-wrangler-test assets-serve-test reply-rules-test body-hold-test listen-probe-test; do
             c++ -std=c++17 -Wall -Wextra -g -O1 -fno-omit-frame-pointer \
               -fsanitize=address,undefined -o "$RUNNER_TEMP/$t" "test/$t.cpp"
             "$RUNNER_TEMP/$t"
