@@ -9,7 +9,8 @@
 #                                     a compile runs kills it and compiles the newest source; the stale build is never swapped in.
 #                                     With inotifywait (inotify-tools, Linux) installed a save is seen at once; else it polls each second
 #   sproutd serve --verbose ...       also print what a start knows (SPROUTD_VERBOSE=1 does the same; see sproutd serve --help)
-#   sproutd build ./my-app [--out DIR]   compile only (for CI): DIR gets module.so, wrangler.jsonc and build.json
+#   sproutd build ./my-app [--out DIR]   compile only (for CI): DIR gets module.so, wrangler.jsonc and build.json, and a copy of an
+#                                        assets.directory outside the project (../client), with the output wrangler file naming the copy
 #   sproutd service install [--listen [HOST:]PORT] | uninstall | status    run it as a systemd user service (sproutd service --help)
 #   sproutd --version (or -V)        the release version
 #   sproutd status | list | logs | tail | ...   the daemon's own commands, unchanged
@@ -337,6 +338,92 @@ place() {
   cp "$1" "$2.tmp.$$" && mv -f "$2.tmp.$$" "$2"
 }
 
+# copy_outside_assets PROJECT DEST: an assets.directory outside the project (../client, the folder a framework writes
+# beside the server folder) is copied into DEST under its own name, and DEST/wrangler.jsonc is rewritten to name the
+# copy (./client), so serving DEST elsewhere finds it. The copy replaces an earlier one, so a deleted asset does not
+# linger. Returns 0 when there is nothing to copy or the copy is in place, 1 when the directory is left for the caller
+# to note (inside the project, missing, overlapping DEST, or no Bun to read the wrangler file with: a cached build on
+# a serve-only install), and 2 when a copy or the rewrite was tried and failed. Only the one string value in the
+# output wrangler file changes; its comments and layout stay.
+copy_outside_assets() {
+  coa_bun=$BUN
+  if [ -z "$coa_bun" ]; then
+    if [ -n "${SPROUTD_BUN:-}" ] && [ -x "$SPROUTD_BUN" ]; then coa_bun=$SPROUTD_BUN
+    elif [ "$USE_SYSTEM_BUN" = 1 ]; then coa_bun=$(command -v bun 2>/dev/null) || coa_bun=
+    elif [ -x "$HERE/../../bun/bun" ]; then coa_bun=$HERE/../../bun/bun; fi
+  fi
+  [ -n "$coa_bun" ] || return 1
+  # shellcheck disable=SC2016 # JavaScript, not shell
+  "$coa_bun" -e '
+    const fs = require("fs"), path = require("path");
+    const [project, dest] = process.argv.slice(1);
+    const wrangler = path.join(dest, "wrangler.jsonc");
+    let text, config;
+    try { text = fs.readFileSync(wrangler, "utf8"); config = Bun.JSONC.parse(text); } catch { process.exit(1); }
+    if (!config || typeof config !== "object" || !("assets" in config)) process.exit(0);
+    const directory = config.assets && config.assets.directory;
+    if (typeof directory !== "string" || !directory) process.exit(1);
+    let projectReal, source;
+    try {
+      projectReal = fs.realpathSync(project);
+      source = fs.realpathSync(path.resolve(projectReal, directory));
+      if (!fs.statSync(source).isDirectory()) process.exit(1);
+    } catch { process.exit(1); }
+    // Inside the project (or the project itself): left to the note, as before.
+    if (source === projectReal || source.startsWith(projectReal + path.sep)) process.exit(1);
+    let name = path.basename(source);
+    if (!name || ["module.so", "wrangler.jsonc", "wrangler.json", "build.json", "inputs"].includes(name)) name = "assets";
+    const target = path.join(fs.realpathSync(dest), name);
+    if (target !== source) {
+      // Copying a folder into itself, or replacing a folder the source sits in, would not end well: leave the note.
+      if (target.startsWith(source + path.sep) || source.startsWith(target + path.sep)) process.exit(1);
+      try { fs.rmSync(target, { recursive: true, force: true }); fs.cpSync(source, target, { recursive: true }); }
+      catch (e) { console.error(`sproutd: copying ${source} to ${target}: ${e.message}`); process.exit(2); }
+    }
+    // Rewrite the one value: the "directory" string of the top-level "assets" object, found by scanning strings,
+    // comments and brace depth, so a "directory" elsewhere (vars, a comment) is never touched.
+    const skip = (i) => {
+      for (;;) {
+        while (i < text.length && /\s/.test(text[i])) i++;
+        if (text.startsWith("//", i)) { while (i < text.length && text[i] !== "\n") i++; }
+        else if (text.startsWith("/*", i)) { const end = text.indexOf("*/", i + 2); i = end < 0 ? text.length : end + 2; }
+        else return i;
+      }
+    };
+    const stringEnd = (i) => { for (let j = i + 1; j < text.length; j++) { if (text[j] === "\\") j++; else if (text[j] === "\"") return j + 1; } return text.length; };
+    const strings = [];
+    let depth = 0;
+    for (let i = 0; i < text.length;) {
+      i = skip(i);
+      const c = text[i];
+      if (c === "\"") { const end = stringEnd(i); let value; try { value = JSON.parse(text.slice(i, end)); } catch { value = undefined; } strings.push({ value, start: i, end, depth, after: skip(end) }); i = end; }
+      else { if (c === "{" || c === "[") depth++; else if (c === "}" || c === "]") depth--; i++; }
+    }
+    const assetsKey = strings.find((s) => s.depth === 1 && s.value === "assets" && text[s.after] === ":");
+    let span;
+    if (assetsKey) {
+      const open = skip(assetsKey.after + 1);
+      if (text[open] === "{") {
+        let d = 0, close = text.length;
+        for (let i = open; i < text.length;) {
+          i = skip(i);
+          if (text[i] === "\"") { i = stringEnd(i); continue; }
+          if (text[i] === "{" || text[i] === "[") d++;
+          else if (text[i] === "}" || text[i] === "]") { if (--d === 0) { close = i; break; } }
+          i++;
+        }
+        const key = strings.find((s) => s.depth === 2 && s.value === "directory" && s.start > open && s.start < close && text[s.after] === ":");
+        if (key) { const at = skip(key.after + 1); if (text[at] === "\"") span = { start: at, end: stringEnd(at) }; }
+      }
+    }
+    let out;
+    if (span && JSON.parse(text.slice(span.start, span.end)) === directory) out = text.slice(0, span.start) + JSON.stringify("./" + name) + text.slice(span.end);
+    else { config.assets.directory = "./" + name; out = JSON.stringify(config, null, 2) + "\n"; }
+    try { fs.writeFileSync(wrangler + ".tmp", out); fs.renameSync(wrangler + ".tmp", wrangler); }
+    catch (e) { console.error(`sproutd: rewriting ${wrangler}: ${e.message}`); process.exit(2); }
+  ' "$1" "$2"
+}
+
 # ensure_built DIR [WRANGLER]: the project's build is the one for its current source, compiling when it is not.
 ensure_built() {
   dir=$1 wrangler=${2:-$(wrangler_of "$1")}
@@ -446,7 +533,8 @@ cmd_serve() {
                                  sproutd build use the release link. SPROUTD_LINK_OPT=release|dev picks one either way
   --verbose                      With the daemon's --verbose (above): also print a line before each compile and the kit's notes
   --use-system-bun               Compile with the bun on PATH (Bun $BUN_MIN or later) instead of sproutd's own
-  sproutd build TARGET [--out DIR]   Compile only; with --out, DIR gets the compiled app (a folder of projects: DIR/NAME each)"
+  sproutd build TARGET [--out DIR]   Compile only; with --out, DIR gets the compiled app (a folder of projects: DIR/NAME each),
+                                     and a copy of an assets.directory outside the project, which the output wrangler file then names"
     exit 0
   fi
 
@@ -865,7 +953,8 @@ cmd_build() {
   TARGET is a project (a wrangler.json, wrangler.jsonc or wrangler.toml, or its directory) or a folder of projects.
   Without --out, the build goes to PROJECT/.sproutboat/build/sproutd/, where sproutd serve PROJECT finds it.
   With --out, DIR gets module.so, wrangler.jsonc and build.json (a folder of projects: DIR/NAME for each), which
-  sproutd serve DIR serves anywhere. --use-system-bun compiles with the bun on PATH (Bun $BUN_MIN or later)."
+  sproutd serve DIR serves anywhere. An assets.directory outside the project (../client) is copied into DIR too and
+  the wrangler file there is rewritten to name the copy. --use-system-bun compiles with the bun on PATH (Bun $BUN_MIN or later)."
         exit 0 ;;
       -*) die "build: unknown option $1 (usage: sproutd build TARGET [--out DIR])" ;;
       *) targets=$targets$1$nl; shift ;;
@@ -897,8 +986,14 @@ cmd_build() {
       mkdir -p "$dest" || die "cannot make $dest"
       rm -f "$dest/wrangler.json"
       for f in wrangler.jsonc build.json module.so; do place "$from/$f" "$dest/$f"; done
-      if grep -q '"assets"' "$from/wrangler.jsonc" 2>/dev/null; then
-        say "sproutd: note: $(app_name "$dir") has static assets: copy its assets.directory into $dest too (the build does not)"
+      coa_code=0
+      copy_outside_assets "$dir" "$dest" || coa_code=$?
+      if [ "$coa_code" = 1 ]; then
+        if grep -q '"assets"' "$from/wrangler.jsonc" 2>/dev/null; then
+          say "sproutd: note: $(app_name "$dir") has static assets: copy its assets.directory into $dest too (the build does not)"
+        fi
+      elif [ "$coa_code" != 0 ]; then
+        die "copying the assets.directory of $(app_name "$dir") into $dest failed"
       fi
       say "sproutd: $(app_name "$dir") -> $dest"
     done || exit 1
