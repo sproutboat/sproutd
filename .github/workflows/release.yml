@@ -7,7 +7,7 @@ name: release
 # with -rc.K for a release candidate (v2026.12.15-rc.1). A candidate is built, packed and published like a final release, as a
 # GitHub pre-release that is never "latest". After the release is published, the gate job installs it from its public assets on a clean
 # machine and compiles and serves real apps (test/release-gate.sh); a failure fails the run. Nothing here tells sproutboat.com about a
-# release: the installer it serves asks GitHub for the latest final release when a user runs it. The /changelog page has its own workflow, changelog-site.yml. The tag scheme and the release steps
+# release: the installer it serves asks GitHub for the latest final release when a user runs it. The tag scheme and the release steps
 # are documented in RELEASING.md.
 #
 # Security posture, on purpose:
