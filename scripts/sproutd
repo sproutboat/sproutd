@@ -340,11 +340,15 @@ place() {
 
 # copy_outside_assets PROJECT DEST: an assets.directory outside the project (../client, the folder a framework writes
 # beside the server folder) is copied into DEST under its own name, and DEST/wrangler.jsonc is rewritten to name the
-# copy (./client), so serving DEST elsewhere finds it. The copy replaces an earlier one, so a deleted asset does not
-# linger. Returns 0 when there is nothing to copy or the copy is in place, 1 when the directory is left for the caller
-# to note (inside the project, missing, overlapping DEST, or no Bun to read the wrangler file with: a cached build on
-# a serve-only install), and 2 when a copy or the rewrite was tried and failed. Only the one string value in the
-# output wrangler file changes; its comments and layout stay.
+# copy (./client), so serving DEST elsewhere finds it. The copy is made in a temp folder inside DEST and renamed
+# over the target, and it carries a .sproutd-assets-copy marker: an earlier copy (or an empty folder) is replaced,
+# so a deleted asset does not linger, but a folder sproutd did not make is refused, never deleted (with --out . an
+# assets folder named src or dist must not take the user's folder of that name with it). Dot-names and symlinks are
+# skipped, as the compile kit skips them when it bakes the same directory. Returns 0 when there is nothing to copy
+# or the copy is in place, 1 when the directory is left for the caller to note (inside the project, missing,
+# overlapping DEST, or no Bun to read the wrangler file with: a cached build on a serve-only install), and 2 when a
+# copy or the rewrite was tried and failed, or the target was refused. Only the one string value in the output
+# wrangler file changes; its comments and layout stay.
 copy_outside_assets() {
   coa_bun=$BUN
   if [ -z "$coa_bun" ]; then
@@ -373,12 +377,49 @@ copy_outside_assets() {
     if (source === projectReal || source.startsWith(projectReal + path.sep)) process.exit(1);
     let name = path.basename(source);
     if (!name || ["module.so", "wrangler.jsonc", "wrangler.json", "build.json", "inputs"].includes(name)) name = "assets";
-    const target = path.join(fs.realpathSync(dest), name);
+    const destReal = fs.realpathSync(dest);
+    const target = path.join(destReal, name);
     if (target !== source) {
       // Copying a folder into itself, or replacing a folder the source sits in, would not end well: leave the note.
       if (target.startsWith(source + path.sep) || source.startsWith(target + path.sep)) process.exit(1);
-      try { fs.rmSync(target, { recursive: true, force: true }); fs.cpSync(source, target, { recursive: true }); }
-      catch (e) { console.error(`sproutd: copying ${source} to ${target}: ${e.message}`); process.exit(2); }
+      // Only an earlier copy of ours (it carries the marker) or an empty folder may be replaced; anything else in
+      // the way belongs to the user, so refuse rather than delete it.
+      const replaceable = () => {
+        let st;
+        try { st = fs.lstatSync(target); } catch (e) { if (e.code === "ENOENT") return true; throw e; }
+        if (!st.isDirectory()) return false;
+        if (fs.readdirSync(target).length === 0) return true;
+        try { return fs.lstatSync(path.join(target, ".sproutd-assets-copy")).isFile(); } catch { return false; }
+      };
+      let tmp, failure;
+      try {
+        if (!replaceable()) {
+          failure = `sproutd: refusing to replace ${target}: it was not made by sproutd (move it aside, or build into another --out folder)`;
+        } else {
+          tmp = fs.mkdtempSync(path.join(destReal, ".sproutd-assets-"));
+          const staged = path.join(tmp, name);
+          // The kit walk (kit/compile.ts walkAssets): no dot-names at any level, regular files and folders only,
+          // so a .env, a .git or a symlink out of the assets folder is never copied into the output.
+          fs.cpSync(source, staged, { recursive: true, filter: (from) => {
+            if (from === source) return true;
+            if (path.basename(from).startsWith(".")) return false;
+            const st = fs.lstatSync(from);
+            return st.isDirectory() || st.isFile();
+          } });
+          fs.writeFileSync(path.join(staged, ".sproutd-assets-copy"), "copied by sproutd build; a rebuild replaces this folder\n");
+          if (!replaceable()) {
+            failure = `sproutd: refusing to replace ${target}: it was not made by sproutd (move it aside, or build into another --out folder)`;
+          } else {
+            fs.rmSync(target, { recursive: true, force: true });
+            fs.renameSync(staged, target);
+          }
+        }
+      } catch (e) {
+        failure = `sproutd: copying ${source} to ${target}: ${e.message}`;
+      } finally {
+        if (tmp) fs.rmSync(tmp, { recursive: true, force: true });
+      }
+      if (failure) { console.error(failure); process.exit(2); }
     }
     // Rewrite the one value: the "directory" string of the top-level "assets" object, found by scanning strings,
     // comments and brace depth, so a "directory" elsewhere (vars, a comment) is never touched.
