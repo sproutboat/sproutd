@@ -14,6 +14,7 @@
 #include "gate-client.h"
 #include "shard.h"
 #include "app-copies.h"
+#include "listen-probe.h"
 // The quotas' shared maths is not in the open tree (it leaves with the quota helper); only the slot count is used here.
 #if __has_include("quota-common.h")
 #include "quota-common.h"
@@ -5160,6 +5161,19 @@ int main(int argc,char** argv){
   uWS::App service_frontend;
   service_frontend.any("/*",[&](auto* res,auto* req){http(res,req,nullptr,true);});
   own_state->adopt_service=[&service_frontend](int fd){service_frontend.adoptSocket(fd);return true;};
+  // A second daemon on this port must not start beside the first: uSockets binds an explicit port with SO_REUSEPORT, so without this
+  // check the kernel would split new connections between the two and a leftover serve would keep answering with its old build. The
+  // restart handover is the one meant overlap: inherited listeners skip the probe (src/listen-probe.h).
+  if(port>0 && inherited_listeners.empty()){
+    std::vector<std::string> addresses{first_address};
+    if(listen_address.empty())addresses.push_back("::1");
+    else if(first_address!="127.0.0.1" && first_address!="0.0.0.0" && first_address!="::")addresses.push_back("127.0.0.1");
+    for(const std::string& address:addresses)if(listenprobe::probe(address,port)==listenprobe::PortState::Taken){
+      fprintf(stderr,"frontend: %s:%ld is already in use (another sproutd serve, or another program, holds the port); not starting: stop it, or give this one another port with --listen\n",address.c_str(),port);
+      for(pid_t pid:children)kill(pid,SIGTERM);
+      _exit(3);
+    }
+  }
   frontend.any("/*",[&](auto* res,auto* req){http(res,req,nullptr,false);}).listen(first_address,(int)port,[&](auto* socket){
     if(!socket){fprintf(stderr,"frontend bind failed (%s:%ld)\n",first_address.c_str(),port);shutdown_host(SIGTERM);}
     listeners.push_back((us_listen_socket_t*)socket);listener_hosts.push_back(first_address);
