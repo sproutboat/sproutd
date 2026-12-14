@@ -123,12 +123,21 @@ re-test must compile and serve a real app and answer requests. The gate does thi
 
 ### The website and the installer
 
-`sproutboat.com/sproutd/install.sh` is a copy of `scripts/install.sh` that the site repository keeps. It names no version: when a user runs it, it asks GitHub which release is the latest final one and installs that (`--version X` or `SPROUTD_VERSION=X` pins one). So a release needs nothing from the site: no dispatch, no sync workflow, no credential, and no release asset for the installer.
+`sproutboat.com/sproutd/install.sh` is a copy of `scripts/install.sh` that the site repository keeps. It names no version: when a user runs it, it asks GitHub which release is the latest final one and installs that (`--version X` or `SPROUTD_VERSION=X` pins one). So the installer needs nothing from a release: no dispatch, no credential, and no release asset. The `/changelog` page is the one thing on the site that follows releases, and it has its own workflow (see "The /changelog page" below).
 
 - **How it finds the latest.** It reads the redirect of `https://github.com/sproutboat/sproutd/releases/latest`, which GitHub points at the newest release that is not a pre-release and not a draft. That is a web page, not the API, so the API's 60 requests an hour per address does not apply (a shared office or CI address would hit it). If the redirect gives no answer it asks the API's `releases/latest`, and it says so in plain words when GitHub is unreachable or rate-limiting, with `--version X` as the way out.
 - **What makes a release "latest".** The `mark-latest` job, after a final release's gate passes (finals are published with `--latest=false`). A candidate is never latest, and `mark-failed-final` marks a final whose gate failed a pre-release. To stop users getting a release, mark it a pre-release.
 - **When the site's copy changes.** Only when the installer's logic changes, by a pull request to `scripts/install.sh` here and then a copy to `web/public/sproutd/install.sh` in the site repository, byte for byte. Both repositories pin the script's SHA-256 in a test (`test/install-script.test.ts` here, `test/sproutd-installer.test.js` there), so a change to the script fails the test until the hash is updated, and the site's test fails until the copy is. A release does not change it.
 - **Pinned copy of a release.** `https://raw.githubusercontent.com/sproutboat/sproutd/vVERSION/scripts/install.sh` is the installer as that release was tagged; the gate runs it.
+
+### The /changelog page
+
+`sproutboat.com/changelog` lists every release of the CLI and sproutd, built from a copy of this repository's `CHANGELOG.md` in the site repository (`web/src/data/changelog/sproutd.md`). The `changelog-site` workflow refreshes that copy: it runs when `CHANGELOG.md` changes on `main` (so when the pull request that cuts the release's heading merges, which is after the final tag), or by hand from the Actions tab (retry after a failure).
+
+- **What it checks.** It runs the site's own script (`scripts/sync-changelog.ts` in sproutboat/site) before it writes anything. A heading the page's parser does not know, a release section whose tag does not exist yet (`--require-tags`), or a file older than the site's copy stops it with a message and the page keeps the old copy. The format the parser accepts is the one this file already uses: `## [VERSION] - YYYY-MM-DD` and `## [Unreleased]`, with the section template left inside its code fence.
+- **What it does.** It commits the file to the site's `main` as `changelog: sproutd CHANGELOG.md from main`, and that push deploys the site. Each section links to its GitHub release, and to the blog post whose front matter has the same `release` when there is one.
+- **The credential.** A GitHub App installed on sproutboat/site only, with Contents: write, as the secrets `SITE_SYNC_APP_ID` and `SITE_SYNC_APP_PRIVATE_KEY` of this repository. The workflow makes a one-hour token for that one repository from it. With the secrets unset it prints a notice and does nothing, so the page then refreshes only when someone runs `bun scripts/sync-changelog.ts sproutd <CHANGELOG.md>` in the site repository and merges the result.
+- **Blog posts.** Only notable releases get one; the owner decides. A post links from the page when its front matter says `release: "VERSION"`.
 
 ## Verifying a download
 

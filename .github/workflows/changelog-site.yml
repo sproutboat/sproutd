@@ -1,0 +1,100 @@
+name: changelog-site
+
+# Keeps the /changelog page on sproutboat.com current. The page is built from a copy of this repository's CHANGELOG.md that lives in
+# sproutboat/site (web/src/data/changelog/sproutd.md). When CHANGELOG.md changes on main, this copies it there with the site's own script
+# (scripts/sync-changelog.ts in sproutboat/site) and pushes it to the site's main, which deploys it.
+#
+# Why this is not a job of release.yml: the CHANGELOG heading of a release is cut after the final tag (RELEASING.md, "Cutting a release"),
+# so the file at the tag has no section for the release. The cut is a pull request to main, and its merge is what runs this.
+#
+# The script parses the file first (a heading it does not know fails here and writes nothing), refuses to put an older file over a newer
+# one, and with --require-tags refuses a section whose tag does not exist yet, so a heading cut before its release never reaches the page.
+#
+# One credential: a GitHub App (secrets SITE_SYNC_APP_ID and SITE_SYNC_APP_PRIVATE_KEY) installed on the site repository only, with
+# Contents: write. The job turns it into a token for that one repository, valid for an hour. This workflow has no write permission on this
+# repository. With the secrets unset (a fork, or before the App exists) it prints a notice and does nothing. Run by hand
+# (workflow_dispatch) it does the same thing for the current main, which is the way to retry after a failure.
+on:
+  push:
+    branches: [main]
+    paths: [CHANGELOG.md]
+  workflow_dispatch:
+
+concurrency:
+  group: changelog-site
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    if: github.repository == 'sproutboat/sproutd'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      HAVE_APP: ${{ secrets.SITE_SYNC_APP_ID != '' && secrets.SITE_SYNC_APP_PRIVATE_KEY != '' }}
+    steps:
+      - name: Skipped
+        if: ${{ env.HAVE_APP != 'true' }}
+        run: 'echo "::notice::SITE_SYNC_APP_ID / SITE_SYNC_APP_PRIVATE_KEY are not set, so the /changelog page on sproutboat.com was not refreshed"'
+
+      - name: Check out this CHANGELOG.md
+        if: ${{ env.HAVE_APP == 'true' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: product
+          sparse-checkout: CHANGELOG.md
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Make a token for the site repository only
+        id: app
+        if: ${{ env.HAVE_APP == 'true' }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.SITE_SYNC_APP_ID }}
+          private-key: ${{ secrets.SITE_SYNC_APP_PRIVATE_KEY }}
+          owner: sproutboat
+          repositories: site
+          permission-contents: write
+
+      - name: Check out the site
+        if: ${{ env.HAVE_APP == 'true' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: sproutboat/site
+          ref: main
+          path: site
+          token: ${{ steps.app.outputs.token }}
+
+      - name: Set up Bun
+        if: ${{ env.HAVE_APP == 'true' }}
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.5
+
+      - name: Copy the CHANGELOG into the site and push it to main
+        if: ${{ env.HAVE_APP == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The tags of this repository, one per line (a release's CHANGELOG section is copied only when its tag exists).
+          git ls-remote --tags --refs "https://github.com/${GITHUB_REPOSITORY}" | awk '{sub("refs/tags/", "", $2); print $2}' > tags.txt
+          test -s tags.txt
+          cd site
+          result="$(bun scripts/sync-changelog.ts sproutd ../product/CHANGELOG.md --require-tags ../tags.txt)"
+          if [ "$result" = unchanged ]; then
+            echo "::notice::the site already has this CHANGELOG"
+            exit 0
+          fi
+          git config user.name "sproutboat release bot"
+          git config user.email "release-bot@users.noreply.github.com"
+          git add web/src/data/changelog/sproutd.md
+          git commit -m "changelog: sproutd CHANGELOG.md from main"
+          for _ in 1 2 3; do
+            git push origin HEAD:main && exit 0
+            git pull --rebase origin main
+          done
+          echo "::error::could not push to sproutboat/site main"
+          exit 1
