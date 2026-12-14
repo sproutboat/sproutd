@@ -133,22 +133,24 @@ jobs:
             gh api -X DELETE "repos/$repo/git/refs/heads/$ref" >/dev/null || true
             echo "::notice::closed $ref, superseded by $branch"
           done
-          # Wait for the site's CI on the head commit: at least one check run, none pending, none red, twice in a row (a second workflow can
-          # register a few seconds after the first). The merge call below still enforces the repository's own required checks.
+          # Wait for the site's CI on the head commit: none pending, none red and at least one that succeeded (the site's jobs report "skipped"
+          # on a draft pull request, which must never count as CI), twice in a row (a second workflow can register a few seconds after the
+          # first). This is the only gate: the site is a private repository on a plan without branch protection or rulesets, so the merge call
+          # itself checks nothing.
           sha="$(gh api "repos/$repo/pulls/$pr" --jq .head.sha)"
           deadline=$((SECONDS + 1800))
           green=0
           while [ "$green" -lt 2 ] && [ "$SECONDS" -lt "$deadline" ]; do
             sleep 60
             # An API error (a blip) counts as "not done yet", not as a failure.
-            counts="$(gh api "repos/$repo/commits/$sha/check-runs?per_page=100" --jq '[.total_count, ([.check_runs[] | select(.status != "completed")] | length), ([.check_runs[] | select(.status == "completed") | select(.conclusion | IN("success", "neutral", "skipped") | not)] | length)] | @tsv' || true)"
+            counts="$(gh api "repos/$repo/commits/$sha/check-runs?per_page=100" --jq '[.total_count, ([.check_runs[] | select(.status != "completed")] | length), ([.check_runs[] | select(.status == "completed") | select(.conclusion | IN("success", "neutral", "skipped") | not)] | length), ([.check_runs[] | select(.conclusion == "success")] | length)] | @tsv' || true)"
             if [ -z "$counts" ]; then green=0; continue; fi
-            read -r total pending bad <<< "$counts"
+            read -r total pending bad passed <<< "$counts"
             if [ "$bad" -gt 0 ]; then
               echo "::error::the site's CI is red on $pr_url, so it was not merged; the /changelog page on sproutboat.com still shows the old copy"
               exit 1
             fi
-            if [ "$total" -gt 0 ] && [ "$pending" -eq 0 ]; then green=$((green + 1)); else green=0; fi
+            if [ "$total" -gt 0 ] && [ "$pending" -eq 0 ] && [ "$passed" -gt 0 ]; then green=$((green + 1)); else green=0; fi
           done
           if [ "$green" -lt 2 ]; then
             echo "::error::the site's CI did not finish within 30 minutes on $pr_url, so it was not merged; the /changelog page on sproutboat.com still shows the old copy"
