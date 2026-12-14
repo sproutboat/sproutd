@@ -103,13 +103,61 @@ export function downloadTimeoutMs(value: string | undefined = process.env.SPROUT
 
 // Where the Zig tarball comes from: ziglang.org, or SPROUTD_ZIG_MIRROR, a base that serves
 // <mirror>/<version>/<archive> as ziglang.org/download does. The pinned SHA-256 is checked
-// either way, so a mirror needs no trust beyond availability.
+// either way, so a mirror needs no trust beyond availability. A base with userinfo
+// (user:password@host) is refused: the download line prints the URL, so credentials in it
+// would end up in logs. A query or fragment is refused too, since the version and archive
+// name are appended to the base and either would break the download URL. A refused value is
+// never echoed back, for the same reason as the userinfo refusal.
 export function zigDownloadUrl(name: string, mirror: string | undefined = process.env.SPROUTD_ZIG_MIRROR): string {
   const base = mirror?.trim().replace(/\/+$/, "");
-  if (base && !/^https?:\/\/[^/]/.test(base)) {
-    throw new Error(`SPROUTD_ZIG_MIRROR=${mirror}: expected an http(s) base such as https://mirror.example/zig/download`);
+  if (base) {
+    let url: URL | undefined;
+    try {
+      url = new URL(base);
+    } catch {
+      // Refused by the check below.
+    }
+    if (!url || !/^https?:\/\/[^/]/.test(base) || (url.protocol !== "http:" && url.protocol !== "https:") || !url.hostname) {
+      throw new Error("SPROUTD_ZIG_MIRROR: expected an http(s) base such as https://mirror.example/zig/download");
+    }
+    const authority = base.slice(base.indexOf("://") + 3).split("/")[0] ?? "";
+    if (url.username || url.password || authority.includes("@")) {
+      throw new Error(
+        "SPROUTD_ZIG_MIRROR: expected a base without userinfo (user:password@host); " +
+          "the download URL is printed, so credentials in it would end up in logs",
+      );
+    }
+    if (base.includes("?") || base.includes("#")) {
+      throw new Error(
+        "SPROUTD_ZIG_MIRROR: expected a base without a query (?) or fragment (#); " +
+          "the version and archive name are appended to it",
+      );
+    }
   }
   return `${base || "https://ziglang.org/download"}/${ZIG_VERSION}/${name}.tar.xz`;
+}
+
+// One pinned-input download: it says what it is fetching, and gives up after timeoutMs
+// (downloadTimeoutMs() unless the caller says otherwise) instead of waiting with no output.
+export async function downloadPinnedArchive(
+  name: string,
+  url: string,
+  timeoutMs: number = downloadTimeoutMs(),
+): Promise<Uint8Array> {
+  console.error(`downloading ${name} from ${url} (giving up after ${timeoutMs} ms; SPROUTD_DOWNLOAD_TIMEOUT_MS changes that)`);
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+    if (!response.ok) throw new Error(`${name}: HTTP ${response.status} from ${url}`);
+    return new Uint8Array(await response.arrayBuffer());
+  } catch (error) {
+    if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) {
+      throw new Error(
+        `${name}: downloading ${url} did not finish within ${timeoutMs} ms; check the connection, ` +
+          `raise SPROUTD_DOWNLOAD_TIMEOUT_MS, or seed the archive in ${join(CACHE, "archives")}`,
+      );
+    }
+    throw error;
+  }
 }
 
 async function archive(name: string, pin: { url?: string; sha256: string; seeds: string[] }): Promise<string> {
@@ -118,23 +166,7 @@ async function archive(name: string, pin: { url?: string; sha256: string; seeds:
   mkdirSync(join(CACHE, "archives"), { recursive: true });
   let bytes: Uint8Array | undefined = pin.seeds.filter(existsSync).map((s) => readFileSync(s)).find((b) => sha256(b) === pin.sha256);
   if (!bytes && !pin.url) throw new Error(`${name}: not in the cache and no download for it; seed it from one of:\n  ${pin.seeds.join("\n  ")}\n(the qualification run vendors it; SPROUTD_PORFFOR_PATCHED_TARBALL names a file)`);
-  if (!bytes && pin.url) {
-    const timeoutMs = downloadTimeoutMs();
-    console.error(`downloading ${name} from ${pin.url} (giving up after ${timeoutMs} ms; SPROUTD_DOWNLOAD_TIMEOUT_MS changes that)`);
-    try {
-      const response = await fetch(pin.url, { signal: AbortSignal.timeout(timeoutMs) });
-      if (!response.ok) throw new Error(`${name}: HTTP ${response.status} from ${pin.url}`);
-      bytes = new Uint8Array(await response.arrayBuffer());
-    } catch (error) {
-      if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) {
-        throw new Error(
-          `${name}: downloading ${pin.url} did not finish within ${timeoutMs} ms; check the connection, ` +
-            `raise SPROUTD_DOWNLOAD_TIMEOUT_MS, or seed the archive in ${join(CACHE, "archives")}`,
-        );
-      }
-      throw error;
-    }
-  }
+  if (!bytes && pin.url) bytes = await downloadPinnedArchive(name, pin.url);
   if (!bytes) throw new Error(`${name}: no bytes`);
   const digest = sha256(bytes);
   if (digest !== pin.sha256) throw new Error(`${name}: sha256 ${digest}, pinned ${pin.sha256}`);

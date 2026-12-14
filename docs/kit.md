@@ -186,7 +186,9 @@ the ones ziglang.org publishes), and keeps Zig's licence files with it. The
 hosts `hostTargets` names are `linux-x64`, `linux-arm64`, `macos-arm64` and
 `macos-x64`. A machine that cannot reach ziglang.org sets
 `SPROUTD_ZIG_MIRROR` to a base that serves `<mirror>/0.16.0/<archive>` as
-`ziglang.org/download` does (the pinned SHA-256 is checked either way), or
+`ziglang.org/download` does (the pinned SHA-256 is checked either way; a base
+with credentials, a query or a fragment in it is refused, since the download
+URL is printed), or
 `SPROUTD_ZIG` to a Zig 0.16.0 binary and skips the download. Every
 pinned-input download gives up after five minutes with a message naming the
 URL; `SPROUTD_DOWNLOAD_TIMEOUT_MS` changes that.
