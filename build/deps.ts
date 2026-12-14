@@ -45,7 +45,7 @@ export const PORFFOR_MANIFEST: PatchedManifest = new Proxy({} as PatchedManifest
 // without a sibling checkout; the sha256 check in archive() fails loudly if this commit no longer holds the bytes.
 // Also the commit the compile kit takes the runtime's wrap.ts and source.ts from, so both come from the tree the
 // generation was built with (build/kit.ts imports this pin; it does not keep one of its own).
-export const PORFFOR_PACKAGES_COMMIT = "d029ac467a2b4be40eda69a55d349b4f0587229c";
+export const PORFFOR_PACKAGES_COMMIT = "ccadb535393c194a2444513e2ad6d3ba1bee4889";
 export const PORFFOR = {
   get channel() { return loadManifest().upstream.channel; },
   /** The upstream commit the series is applied to. */
@@ -90,17 +90,83 @@ const ZIG_SHA256: Record<string, string> = {
 
 const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 
+// A download may not hang a compile forever: five minutes by default (the Zig tarball is the
+// largest pinned input, ~55 MB), SPROUTD_DOWNLOAD_TIMEOUT_MS to change it. The whole transfer
+// counts, not just connecting, so a stalled body also gives up.
+export function downloadTimeoutMs(value: string | undefined = process.env.SPROUTD_DOWNLOAD_TIMEOUT_MS): number {
+  if (value === undefined) return 300_000;
+  if (!/^[0-9]+$/.test(value) || Number(value) === 0) {
+    throw new Error(`SPROUTD_DOWNLOAD_TIMEOUT_MS=${value}: expected a positive number of milliseconds`);
+  }
+  return Number(value);
+}
+
+// Where the Zig tarball comes from: ziglang.org, or SPROUTD_ZIG_MIRROR, a base that serves
+// <mirror>/<version>/<archive> as ziglang.org/download does. The pinned SHA-256 is checked
+// either way, so a mirror needs no trust beyond availability. A base with userinfo
+// (user:password@host) is refused: the download line prints the URL, so credentials in it
+// would end up in logs. A query or fragment is refused too, since the version and archive
+// name are appended to the base and either would break the download URL. A refused value is
+// never echoed back, for the same reason as the userinfo refusal.
+export function zigDownloadUrl(name: string, mirror: string | undefined = process.env.SPROUTD_ZIG_MIRROR): string {
+  const base = mirror?.trim().replace(/\/+$/, "");
+  if (base) {
+    let url: URL | undefined;
+    try {
+      url = new URL(base);
+    } catch {
+      // Refused by the check below.
+    }
+    if (!url || !/^https?:\/\/[^/]/.test(base) || (url.protocol !== "http:" && url.protocol !== "https:") || !url.hostname) {
+      throw new Error("SPROUTD_ZIG_MIRROR: expected an http(s) base such as https://mirror.example/zig/download");
+    }
+    const authority = base.slice(base.indexOf("://") + 3).split("/")[0] ?? "";
+    if (url.username || url.password || authority.includes("@")) {
+      throw new Error(
+        "SPROUTD_ZIG_MIRROR: expected a base without userinfo (user:password@host); " +
+          "the download URL is printed, so credentials in it would end up in logs",
+      );
+    }
+    if (base.includes("?") || base.includes("#")) {
+      throw new Error(
+        "SPROUTD_ZIG_MIRROR: expected a base without a query (?) or fragment (#); " +
+          "the version and archive name are appended to it",
+      );
+    }
+  }
+  return `${base || "https://ziglang.org/download"}/${ZIG_VERSION}/${name}.tar.xz`;
+}
+
+// One pinned-input download: it says what it is fetching, and gives up after timeoutMs
+// (downloadTimeoutMs() unless the caller says otherwise) instead of waiting with no output.
+export async function downloadPinnedArchive(
+  name: string,
+  url: string,
+  timeoutMs: number = downloadTimeoutMs(),
+): Promise<Uint8Array> {
+  console.error(`downloading ${name} from ${url} (giving up after ${timeoutMs} ms; SPROUTD_DOWNLOAD_TIMEOUT_MS changes that)`);
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+    if (!response.ok) throw new Error(`${name}: HTTP ${response.status} from ${url}`);
+    return new Uint8Array(await response.arrayBuffer());
+  } catch (error) {
+    if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) {
+      throw new Error(
+        `${name}: downloading ${url} did not finish within ${timeoutMs} ms; check the connection, ` +
+          `raise SPROUTD_DOWNLOAD_TIMEOUT_MS, or seed the archive in ${join(CACHE, "archives")}`,
+      );
+    }
+    throw error;
+  }
+}
+
 async function archive(name: string, pin: { url?: string; sha256: string; seeds: string[] }): Promise<string> {
   const path = join(CACHE, "archives", name);
   if (existsSync(path) && sha256(readFileSync(path)) === pin.sha256) return path;
   mkdirSync(join(CACHE, "archives"), { recursive: true });
   let bytes: Uint8Array | undefined = pin.seeds.filter(existsSync).map((s) => readFileSync(s)).find((b) => sha256(b) === pin.sha256);
   if (!bytes && !pin.url) throw new Error(`${name}: not in the cache and no download for it; seed it from one of:\n  ${pin.seeds.join("\n  ")}\n(the qualification run vendors it; SPROUTD_PORFFOR_PATCHED_TARBALL names a file)`);
-  if (!bytes && pin.url) {
-    const response = await fetch(pin.url);
-    if (!response.ok) throw new Error(`${name}: HTTP ${response.status} from ${pin.url}`);
-    bytes = new Uint8Array(await response.arrayBuffer());
-  }
+  if (!bytes && pin.url) bytes = await downloadPinnedArchive(name, pin.url);
   if (!bytes) throw new Error(`${name}: no bytes`);
   const digest = sha256(bytes);
   if (digest !== pin.sha256) throw new Error(`${name}: sha256 ${digest}, pinned ${pin.sha256}`);
@@ -149,7 +215,7 @@ export async function sqlite(): Promise<string> {
   return extract(await archive("sqlite-amalgamation-3500400.zip", SQLITE), join(CACHE, "sqlite-3.50.4"), "sqlite-amalgamation-3500400");
 }
 
-/** Zig 0.16.0 for this machine; SPROUTD_ZIG overrides. */
+/** Zig 0.16.0 for this machine; SPROUTD_ZIG overrides, SPROUTD_ZIG_MIRROR moves the download. */
 export async function zig(): Promise<string> {
   if (process.env.SPROUTD_ZIG) return process.env.SPROUTD_ZIG;
   const arch = process.arch === "arm64" ? "aarch64" : "x86_64";
@@ -157,7 +223,7 @@ export async function zig(): Promise<string> {
   const key = `${arch}-${os}`;
   const name = `zig-${key}-${ZIG_VERSION}`;
   const file = await archive(`${name}.tar.xz`, {
-    url: `https://ziglang.org/download/${ZIG_VERSION}/${name}.tar.xz`,
+    url: zigDownloadUrl(name),
     sha256: ZIG_SHA256[key],
     seeds: [join(CLI_CACHE, `zig-archive-${ZIG_VERSION}-${key}.tar.xz`)],
   });

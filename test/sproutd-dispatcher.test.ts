@@ -1398,3 +1398,74 @@ test("with inotifywait the whole outside assets directory is watched (-r), and a
   expect(alive(Number(pid))).toBe(false);
   expect(lingering(l)).toEqual([]);
 }, 60_000);
+
+test("build --out copies an assets.directory outside the project and rewrites the output wrangler file to name the copy", () => {
+  const l = layout();
+  const a = sharedAssets(l);
+  // A comment, a trailing comma and a "directory" that is not the assets one: only the assets value is rewritten.
+  writeFileSync(join(a.app, "wrangler.jsonc"), `{\n  // the framework writes its client beside the server folder\n  "name": "app", "main": "src/index.js",\n  "vars": { "directory": "../decoy" },\n  "assets": { "directory": "../shared-assets", "binding": "ASSETS", },\n}\n`);
+  // Dot-names and symlinks are not copied, as the kit does not bake them: no .env, .git or link out of the folder.
+  writeFileSync(join(a.dir, ".env"), "not copied");
+  mkdirSync(join(a.dir, ".git"));
+  writeFileSync(join(a.dir, ".git/config"), "[core]\n");
+  writeFileSync(join(a.dir, "css/.hidden"), "h");
+  symlinkSync(join(a.dir, "css"), join(a.dir, "img/linked-css"));
+  const r = run(l, ["build", "./mono/app", "--out", "./release/app"]);
+  expect(r.code).toBe(0);
+  expect(r.err).not.toContain("has static assets");
+  expect(readFileSync(join(l.dir, "release/app/shared-assets/index.html"), "utf8")).toBe("<h1>one</h1>");
+  expect(readFileSync(join(l.dir, "release/app/shared-assets/_headers"), "utf8")).toContain("X-A: 1");
+  for (const skipped of [".env", ".git", ".hidden", "css/.hidden", "link.html", "img/linked-css"]) {
+    expect(existsSync(join(l.dir, "release/app/shared-assets", skipped))).toBe(false);
+  }
+  // The copy carries the marker that lets a rebuild replace it (and only it).
+  expect(existsSync(join(l.dir, "release/app/shared-assets/.sproutd-assets-copy"))).toBe(true);
+  expect(readFileSync(join(l.dir, "release/app/shared-assets/css/site.css"), "utf8")).toBe("body{}");
+  expect(readFileSync(join(l.dir, "release/app/shared-assets/img/icons/a b.txt"), "utf8")).toBe("icon");
+  const written = readFileSync(join(l.dir, "release/app/wrangler.jsonc"), "utf8");
+  expect(written).toContain(`"assets": { "directory": "./shared-assets", "binding": "ASSETS", }`);
+  expect(written).toContain(`"vars": { "directory": "../decoy" }`);
+  expect(written).toContain("// the framework writes its client beside the server folder");
+  // The source wrangler file is not touched.
+  expect(readFileSync(join(a.app, "wrangler.jsonc"), "utf8")).toContain(`"directory": "../shared-assets"`);
+  // A rebuild replaces the copy: a deleted asset does not linger, an edited one follows.
+  rmSync(join(a.dir, "css/site.css"));
+  writeFileSync(join(a.dir, "index.html"), "<h1>two</h1>");
+  const again = run(l, ["build", "./mono/app", "--out", "./release/app"]);
+  expect(again.code).toBe(0);
+  expect(again.err).not.toContain("has static assets");
+  expect(existsSync(join(l.dir, "release/app/shared-assets/css/site.css"))).toBe(false);
+  expect(readFileSync(join(l.dir, "release/app/shared-assets/index.html"), "utf8")).toBe("<h1>two</h1>");
+  // An absolute assets.directory outside the project is copied and rewritten the same way.
+  writeFileSync(join(a.app, "wrangler.jsonc"), `{ "name": "app", "main": "src/index.js", "assets": { "directory": ${JSON.stringify(a.dir)}, "binding": "ASSETS" } }\n`);
+  const abs = run(l, ["build", "./mono/app", "--out", "./release/abs"]);
+  expect(abs.code).toBe(0);
+  expect(abs.err).not.toContain("has static assets");
+  expect(readFileSync(join(l.dir, "release/abs/shared-assets/index.html"), "utf8")).toBe("<h1>two</h1>");
+  expect(readFileSync(join(l.dir, "release/abs/wrangler.jsonc"), "utf8")).toContain(`"directory": "./shared-assets"`);
+});
+
+test("build --out into a non-empty folder refuses to replace a folder sproutd did not make, and leaves it untouched", () => {
+  const l = layout();
+  sharedAssets(l);
+  // --out points at a folder the user already uses, holding a folder with the assets directory's name (the --out .
+  // case, with an assets folder named src or dist): replacing the copy must not delete it.
+  mkdirSync(join(l.dir, "release/app/shared-assets/nested"), { recursive: true });
+  writeFileSync(join(l.dir, "release/app/shared-assets/keep.txt"), "mine");
+  writeFileSync(join(l.dir, "release/app/shared-assets/nested/keep.txt"), "mine too");
+  const r = run(l, ["build", "./mono/app", "--out", "./release/app"]);
+  expect(r.code).not.toBe(0);
+  expect(r.err).toContain("refusing to replace");
+  expect(r.err).toContain("not made by sproutd");
+  expect(readFileSync(join(l.dir, "release/app/shared-assets/keep.txt"), "utf8")).toBe("mine");
+  expect(readFileSync(join(l.dir, "release/app/shared-assets/nested/keep.txt"), "utf8")).toBe("mine too");
+  expect(existsSync(join(l.dir, "release/app/shared-assets/index.html"))).toBe(false);
+  // No staged temp folder is left behind in the output.
+  expect(readdirSync(join(l.dir, "release/app")).filter((f) => f.startsWith(".sproutd-assets-"))).toEqual([]);
+  // An empty folder of that name holds nothing to lose, so the copy may take its place.
+  rmSync(join(l.dir, "release/app/shared-assets"), { recursive: true });
+  mkdirSync(join(l.dir, "release/app/shared-assets"), { recursive: true });
+  const again = run(l, ["build", "./mono/app", "--out", "./release/app"]);
+  expect(again.code).toBe(0);
+  expect(readFileSync(join(l.dir, "release/app/shared-assets/index.html"), "utf8")).toBe("<h1>one</h1>");
+});
