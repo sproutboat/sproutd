@@ -28,7 +28,7 @@ curl -fsSL https://sproutboat.com/sproutd/install.sh | sh
 ```
 
 The script ([scripts/install.sh](scripts/install.sh)) finds the newest final release when it runs
-(a release candidate is never it; `--version 2026.12.10` or `SPROUTD_VERSION=2026.12.10` installs a
+(a release candidate is never it; `--version 2026.12.14` or `SPROUTD_VERSION=2026.12.14` installs a
 specific one), downloads the daemon and the compile kit from that GitHub release and checks both against the release's SHA-256 files. The installer
 brings its own Bun for compiling: it downloads Bun 1.4.5 from Bun's GitHub release and checks it
 against a pinned SHA-256. It installs everything under `~/.local` (`--prefix DIR` for another
