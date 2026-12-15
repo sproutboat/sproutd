@@ -2,14 +2,16 @@
 
 `sproutd` ships as a dated version, like workerd: the version is the date,
 `YYYY.MM.DD` (for example `2026.12.15`). There is no semver. A release is a
-GitHub release with the runtime and the compile kit for each platform (Linux x86-64 and Linux arm64).
+GitHub release with the runtime and the compile kit for each platform (Linux x86-64 and Linux arm64), and the release publishes a
+container image for both (docs/container.md).
 
 ## Tag scheme
 
 - A release tag is `vYYYY.MM.DD`, for example `v2026.12.15`.
 - The release is named `sproutd YYYY.MM.DD`. Its runtime tarballs are `sproutd-YYYY.MM.DD-linux-x64.tar.gz` and
   `sproutd-YYYY.MM.DD-linux-arm64.tar.gz`, and its compile kits `sproutd-kit-YYYY.MM.DD.tar.gz` (x86-64, the name every release has had) and
-  `sproutd-kit-YYYY.MM.DD-linux-arm64.tar.gz`. Releases before the one that added arm64 have the x86-64 files only.
+  `sproutd-kit-YYYY.MM.DD-linux-arm64.tar.gz`. The images are `ghcr.io/sproutboat/sproutd:YYYY.MM.DD` (with the compiler) and
+  `:YYYY.MM.DD-slim` (serve only). Releases before the one that added arm64 have the x86-64 files only.
 - The version is the UTC date the release ships. The first release of a day is the plain date (`v2026.12.10`); a later release on the same day adds `.1`, `.2` and so on (`v2026.12.10.1`). `sort -V` orders final releases: 2026.12.10 < 2026.12.10.1 < 2026.12.11.
 - A release candidate adds `-rc.K` to the version it is a candidate for: `v2026.12.10-rc.1`, `v2026.12.10.3-rc.2`. K is a positive integer without leading zeros, and only the lower-case `-rc.` is a candidate (`-rc.0`, `-rc.01`, `-rc`, `-RC.1`, `-rc.1.2` and `-beta.1` are not versions). A candidate sorts before its own final release, as a semver pre-release does: 2026.12.10-rc.1 < 2026.12.10-rc.2 < 2026.12.10 < 2026.12.10.1-rc.1 < 2026.12.10.1. Do not use `sort -V` to order candidates: it does not implement pre-release ordering.
 - A candidate is a GitHub **pre-release** and is never "latest": the installer's lookup of the latest release (no version given, or `--version latest`) and the releases page's latest badge never point at one, and the installer refuses a latest that is a candidate. Installing one takes its version, `--version 2026.12.10-rc.1` or `SPROUTD_VERSION=2026.12.10-rc.1`. Files are named as for a final release (`sproutd-2026.12.10-rc.1-linux-x64.tar.gz`).
@@ -45,9 +47,11 @@ which does this automatically, for a candidate and for a final release alike:
    two tarballs only.
 8. The release gate, in a job of its own on a clean GitHub-hosted Linux runner of each architecture, after the release is published
    (`test/release-gate.sh`, below). It installs the release from its public assets and compiles and serves real apps. A failure fails the run.
+9. The container images (below): built from the release's own tarball and kit on a runner of each architecture, smoke-tested, pushed by digest, joined
+   into one multi-arch tag, and tested again as pulled from the registry. `:latest` and `:slim` move only when a final release's gates have passed.
 
 The workflow is triggered only by a pushed tag and never by `pull_request`, so a
-fork's code cannot run it. It uses the automatic `GITHUB_TOKEN` and one
+fork's code cannot run it. It uses the automatic `GITHUB_TOKEN` (with `packages: write` only in the jobs that push images) and one
 repository secret, `KIT_PRIVATE_NAMES`. That secret is a list of names and holds no
 credential (see "Cutting a release").
 
@@ -96,7 +100,7 @@ The flow, one candidate at a time:
   - The post's "Thanks to N contributors!" list comes from `bun scripts/contributors.ts vPREVIOUS...vVERSION --write` in the site repository.
   - Its address is `/blog/sproutd-<VERSION with dashes>` (`sproutd-2026-12-15`). The draft uses a placeholder version; on release day set the real one in `release`, `title`, the file and transcript folder names and `run_sprout_first` (the site's AGENTS.md, "Release posts", lists them; its tests check the title and file name).
 
-A final release is published with `--latest=false`, so the installer (which installs GitHub's latest release) keeps installing the previous release while the final's gate runs. When the gate passes, the `mark-latest` job makes it latest. If the gate fails, `mark-failed-final` marks it a do-not-use pre-release and it never becomes latest (the last bullet below). To make a final latest by hand (for example after re-running a flaky gate): `gh release edit vVERSION -R sproutboat/sproutd --latest`.
+A final release is published with `--latest=false`, so the installer (which installs GitHub's latest release) keeps installing the previous release while the final's gates run. When both gates (the release gate and the image gate, below) pass, the `mark-latest` job makes it latest and `mark-latest-images` moves `:latest` and `:slim` to it. If a gate fails, `mark-failed-final` marks the release a do-not-use pre-release and it never becomes latest (the last bullet below). To make a final latest by hand (for example after re-running a flaky gate): `gh release edit vVERSION -R sproutboat/sproutd --latest`.
 
 ### The release gate
 
@@ -121,6 +125,22 @@ re-test must compile and serve a real app and answer requests. The gate does thi
   reason at the top of its notes, so GitHub's latest stays on the last good release, and ship a fixed one as the next version.
   For a final release the `mark-failed-final` job does this by itself when the gate fails; check it ran, then fix and cut the next
   candidate.
+
+### The container images
+
+Each release publishes two images to `ghcr.io/sproutboat/sproutd` (docs/container.md; the recipe is `docker/slim.Dockerfile`, `docker/full.Dockerfile` and `docker/build.sh`):
+
+- `:VERSION` is the full image (daemon, compile kit, Bun) and `:VERSION-slim` the serve-only one, each a multi-arch index of `linux/amd64` and `linux/arm64`.
+- Each architecture is built on a runner of that architecture, from the release's own runtime tarball and kit (the bytes the release publishes), tested
+  with `test/container-smoke.sh` (the full image compiles an app, both images serve it, the slim one on a read-only root file system as uid 65532, a clean
+  `docker stop`, state kept across a restart), and only then pushed, by digest. `images-manifest` joins the two digests under the version tags.
+- The image gate pulls the published tags on a runner of each architecture and runs the same smoke test against them.
+- `:latest` and `:slim` move in `mark-latest-images`, only for a final release and only after both gates passed. A release candidate has its version tags only.
+- A package GitHub creates is private until it is made public: after the first release that publishes it, set `sproutd` public in the package settings
+  (Package settings, Danger zone, Change visibility). Nothing in the workflow can do that.
+- On pull requests `ci.yml` builds both images for both architectures from the packed release files and runs the same smoke test, with nothing pushed.
+- The Dockerfiles pin their base images (`debian:bookworm-slim`, `gcr.io/distroless/base-debian12:nonroot`) by the digest of the multi-arch index, and Bun by the version and SHA-256 in
+  `scripts/install.sh`. To move a base, change the digest in both Dockerfiles; `docker buildx imagetools inspect IMAGE:TAG` prints it.
 
 ### The website and the installer
 
@@ -216,7 +236,8 @@ cannot decide what to do when `gh` is missing, signed out, or the release is old
 
 ## What a release contains
 
-- The release has the runtime and the compile kit for Linux x86-64 and Linux arm64 (glibc, `linux-x64` and `linux-arm64` in the file names).
+- The release has the runtime and the compile kit for Linux x86-64 and Linux arm64 (glibc, `linux-x64` and `linux-arm64` in the file names), and the
+  container images for both.
 - The release is the **open-mode** binary: `sproutd serve` runs the open sandbox
   provider (rlimits only; no per-app uids, cgroups, Landlock or seccomp). The
   hardened multi-tenant provider ships separately and is not part of the release.

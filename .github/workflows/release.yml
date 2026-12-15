@@ -1,13 +1,15 @@
 name: release
 
 # Build the open-mode `sproutd` binary for Linux x86-64 and arm64 and publish it as a GitHub release, with SLSA provenance attestations
-# over the runtime tarballs, the compile kits, the checksums file and scripts/install.sh.
+# over the runtime tarballs, the compile kits, the checksums file and scripts/install.sh, and publish the container images
+# (ghcr.io/sproutboat/sproutd, a multi-arch :VERSION and :VERSION-slim).
 #
 # Runs only when a version tag is pushed: vYYYY.MM.DD (e.g. v2026.12.15), vYYYY.MM.DD.N for a later release the same day, or either
 # with -rc.K for a release candidate (v2026.12.15-rc.1). A candidate is built, packed and published like a final release, as a
-# GitHub pre-release that is never "latest". After the release is
+# GitHub pre-release that is never "latest", and its images get only their version tags (never :latest or :slim). After the release is
 # published, the gate job installs it from its public assets on a clean machine of each architecture and compiles and serves real apps
-# (test/release-gate.sh); a failure fails the run. Nothing here tells sproutboat.com about a release: the installer it serves asks GitHub for the latest final release
+# (test/release-gate.sh), and the image gate runs the container smoke test (test/container-smoke.sh) against the published images; a failure
+# fails the run. Nothing here tells sproutboat.com about a release: the installer it serves asks GitHub for the latest final release
 # when a user runs it. The tag scheme and the release steps are documented in RELEASING.md.
 #
 # Security posture, on purpose:
@@ -16,11 +18,12 @@ name: release
 #   - GitHub-hosted runners (ubuntu-latest, ubuntu-24.04-arm), never a self-hosted runner: this
 #     workflow publishes the binary from the exported tree alone.
 #   - The automatic GITHUB_TOKEN does everything. Only the release job
-#     (which runs `gh`, no third-party code) can write contents; the attest job can only request an OIDC token and record attestations
-#     (it reads the published release and one file of the tagged commit, and writes nothing to the repository).
+#     (which runs `gh`, no third-party code) can write contents; the jobs that push images are the only ones that write packages
+#     (plain `docker`, no third-party action); the attest job can only request an OIDC token and record attestations (it reads the
+#     published release and one file of the tagged commit, and writes nothing to the repository).
 #     The repository secret KIT_PRIVATE_NAMES is a list of names (masked in
 #     logs), not a credential.
-#   - Every action is pinned by its full commit SHA.
+#   - Every action is pinned by its full commit SHA, and the one container image the image builds run on (BuildKit) by its digest.
 on:
   push:
     tags:
@@ -42,6 +45,8 @@ env:
   # rather than read from github.repository, so it stays right while the tree is cut in a private repository of another
   # name and after any rename. gh commands below still act on github.repository, where the run actually is.
   PUBLIC_REPOSITORY: sproutboat/sproutd
+  # The container image, written out for the same reason.
+  IMAGE: ghcr.io/sproutboat/sproutd
 
 jobs:
   # One build per architecture, each on a runner of its own architecture (no cross-compiling, no emulation): x86-64 and aarch64 have
@@ -243,7 +248,7 @@ jobs:
           # A final release is published NOT latest too: the installer follows GitHub's latest, so a final becomes latest only after its
           # gate passes (the mark-latest job below). Until then `install.sh` keeps installing the previous release.
           flags=(--latest=false)
-          notes="sproutd ${VERSION} for Linux x86-64 and arm64 (open mode), built from ${GITHUB_SHA} by .github/workflows/release.yml."
+          notes="sproutd ${VERSION} for Linux x86-64 and arm64 (open mode), built from ${GITHUB_SHA} by .github/workflows/release.yml. Container images: ${IMAGE}:${VERSION} (with the compiler) and ${IMAGE}:${VERSION}-slim (serve only), for linux/amd64 and linux/arm64."
           case "$VERSION" in
             *-rc.*) flags=(--prerelease --latest=false); notes="Release candidate. $notes It is tested by the release gate before the final release is tagged on the same commit; do not use it in production." ;;
           esac
@@ -370,11 +375,154 @@ jobs:
           GATE_REF: ${{ github.sha }}
         run: bash test/release-gate.sh "${TAG#v}"
 
-  # A final release whose gate passed becomes GitHub's "latest", which is what `install.sh` installs when it is not told a version. It was
-  # published with --latest=false, so users never get a final before its gate has passed. A candidate never reaches this job.
+  # The container images, per architecture on a runner of that architecture (no emulation), built from the release's own tarball and kit.
+  # Each image is built and tested (test/container-smoke.sh: compile with the full image, serve with the slim one, a read-only root file system,
+  # a clean stop) before it is pushed, and pushed by digest, with no tag: images-manifest joins the two architectures under the version tags.
+  images:
+    name: images (${{ matrix.arch }})
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write      # push the images to ghcr.io
+    env:
+      TAG: ${{ github.ref_name }}
+      ARCH: ${{ matrix.arch }}
+      REGISTRY_TOKEN: ${{ github.token }}
+      REGISTRY_USER: ${{ github.actor }}
+    steps:
+      - name: Check out sproutd
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Download this architecture's release files
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: sproutd-linux-${{ matrix.arch }}
+          path: dist
+
+      # A builder that can push by digest. BuildKit is pinned by the digest of its image index (moby/buildkit v0.26.0).
+      - name: Set up the builder
+        run: docker buildx create --name sproutd --driver docker-container --driver-opt image=moby/buildkit:v0.26.0@sha256:93da6a53287490dd3b35952f73a109654ed9f260f2e6434db925125fa3ac6b2a --use
+
+      - name: Build both images
+        run: |
+          set -eu
+          VERSION="${TAG#v}"
+          docker/build.sh slim dist "$VERSION" "$ARCH" --tag sproutd-release:slim --load
+          docker/build.sh full dist "$VERSION" "$ARCH" --tag sproutd-release:full --load
+          docker image ls sproutd-release
+
+      - name: Smoke test the images
+        run: bash test/container-smoke.sh sproutd-release:full sproutd-release:slim
+
+      - name: Push both images by digest
+        run: |
+          set -eu
+          VERSION="${TAG#v}"
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$REGISTRY_USER" --password-stdin
+          mkdir -p digests
+          for variant in full slim; do
+            docker/build.sh "$variant" dist "$VERSION" "$ARCH" --provenance=false --sbom=false \
+              --output "type=image,name=${IMAGE},push-by-digest=true,name-canonical=true,push=true" --metadata-file "meta-${variant}.json"
+            digest="$(jq -r '."containerimage.digest"' "meta-${variant}.json")"
+            case "$digest" in sha256:[0-9a-f]*) ;; *) echo "::error::no digest for the ${variant} image"; exit 1 ;; esac
+            printf '%s\n' "$digest" > "digests/${variant}-${ARCH}"
+            echo "${variant} ${ARCH}: ${digest}"
+          done
+
+      - name: Upload the digests
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: image-digests-${{ matrix.arch }}
+          path: digests/*
+          if-no-files-found: error
+          retention-days: 7
+
+  # The multi-arch tags. :VERSION is the full image, :VERSION-slim the serve-only one. Nothing here moves :latest or :slim.
+  images-manifest:
+    needs: images
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    env:
+      TAG: ${{ github.ref_name }}
+      REGISTRY_TOKEN: ${{ github.token }}
+      REGISTRY_USER: ${{ github.actor }}
+    steps:
+      - name: Download the digests
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: image-digests-*
+          merge-multiple: true
+          path: digests
+
+      - name: Tag the multi-arch images
+        run: |
+          set -eu
+          VERSION="${TAG#v}"
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$REGISTRY_USER" --password-stdin
+          docker buildx imagetools create -t "${IMAGE}:${VERSION}" "${IMAGE}@$(cat digests/full-x64)" "${IMAGE}@$(cat digests/full-arm64)"
+          docker buildx imagetools create -t "${IMAGE}:${VERSION}-slim" "${IMAGE}@$(cat digests/slim-x64)" "${IMAGE}@$(cat digests/slim-arm64)"
+          docker buildx imagetools inspect "${IMAGE}:${VERSION}"
+          docker buildx imagetools inspect "${IMAGE}:${VERSION}-slim"
+
+  # The published images, tested the way users get them: pulled by tag on a runner of each architecture, then the same smoke test.
+  image-gate:
+    name: image gate (${{ matrix.arch }})
+    needs: images-manifest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: read
+    env:
+      TAG: ${{ github.ref_name }}
+      REGISTRY_TOKEN: ${{ github.token }}
+      REGISTRY_USER: ${{ github.actor }}
+    steps:
+      - name: Check out the smoke test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          sparse-checkout: test/container-smoke.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: "Gate: pull the published images and run the smoke test"
+        run: |
+          set -eu
+          VERSION="${TAG#v}"
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$REGISTRY_USER" --password-stdin
+          docker pull "${IMAGE}:${VERSION}"
+          docker pull "${IMAGE}:${VERSION}-slim"
+          docker image ls "${IMAGE}"
+          bash test/container-smoke.sh "${IMAGE}:${VERSION}" "${IMAGE}:${VERSION}-slim"
+
+  # A final release whose gates passed becomes GitHub's "latest", which is what `install.sh` installs when it is not told a version. It was
+  # published with --latest=false, so users never get a final before its gates have passed. A candidate never reaches this job.
   mark-latest:
-    needs: gate
-    if: ${{ needs.gate.result == 'success' && !contains(github.ref_name, '-rc.') }}
+    needs: [gate, image-gate]
+    if: ${{ needs.gate.result == 'success' && needs.image-gate.result == 'success' && !contains(github.ref_name, '-rc.') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -386,13 +534,36 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --latest
 
+  # The same for the images: :latest and :slim move to the new final release only after both gates passed.
+  mark-latest-images:
+    needs: [gate, image-gate]
+    if: ${{ needs.gate.result == 'success' && needs.image-gate.result == 'success' && !contains(github.ref_name, '-rc.') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    env:
+      TAG: ${{ github.ref_name }}
+      REGISTRY_TOKEN: ${{ github.token }}
+      REGISTRY_USER: ${{ github.actor }}
+    steps:
+      - name: Move :latest and :slim
+        run: |
+          set -eu
+          VERSION="${TAG#v}"
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$REGISTRY_USER" --password-stdin
+          docker buildx imagetools create -t "${IMAGE}:latest" "${IMAGE}:${VERSION}"
+          docker buildx imagetools create -t "${IMAGE}:slim" "${IMAGE}:${VERSION}-slim"
+
   # A final release whose gate failed stays published (tags are immutable), but must not become "latest" (it was published with
   # --latest=false): mark it a pre-release and
   # put "Do not use" with the gate run at the top of its notes, so GitHub's latest falls back to the last good release. A candidate
-  # is a pre-release already. This is the only job here with write access, and it runs only after a failed gate on a final tag.
+  # is a pre-release already. This is the only job here with write access to the release, and it runs only after a failed gate or a failed
+  # image step on a final tag. (:latest and :slim never moved, so the images need nothing.)
   mark-failed-final:
-    needs: gate
-    if: ${{ always() && needs.gate.result == 'failure' && !contains(github.ref_name, '-rc.') }}
+    needs: [gate, images, images-manifest, image-gate]
+    if: ${{ always() && (needs.gate.result == 'failure' || needs.images.result == 'failure' || needs.images-manifest.result == 'failure' || needs.image-gate.result == 'failure') && !contains(github.ref_name, '-rc.') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -405,5 +576,5 @@ jobs:
         run: |
           set -eu
           notes=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json body -q .body)
-          printf '%s\n\n%s\n' "Do not use: the release gate failed ($RUN_URL). Use the latest release instead." "$notes" > notes.md
+          printf '%s\n\n%s\n' "Do not use: the release gate or the image checks failed ($RUN_URL). Use the latest release instead." "$notes" > notes.md
           gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --prerelease --latest=false --notes-file notes.md

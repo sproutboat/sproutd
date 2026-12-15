@@ -37,6 +37,7 @@ Three processes matter:
 | `docs/` | `operations.md` (config, limits, generations), `bindings.md`, `websockets.md` |
 | `inputs/`, `vendor/` | Pinned inputs and the vendored toolchain, with origins in `inputs/PROVENANCE.md`. `inputs/shared-prelude.js` is generated, about 25,000 lines: skim it, do not review it line by line |
 | `deploy/systemd/` | Unit files for the daemon |
+| `docker/` | The container images: `slim.Dockerfile` (serve only), `full.Dockerfile` (with the compiler) and `build.sh`; docs in `docs/container.md` |
 
 Read `README.md` (design and limits) and `docs/operations.md` first.
 
