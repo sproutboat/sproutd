@@ -9,7 +9,8 @@
 // served by the frontend: routing, HTML handling, not-found handling, run_worker_first, conditional and range requests, large files, live edits, hostile paths);
 // section 13: the quiet output (the serving line and one line per app by default; --verbose and SPROUTD_VERBOSE=1 bring the rest back; no colour).
 // Section 15: an app's own listen port (wrangler dev.port) beside hostname routing: two apps on two ports and one by hostname, a clash, a privileged port and the main
-// port refused, a reload that adds, moves and removes ports, keep-alive connections, a restart and a port another program holds.
+// port refused (a warning on the reload row: the app is deployed all the same), the main port (an info line, no listener), a reload that adds, moves and removes ports,
+// keep-alive connections, a restart, a port another program holds and the public-bind warning.
 // Section 14: releases (apps/NAME/current -> releases/TS, secrets.env in the app folder), POST /reload/ID and its rows, a switch of current under load and a request in flight
 // across it, and the daemon's probation (a build rolled back by the daemon is shown on GET /apps and is not deployed again while the folder holds it).
 // The runs of the other sections pass --verbose, so what they read from stderr (the notes, the isolation report, the admin API line) is there.
@@ -1026,10 +1027,20 @@ function keepAlive(port: number) {
     check("the refused app is still served by hostname", (await main("dd.test")).body === "dd v1");
     check("a port below 1024 is refused with the reason, the app is served by hostname", /ff: port 80 is below 1024/.test(r.stderr()) && (await main("ff.test")).body === "ff v1", r.stderr().split("\n").filter((l) => l.includes("ff")).join("|"));
     check("the start lines show each port beside the routes", r.stderr().includes(`aa <- aa.test and http://127.0.0.1:${P1}`) && r.stderr().includes(`bb <- bb.test and http://127.0.0.1:${P2}`), r.stderr().split("\n").filter((l) => l.includes("<-")).join("|"));
-    // The reload row of the refused app says so, with both names; the CLI exits 1.
+    // The reload row of the refused app carries a warning with both names; a refused port is no refusal of the app: nothing else changed, so "unchanged", and the CLI exits 0.
     const dd = await api(stateDir, "POST", "/reload/dd");
-    check("POST /reload/dd: refused, naming both apps", dd.json?.result === "refused" && /held by app "aa"; app "dd" cannot have it/.test(dd.json?.reason ?? ""), dd.text);
-    check("`sproutd reload dd` exits 1 for it", cli(stateDir, "reload", "dd").status === 1);
+    const ddWarn = dd.json?.warnings?.[0];
+    check("POST /reload/dd: unchanged, with a port warning naming both apps", dd.json?.result === "unchanged" && dd.json?.reason === null && dd.json?.warnings?.length === 1 && ddWarn?.kind === "port" && ddWarn?.port === P1 && ddWarn?.reason === 'held by app "aa"; app "dd" cannot have it', dd.text);
+    check("`sproutd reload dd` exits 0 for it", cli(stateDir, "reload", "dd").status === 0);
+    const ffReload = await api(stateDir, "POST", "/reload/ff");
+    check("the reload row of a privileged port: a warning with the reason, the result is not refused", ffReload.json?.result !== "refused" && ffReload.json?.warnings?.[0]?.port === 80 && /^below 1024, /.test(ffReload.json?.warnings?.[0]?.reason ?? ""), ffReload.text);
+    check("an app with no port asked has an empty warnings list", (await api(stateDir, "POST", "/reload/cc")).json?.warnings?.length === 0);
+    // A new build of an app whose port is refused is deployed: the module result is "deployed" and the warning rides on the same row.
+    app(root, "dd", "dd v2", wr("dd", P1));
+    const ddNew = await until("dd v2", async () => (await main("dd.test")).body === "dd v2", 15000);
+    const ddAgain = await api(stateDir, "POST", "/reload/dd");
+    check("a deploy whose only trouble is its port is served by hostname, and its row still warns", ddNew && (ddAgain.json?.result === "unchanged" || ddAgain.json?.result === "deployed") && ddAgain.json?.warnings?.[0]?.port === P1, ddAgain.text);
+    check("the full reload carries the warnings per app", (await api(stateDir, "POST", "/reload")).json?.results?.some((x: any) => x.id === "dd" && x.warnings?.length === 1 && x.result !== "refused"));
     const aa = await row("aa"), ddRow = await row("dd"), ffRow = await row("ff");
     check("GET /apps: port for the apps that have one, null and portRefused for the others", aa?.port === P1 && aa?.portRefused === null && ddRow?.port === null && /held by app "aa"/.test(ddRow?.portRefused ?? "") && ffRow?.port === null && /below 1024/.test(ffRow?.portRefused ?? ""), JSON.stringify([aa, ddRow, ffRow]));
     const j = JSON.parse(cli(stateDir, "list", "--json").stdout);
@@ -1038,9 +1049,14 @@ function keepAlive(port: number) {
     check("list --verbose: a PORT column", /^APP +STATE +PID +MEMORY +VERSION +PORT +HOSTS$/.test(vl[0] ?? "") && vl.some((l) => new RegExp(`^aa\\s.*\\s${P1}\\s+aa\\.test`).test(l)) && vl.some((l) => /^dd\s.*\srefused\s+dd\.test/.test(l)) && vl.some((l) => /^cc\s.*\s-\s+cc\.test/.test(l)), vl.join("|"));
     check("list without --verbose is unchanged: no port column", !/PORT/.test(cli(stateDir, "list").stdout));
 
-    // A port the main listener has: refused (the message says how to move the main one), the app still answers by hostname.
+    // A port the main listener has (wrangler's 8787 on a serve that listens on 8787): no refusal and no listener of its own, one info line, the app answers by hostname.
     app(root, "ee", "ee v1", wr("ee", r.port));
-    check("dev.port equal to the main listener's port is refused, the app is served by hostname", await until("ee", async () => (await main("ee.test")).body === "ee v1", 10000) && await until("ee said", () => r.stderr().includes(`ee: port ${r.port} is this daemon's own listener`), 5000), r.stderr().split("\n").filter((l) => l.includes("ee")).join("|"));
+    check("dev.port equal to the main listener's port: the app is served by hostname, and one info line says why", await until("ee", async () => (await main("ee.test")).body === "ee v1", 10000) && await until("ee said", () => r.stderr().includes(`ee: dev.port ${r.port} is this daemon's own port; the app is reached on it by hostname, no port of its own is opened`), 5000), r.stderr().split("\n").filter((l) => l.includes("ee")).join("|"));
+    const ee1 = await api(stateDir, "POST", "/reload/ee"), ee2 = await api(stateDir, "POST", "/reload/ee");
+    check("its reload rows are not refused and carry no warning, however often it is reloaded", ee1.json?.result !== "refused" && ee2.json?.result === "unchanged" && ee1.json?.warnings?.length === 0 && ee2.json?.warnings?.length === 0, ee1.text + ee2.text);
+    check("and the line is said once, not at every reload", (r.stderr().match(/ee: dev\.port/g) ?? []).length === 1);
+    const eeRow = await row("ee");
+    check("GET /apps: no port, no refusal for it; the daemon holds no extra listener (the ports verb lists only the apps with their own)", eeRow?.port === null && eeRow?.portRefused === null);
     check("and nothing was routed by port on the main listener: another app's name still reaches its own app", (await main("aa.test")).body === "aa v1");
 
     // Keep-alive connections: one on bb's port, one on aa's port.
@@ -1052,7 +1068,7 @@ function keepAlive(port: number) {
     writeFileSync(join(root, "cc", "wrangler.jsonc"), wr("cc", P1));
     app(root, "gg", "gg v1", wr("gg", P3));
     check("a port moves from one app to another in one reload (aa gave it up, cc takes it)", await until("moved", async () => (await on(P1, "x.test")).body === "cc v1", 10000), r.stderr().split("\n").slice(-6).join("|"));
-    check("dd, which asked for that port and was refused, gets it only when its holder is gone: cc took it first (the lowest id asking), dd is still refused", (await on(P1, "dd.test")).body === "cc v1" && /port refused/.test((await api(stateDir, "POST", "/reload/dd")).json?.reason ?? "") );
+    check("dd, which asked for that port and was refused, gets it only when its holder is gone: cc took it first (the lowest id asking), dd is still refused", (await on(P1, "dd.test")).body === "cc v1" && ((await api(stateDir, "POST", "/reload/dd")).json?.warnings?.length ?? 0) === 1);
     check("a new app with a port is served on it", await until("gg", async () => (await on(P3, "x.test")).body === "gg v1", 10000));
     check("bb's port was not touched by any of it: the connection opened before is still the one answering", (await kb.get("bb.test"))?.body === "bb v1" && !kb.isClosed());
     check("aa is still reached by hostname", (await main("aa.test")).body === "aa v1");
@@ -1096,7 +1112,20 @@ function keepAlive(port: number) {
   const r3 = await serve(["--rescan-ms", "200"], root, {}, join(scratch, "state-ports-taken"));
   try {
     check("a port another program holds is refused, said so, and the app is served by hostname", /cc: port \d+ is already in use by another program/.test(r3.stderr()) && (await get(r3.port, "cc.test", "/")).body === "cc v1", r3.stderr().split("\n").filter((l) => l.includes("cc")).join("|"));
+    const ccTaken = await api(join(scratch, "state-ports-taken"), "POST", "/reload/cc");
+    check("its reload row warns with the reason and is not refused", ccTaken.json?.result !== "refused" && /^already in use by another program on /.test(ccTaken.json?.warnings?.[0]?.reason ?? ""), ccTaken.text);
   } finally { await r3.stop().catch(() => 0); taken.close(); }
+  // A serve that listens beyond this machine: its warning lists the apps' own ports, which are bound on the same addresses.
+  const rw = await serve(["--rescan-ms", "200", "--wide"], root, {}, join(scratch, "state-ports-wide"));
+  try {
+    const beyond = rw.stderr().split("\n").find((l) => l.includes("listening beyond this machine")) ?? "";
+    check("the public-bind warning lists the apps' own ports", /the apps' own ports are open on the same addresses: .*\d+ \(cc\)/.test(beyond) && beyond.includes(`${P1} (cc)`), beyond);
+  } finally { await rw.stop().catch(() => 0); }
+  // An ordinary serve says nothing about it.
+  const rl = await serve(["--rescan-ms", "200"], root, {}, join(scratch, "state-ports-local"));
+  try {
+    check("a loopback serve prints no public-bind warning", !rl.stderr().includes("listening beyond this machine"));
+  } finally { await rl.stop().catch(() => 0); }
 }
 
 rmSync(scratch, { recursive: true, force: true });

@@ -82,25 +82,42 @@ let n = 0;
 const confText = (state: string, lines: string[]) => [`runtime ${runtime}`, `state ${join(state, "data")}`, "port 0", "sandbox open", "boot lazy", "reap-ms 2000", `admin ${join(state, "a.sock")}`, ...lines, ""].join("\n");
 const apps = ["app a " + join(scratch, "a.so"), "host a a.test", "app b " + join(scratch, "b.so"), "host b b.test", "app c " + join(scratch, "c.so"), "host c c.test"];
 
-// A config the daemon refuses to start with, and what it says.
-function refuses(lines: string[]) {
-  const state = join(scratch, `bad-${n++}`);
-  mkdirSync(state, { recursive: true });
-  const conf = join(state, "c.conf");
-  writeFileSync(conf, confText(state, [...apps, ...lines]));
-  const r = spawnSync(join(dir, "native-host"), ["serve", conf], { encoding: "utf8", timeout: 20000, env: { PATH: process.env.PATH ?? "" } });
-  return { status: r.status, stderr: r.stderr };
+// A config with a bad `app-port` line: the daemon starts all the same, says what it dropped, and only that app is without its port.
+async function boots(lines: string[]) {
+  const st = join(scratch, `bad-${n++}`);
+  mkdirSync(st, { recursive: true });
+  const cf = join(st, "c.conf");
+  writeFileSync(cf, confText(st, [...apps, ...lines]));
+  const proc = Bun.spawn([join(dir, "native-host"), "serve", cf], { stdout: "pipe", stderr: "pipe", env: { PATH: process.env.PATH ?? "" } });
+  let out = "", err = "";
+  (async () => { const r = proc.stderr.getReader(); for (;;) { const { value, done } = await r.read(); if (done) break; err += new TextDecoder().decode(value); } })();
+  (async () => { const r = proc.stdout.getReader(); for (;;) { const { value, done } = await r.read(); if (done) break; out += new TextDecoder().decode(value); } })();
+  const started = await until(() => out.includes("\n") || proc.exitCode !== null, 20000) && proc.exitCode === null;
+  let ports = "", answers: string[] = [];
+  if (started) {
+    ports = await admin(join(st, "a.sock"), "ports");
+    const main = (JSON.parse(out.split("\n")[0]!) as { port: number }).port;
+    answers = [(await get(main, "a.test")).body, (await get(main, "b.test")).body];
+  }
+  proc.kill("SIGTERM");
+  const t = setTimeout(() => proc.kill("SIGKILL"), 20000);
+  await proc.exited;
+  clearTimeout(t);
+  return { started, stderr: err, ports, answers };
 }
 {
   const p = await freePort();
-  const dup = refuses([`app-port a ${p}`, `app-port b ${p}`]);
-  check("a config that gives one port to two apps does not start, and names both", dup.status !== 0 && dup.stderr.includes(`port ${p} is held by app "a"; app "b" cannot have it`), `${dup.status} ${dup.stderr}`);
-  const low = refuses(["app-port a 80"]);
-  check("a config with a port below 1024 does not start, and says why", low.status !== 0 && low.stderr.includes("port 80 is below 1024"), `${low.status} ${low.stderr}`);
-  const junk = refuses(["app-port a http"]);
-  check("a config with a port that is not a number does not start", junk.status !== 0 && junk.stderr.includes("not a port"), `${junk.status} ${junk.stderr}`);
-  const unknown = refuses(["app-port nope 9001"]);
-  check("a port for an app the config does not have does not start", unknown.status !== 0, `${unknown.status} ${unknown.stderr}`);
+  const dup = await boots([`app-port a ${p}`, `app-port b ${p}`]);
+  check("a config that gives one port to two apps starts, names both, and the second app has no port", dup.started && dup.stderr.includes(`port ${p} is held by app "a"; app "b" cannot have it`) && dup.ports === `port a ${p} open\nok 1`, `${dup.started} ${dup.ports} ${dup.stderr}`);
+  check("the app that lost the port is served by hostname", dup.answers.join("|") === "app a|app b", dup.answers.join("|"));
+  const low = await boots(["app-port a 80"]);
+  check("a config with a port below 1024 starts, and says why", low.started && low.stderr.includes("port 80 is below 1024") && low.ports === "ok 0" && low.answers.join("|") === "app a|app b", `${low.started} ${low.ports} ${low.stderr}`);
+  const junk = await boots(["app-port a http"]);
+  check("a config with a port that is not a number starts, and says it", junk.started && junk.stderr.includes("not a port") && junk.ports === "ok 0", `${junk.started} ${junk.stderr}`);
+  const several = await boots(["app-port a 80", "app-port b http", `app-port c ${p}`]);
+  check("a bad line costs its app the port and no other app does", several.started && several.ports === `port c ${p} open\nok 1`, `${several.started} ${several.ports} ${several.stderr}`);
+  const unknown = await boots(["app-port nope 9001"]);
+  check("a port for an app the config does not have is still a bad config", !unknown.started, `${unknown.started} ${unknown.stderr}`);
 }
 
 const state = join(scratch, "live");
@@ -126,10 +143,11 @@ try {
 
   check("`app-port` of a port another app holds is refused, naming both", (await admin(sock, `app-port c ${P1}`)) === `error port ${P1} is held by app "a"; app "c" cannot have it`, await admin(sock, `app-port c ${P1}`));
   check("a port below 1024", /^error port 80 is below 1024/.test(await admin(sock, "app-port c 80")));
-  check("the main listener's port", /^error port \d+ is this daemon's own listener/.test(await admin(sock, `app-port c ${main}`)));
   check("a malformed port, an unknown app", (await admin(sock, "app-port c x")).startsWith("error usage") && (await admin(sock, `app-port zz ${P3}`)) === "error unknown app");
   ports = await admin(sock, "ports");
-  check("a refusal is listed with its reason, and leaves the other ports as they were", ports.includes(`port c ${main} refused port ${main} is this daemon's own listener`) && ports.includes(`port a ${P1} open`), ports);
+  check("a refusal is listed with its reason, and leaves the other ports as they were", ports.includes("port c 80 refused port 80 is below 1024") && ports.includes(`port a ${P1} open`) && ports.includes(`port b ${P2} open`), ports);
+  check("the main listener's port is no refusal: the app is reached on it already, and no listener is opened for it", (await admin(sock, `app-port c ${main}`)) === "ok" && (await admin(sock, "ports")) === `port a ${P1} open\nport b ${P2} open\nok 2` && (await get(main, "c.test")).body === "app c");
+
   // A port another program holds.
   const other = net.createServer();
   await new Promise<void>((done) => other.listen(P3, "127.0.0.1", () => done()));
@@ -157,9 +175,13 @@ try {
   check("the keep-alive connection on another port is still the one answering", (await held.get("x.test"))?.body === "app a" && !held.isClosed());
   held.close();
   // A reload whose new port is refused leaves the rest alone and says so.
+  writeFileSync(conf, confText(state, [...apps, `app-port a ${P2}`, `app-port b ${P1}`, `app-port c ${P1}`]));
+  process.kill(child.pid, "SIGHUP");
+  check("a clashing line on reload is said, the daemon keeps running, and the others keep theirs", await until(() => stderr.includes(`config: app-port c: port ${P1} is held by app "b"; app "c" cannot have it`), 10000) && (await get(P1)).body === "app b" && (await get(P2)).body === "app a" && (await get(main, "c.test")).body === "app c", stderr.split("\n").slice(-6).join("|"));
+  // wrangler's 8787 on a daemon that listens on 8787: no listener, no refusal (here the main port is another, so the config line names the main port itself).
   writeFileSync(conf, confText(state, [...apps, `app-port a ${P2}`, `app-port b ${P1}`, `app-port c ${main}`]));
   process.kill(child.pid, "SIGHUP");
-  check("a refused port on reload is said, and the others keep theirs", await until(() => stderr.includes(`app c: port ${main} is this daemon's own listener`), 10000) && (await get(P1)).body === "app b" && (await get(P2)).body === "app a", stderr.split("\n").slice(-6).join("|"));
+  check("a line that names the daemon's own port opens no listener and is no refusal", await until(() => stderr.includes(`app c: port ${main} is this daemon's own listener: no port of its own is opened`), 10000) && (await admin(sock, "ports")) === `port a ${P2} open\nport b ${P1} open\nok 2`, stderr.split("\n").slice(-6).join("|"));
   // The config gives c a port again (the refused line is replaced), then drops c: the port goes with the app.
   writeFileSync(conf, confText(state, [...apps, `app-port a ${P2}`, `app-port b ${P1}`, `app-port c ${P3}`]));
   process.kill(child.pid, "SIGHUP");

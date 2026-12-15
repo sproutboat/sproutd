@@ -1681,9 +1681,10 @@ static bool stage_version(AppSpec& spec,const std::vector<std::string>& keep,std
 //   path-routing on      also serve /ID/... on hosts without a route (diagnostics)
 //   app ID MODULE        ID: 1-64 of [A-Za-z0-9_-]
 //   host ID HOSTNAME     route; repeatable
-//   app-port ID PORT     the app's own listen port, beside its routes (wrangler `dev.port`; src/app-ports.h): from 1024 up, not this daemon's own `port`, not another app's
-//                        (the config does not start, naming both), on the same addresses as `port`. A port another program holds is refused when it is opened (said on
-//                        stderr, the app is served by hostname without it). Applied at start and by SIGHUP when the line changed. A generation before this one refuses the word:
+//   app-port ID PORT     the app's own listen port, beside its routes (wrangler `dev.port`; src/app-ports.h): from 1024 up, not another app's, on the same addresses as
+//                        `port`. A line that is not a port, is below 1024 or names a port another app has is said on stderr (both apps named) and costs that app its port,
+//                        nothing else: the config is good and the daemon starts. The daemon's own `port` is no refusal either: the app is reached on it by hostname, no listener
+//                        is opened for it. A port another program holds is refused when it is opened (said on stderr, the app is served by hostname without it). Applied at start and by SIGHUP when the line changed. A generation before this one refuses the word:
 //                        remove the lines before a rollback
 //   secrets ID FILE      NAME=VALUE lines (B11)
 //   capture ID DB        capture D1 database DB's writes as LTX files (docs/bindings.md)
@@ -1891,10 +1892,13 @@ static bool parse_config(const std::string& path,Config& c,bool saved,bool setti
     else if(k=="host"){std::string h=normalize_route_key(w[2]);auto t=taken.emplace(h,w[1]);good=t.second || t.first->second==w[1];if(good && t.second)a->hosts.push_back(h);}
     else if(k=="app-port"){
       // An app's own listen port. What can be said without the daemon running is said here, naming both apps; the rest (a port another program holds) when it is opened.
-      char* e;const long p=strtol(w[2].c_str(),&e,10);good=!*e && p>0 && p<=65535;
-      if(!good)fprintf(stderr,"config: app-port %s: %s is not a port (1 to 65535)\n",w[1].c_str(),w[2].c_str());
-      else if(const std::string why=appports::refusal(p,c.port);!why.empty()){fprintf(stderr,"config: app-port %s: %s\n",w[1].c_str(),why.c_str());good=false;}
-      else{auto t=taken_ports.emplace(p,w[1]);if(!t.second && t.first->second!=w[1]){fprintf(stderr,"config: app-port: %s\n",appports::taken(p,t.first->second,w[1]).c_str());good=false;}else a->port=p;}
+      // A bad or clashing line costs that app its port and nothing else: the config is still good and every other app is served (the daemon never stops for one app's port).
+      char* e;const long p=strtol(w[2].c_str(),&e,10);std::string why;
+      if(w[2].empty() || *e)why=w[2]+" is not a port (1 to 65535)";
+      else why=appports::refusal(p);
+      if(why.empty() && !appports::is_main(p,c.port)){auto t=taken_ports.emplace(p,w[1]);if(!t.second && t.first->second!=w[1])why=appports::taken(p,t.first->second,w[1]);}
+      if(why.empty())a->port=p;  // the daemon's own port is kept as asked: set_app_port says it needs no listener of its own
+      else fprintf(stderr,"config: app-port %s: %s; the app is served by hostname without its port\n",w[1].c_str(),why.c_str());
     }
     else if(k=="secrets")a->spec.secrets=resolve(w[2]);
     else if(k=="capture")good=(valid_app_id(w[2]) || (is_scope(w[2]) && scope_ok(w[2].substr(6)))) && (a->spec.capture=w[2],true);
@@ -3657,11 +3661,13 @@ static void close_app_port(const std::string& id){
 static std::string set_app_port(App* app,long port){
   const std::string id=app->spec.id;
   if(port<=0){close_app_port(id);app_port_refused.erase(id);return "";}
+  // The daemon's own port: no refusal (wrangler writes 8787, the `sproutd serve` default). The app is reached on the main listener by hostname already, so it gets no listener of its own.
+  if(appports::is_main(port,main_listen_port)){close_app_port(id);app_port_refused.erase(id);return "";}
   auto have=app_port_of.find(id);
   if(have!=app_port_of.end() && have->second==port){app_port_refused.erase(id);return "";}
   auto refuse=[&](const std::string& why){app_port_refused[id]={port,why};return why;};
   if(draining)return refuse("port "+std::to_string(port)+": the daemon is draining");
-  std::string why=appports::refusal(port,main_listen_port);
+  std::string why=appports::refusal(port);
   if(why.empty())for(auto& [other,p]:app_port_of)if(p==port && other!=id){why=appports::taken(port,other,id);break;}
   if(!why.empty())return refuse(why);
   if(!frontend_app)return refuse("port "+std::to_string(port)+": the daemon is not listening yet");
@@ -3681,6 +3687,7 @@ static void apply_app_port(const std::string& id,long port){
   App* app=find_app(id);if(!app || app->removed)return;
   const std::string why=set_app_port(app,port);
   if(!why.empty())fprintf(stderr,"app %s: %s; the app is served by hostname without its port\n",id.c_str(),why.c_str());
+  else if(appports::is_main(port,main_listen_port)){if(!startup_quiet)fprintf(stderr,"app %s: port %ld is this daemon's own listener: no port of its own is opened, the app is reached on it by hostname\n",id.c_str(),port);}
   else if(port>0 && !startup_quiet)fprintf(stderr,"app %s: listening on port %ld\n",id.c_str(),port);
 }
 // `ports`: `port ID PORT open` or `port ID PORT refused WHY` for each app that has or asked for a port, then `ok N`.
