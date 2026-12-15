@@ -57,7 +57,10 @@ const children = (pid: number): number[] => {
   try { return readFileSync(`/proc/${pid}/task/${pid}/children`, "utf8").trim().split(/\s+/).filter(Boolean).map(Number); } catch { return []; }
 };
 const descendants = (pid: number): number[] => [pid, ...children(pid).flatMap(descendants)];
-const alive = (pid: number) => existsSync(`/proc/${pid}`) && !/^State:\s+Z/m.test((() => { try { return readFileSync(`/proc/${pid}/status`, "utf8"); } catch { return ""; } })());
+const alive = (pid: number): boolean => {
+  try { return !/^State:\s+[ZX]/m.test(readFileSync(`/proc/${pid}/status`, "utf8")); }
+  catch { return false; }
+};
 
 try {
   const prefix = pidNamespacePrefix();
@@ -104,7 +107,8 @@ try {
     await host.exited;
     const deadline = Date.now() + 8000;
     while (Date.now() < deadline && [...forkServers, ...workers].some(alive)) await Bun.sleep(100);
-    check("killing the daemon ends its fork server and its worker (PR_SET_PDEATHSIG)", [...forkServers, ...workers].every((p) => !alive(p)), `still alive: ${[...forkServers, ...workers].filter(alive)}`);
+    const still = [...forkServers, ...workers].filter(alive);
+    check("killing the daemon ends its fork server and its worker (PR_SET_PDEATHSIG)", still.length === 0, `still alive: ${still}`);
   } else {
     host.kill();
     await host.exited;

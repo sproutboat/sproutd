@@ -12,6 +12,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import http from "node:http";
+import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { kitName } from "../build/kit";
 
@@ -50,8 +51,9 @@ try {
   const kit = join(kitDir, "x", kitName(version));
 
   const out = join(work, "apps");
+  const cache = process.env.SPROUTD_CACHE || join(homedir(), ".cache/sproutd");
   for (const name of APPS) {
-    const c = run(["bun", "./compile", "--wrangler", join(ROOT, "test/fixtures/queue-class", name, "wrangler.jsonc"), "--out", join(out, name)], kit);
+    const c = run(["bun", "./compile", "--wrangler", join(ROOT, "test/fixtures/queue-class", name, "wrangler.jsonc"), "--out", join(out, name), "--cache", cache], kit);
     check(`the ${name} consumer compiles`, c.status === 0 && existsSync(join(out, name, "module.so")), c.out.slice(-400));
     if (c.status !== 0) throw new Error("compile");
   }
