@@ -5,17 +5,21 @@ as the daemon. The **compile kit** is that compiler in one tarball: everything a
 machine needs to turn a Worker into `module.so`, with no sproutd checkout and no
 Zig, Porffor or BearSSL installed.
 
-One file per release, for every host:
+One file per release and target, for every host:
 
 ```
-sproutd-kit-<version>.tar.gz
-sproutd-kit-<version>.tar.gz.sha256     # sha256sum format, as the binary tarball has
+sproutd-kit-<version>.tar.gz                  # links x86-64 modules, for the x86-64 daemon
+sproutd-kit-<version>-linux-arm64.tar.gz      # links aarch64 modules, for the arm64 daemon
+sproutd-kit-<version>.tar.gz.sha256           # sha256sum format, as the binary tarballs have (one for each kit)
 ```
 
 `<version>` is the release's date version (`2026.12.22` for tag `v2026.12.22`; a release candidate is `2026.12.22-rc.1`),
-the same version as `sproutd-<version>-linux-x64.tar.gz`. The kit is built by
-`.github/workflows/release.yml` from the same generation as the binary, so a
-module compiled with a release's kit matches the daemon in that release.
+the same version as `sproutd-<version>-linux-x64.tar.gz` and `sproutd-<version>-linux-arm64.tar.gz`. Each kit is built by
+`.github/workflows/release.yml` from the same generation as the daemon of its architecture, so a
+module compiled with a release's kit matches the daemon in that release. A kit links for the target in its `manifest.json`
+(`"target"`); the x86-64 kit is the one every release before arm64 had, and a kit with no `target` is x86-64. The compile
+refuses a `SPROUTD_TARGET` that names the other target, so an arm64 kit never produces an x86-64 module or the other way round.
+Compiling on a machine of one architecture for a daemon of the other works: use the kit of the daemon's architecture.
 
 ## Using it
 
@@ -178,8 +182,8 @@ none of it is read to compile an app. `build/kit.ts` asserts it.
 ### Zig
 
 Zig is not in the tarball: it is ~55 MB per host, and nothing else in the kit is
-host-specific: the link targets Linux x86-64 (`x86_64-linux-gnu.2.31`) from
-whatever machine runs the compile, so one tarball serves all of them. The first
+host-specific: the link targets the kit's own target (`x86_64-linux-gnu.2.31` or `aarch64-linux-gnu.2.31`) from
+whatever machine runs the compile, so one tarball per target serves all of them. The first
 `compile` fetches Zig 0.16.0 for the running host into `.zig/`, checks it against
 the SHA-256 pinned in `build/deps.ts` (the same pins the release build uses, and
 the ones ziglang.org publishes), and keeps Zig's licence files with it. The
@@ -193,7 +197,7 @@ URL is printed), or
 pinned-input download gives up after five minutes with a message naming the
 URL; `SPROUTD_DOWNLOAD_TIMEOUT_MS` changes that.
 
-A macOS-hosted compile produces the same Linux x86-64 module as a Linux-hosted
+A macOS-hosted compile produces the same Linux module (x86-64 with the x86-64 kit, aarch64 with the arm64 kit) as a Linux-hosted
 one (same compiler, same target, same flags); whether the bytes are identical
 across hosts depends on the toolchains and is not claimed.
 

@@ -20,6 +20,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Ent
 
 ## [Unreleased]
 
+### Added
+
+- Linux arm64 releases. A release now has the runtime and the compile kit for aarch64 next to the x86-64 ones: `sproutd-VERSION-linux-arm64.tar.gz` and `sproutd-kit-VERSION-linux-arm64.tar.gz`, each with its `.sha256` file, and the release's checksums file names all four. They are built on GitHub's arm64 runner from the aarch64 generation (`inputs/expected-aarch64.json`), and the release gate installs and runs the published release on an arm64 runner as well as an x86-64 one. `scripts/install.sh` installs on `aarch64` and `arm64` machines (with Bun's `bun-linux-aarch64` build, checked against its pinned SHA-256); a release made before arm64 was added is refused there with a message that says it has no arm64 build. The x86-64 file names are unchanged.
+- `scripts/stage-release.sh` (packs the runtime tarball), `scripts/check-release.sh` and `scripts/release-checksums.sh`: the release workflow and `ci.yml` pack and check with the same scripts. On every ready pull request, CI now installs the packed release files with the installer from a local web server, compiles an app with the installed kit and serves it (`test/release-pack-smoke.ts`), on an x86-64 and on an arm64 runner.
+
+### Changed
+
+- The compile kit has a target. `manifest.json` records `"target"` (`x86_64-linux-gnu.2.31`, or `aarch64-linux-gnu.2.31` in the arm64 kit), the compile links modules for it, and it refuses a `SPROUTD_TARGET` that names the other one. A kit with no `target` (every kit before this one) is x86-64.
+- `bin/sproutd` finds the kit and the version of a hand-unpacked `sproutd-VERSION-linux-arm64` directory as it does for `-linux-x64`.
+- The release workflow is split into a build per architecture, a `verify` job that checks the files and writes the checksums file, the `release` job, the attestation and the gate on both architectures. `test/queue-class-smoke.ts` now runs on the arm64 leg of CI too.
+
 ## [2026.12.14] - 2026-12-14
 
 ### Added

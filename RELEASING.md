@@ -2,13 +2,14 @@
 
 `sproutd` ships as a dated version, like workerd: the version is the date,
 `YYYY.MM.DD` (for example `2026.12.15`). There is no semver. A release is a
-GitHub release with one asset per platform (today, Linux x86-64 only).
+GitHub release with the runtime and the compile kit for each platform (Linux x86-64 and Linux arm64).
 
 ## Tag scheme
 
 - A release tag is `vYYYY.MM.DD`, for example `v2026.12.15`.
-- The release is named `sproutd YYYY.MM.DD` and the tarball
-  `sproutd-YYYY.MM.DD-linux-x64.tar.gz`.
+- The release is named `sproutd YYYY.MM.DD`. Its runtime tarballs are `sproutd-YYYY.MM.DD-linux-x64.tar.gz` and
+  `sproutd-YYYY.MM.DD-linux-arm64.tar.gz`, and its compile kits `sproutd-kit-YYYY.MM.DD.tar.gz` (x86-64, the name every release has had) and
+  `sproutd-kit-YYYY.MM.DD-linux-arm64.tar.gz`. Releases before the one that added arm64 have the x86-64 files only.
 - The version is the UTC date the release ships. The first release of a day is the plain date (`v2026.12.10`); a later release on the same day adds `.1`, `.2` and so on (`v2026.12.10.1`). `sort -V` orders final releases: 2026.12.10 < 2026.12.10.1 < 2026.12.11.
 - A release candidate adds `-rc.K` to the version it is a candidate for: `v2026.12.10-rc.1`, `v2026.12.10.3-rc.2`. K is a positive integer without leading zeros, and only the lower-case `-rc.` is a candidate (`-rc.0`, `-rc.01`, `-rc`, `-RC.1`, `-rc.1.2` and `-beta.1` are not versions). A candidate sorts before its own final release, as a semver pre-release does: 2026.12.10-rc.1 < 2026.12.10-rc.2 < 2026.12.10 < 2026.12.10.1-rc.1 < 2026.12.10.1. Do not use `sort -V` to order candidates: it does not implement pre-release ordering.
 - A candidate is a GitHub **pre-release** and is never "latest": the installer's lookup of the latest release (no version given, or `--version latest`) and the releases page's latest badge never point at one, and the installer refuses a latest that is a candidate. Installing one takes its version, `--version 2026.12.10-rc.1` or `SPROUTD_VERSION=2026.12.10-rc.1`. Files are named as for a final release (`sproutd-2026.12.10-rc.1-linux-x64.tar.gz`).
@@ -21,28 +22,28 @@ GitHub release with one asset per platform (today, Linux x86-64 only).
 Pushing a tag that matches `vYYYY.MM.DD[.N][-rc.K]` runs `.github/workflows/release.yml`,
 which does this automatically, for a candidate and for a final release alike:
 
-1. Builds the open-mode `sproutd` binary for Linux x86-64 on a GitHub-hosted
-   runner (`ubuntu-latest`), from the pinned toolchain (the same build `ci.yml`
-   runs, verified against `inputs/expected.json`).
-2. Runs the `sproutd serve` smoke (`test/sproutd-serve-smoke.ts`): it serves a
-   `wrangler.jsonc` app and curls it.
-3. Packs `sproutd` and its runtime (`module-a.so`, `module-b.so`,
-   `libsprout-native.so`), the front command `bin/sproutd`
-   (`scripts/sproutd`), and the licence files (`LICENSE`, `NOTICE`, `THIRD-PARTY.md`) into one tarball and writes its SHA-256.
-4. Packs the compile kit (`sproutd-kit-VERSION.tar.gz`, docs/kit.md) and checks it.
-5. Writes `sproutd-VERSION-checksums.json`: the SHA-256 and size of both tarballs,
-   which `scripts/install.sh` checks each download against.
-6. Publishes the GitHub release with the two tarballs, their `.sha256` files and
-   the checksums file as its assets. (No installer is attached: `scripts/install.sh` has no version in it, so a copy per release
+1. Builds the open-mode `sproutd` binary for Linux x86-64 on a GitHub-hosted runner (`ubuntu-latest`) and for Linux arm64 on one
+   (`ubuntu-24.04-arm`), each natively and from the pinned toolchain (the same build `ci.yml` runs, verified against
+   `inputs/expected.json` and `inputs/expected-aarch64.json`).
+2. Runs the `sproutd serve` smoke (`test/sproutd-serve-smoke.ts`) on each: it serves a `wrangler.jsonc` app and curls it.
+3. Packs `sproutd` and its runtime (`module-a.so`, `module-b.so`, `libsprout-native.so`), the front command `bin/sproutd`
+   (`scripts/sproutd`), and the licence files (`LICENSE`, `NOTICE`, `THIRD-PARTY.md`) into one tarball per architecture, and writes its SHA-256
+   (`scripts/stage-release.sh`, the script `ci.yml` packs with too).
+4. Packs each architecture's compile kit (docs/kit.md) from its own generation: the x86-64 kit links x86-64 modules and the arm64 kit links aarch64 ones.
+5. In a job that cannot write anything, checks every file (`scripts/check-release.sh`: checksums, the layout, that each daemon is built for its
+   architecture, that each kit's manifest names every file it holds and carries its target and holds no daemon, and that no kit carries an
+   internal name) and writes `sproutd-VERSION-checksums.json`: the SHA-256 and size of all four tarballs, which `scripts/install.sh`
+   checks each download against.
+6. Publishes the GitHub release with the four tarballs, their `.sha256` files and the checksums file as its assets. (No installer is attached: `scripts/install.sh` has no version in it, so a copy per release
    would be the same script. The release's own copy is the file at its tag: `https://raw.githubusercontent.com/sproutboat/sproutd/vVERSION/scripts/install.sh`,
-   which the gate runs.) A candidate is published with `--prerelease --latest=false`; a final release as a normal release with `--latest=false`, made latest by the `mark-latest` job once its gate passes.
-7. Records a SLSA provenance attestation (`actions/attest-build-provenance`) in a job of its own, over the runtime tarball, the
-   compile kit, the checksums file and `scripts/install.sh` as the tagged commit holds it. The first three are the published
+   which the gate runs.) A candidate is published with `--prerelease --latest=false`; a final release as a normal release with `--latest=false`, made latest by the `mark-latest` job once its gates pass.
+7. Records a SLSA provenance attestation (`actions/attest-build-provenance`) in a job of its own, over the four tarballs, the checksums file and
+   `scripts/install.sh` as the tagged commit holds it. The tarballs and the checksums file are the published
    release assets; the installer is not an asset, so it is attested by its digest. On a private
    repository this job skips the attestation; re-run the job once the repository
    is public. Only the checksums file and the installer are new in the release after 2026.12.10.2: earlier releases attest the
    two tarballs only.
-8. The release gate, in a job of its own on a clean GitHub-hosted Linux x86-64 runner, after the release is published
+8. The release gate, in a job of its own on a clean GitHub-hosted Linux runner of each architecture, after the release is published
    (`test/release-gate.sh`, below). It installs the release from its public assets and compiles and serves real apps. A failure fails the run.
 
 The workflow is triggered only by a pushed tag and never by `pull_request`, so a
@@ -99,9 +100,9 @@ A final release is published with `--latest=false`, so the installer (which inst
 
 ### The release gate
 
-`test/release-gate.sh VERSION` is the re-test, automated. It needs a clean Linux x86-64 machine with `curl`, `git`, Node 22 and `npm`; `release.yml` runs it on a GitHub-hosted runner in the `gate` job. It writes nothing outside a scratch directory and runs with a fresh `HOME`. In order:
+`test/release-gate.sh VERSION` is the re-test, automated. It needs a clean Linux machine (x86-64 or arm64) with `curl`, `git`, Node 22 and `npm`; `release.yml` runs it on a GitHub-hosted runner of each architecture in the `gate` job. It writes nothing outside a scratch directory and runs with a fresh `HOME`. In order:
 
-- It downloads `scripts/install.sh` from the tagged commit and runs it as a user does, with `SPROUTD_VERSION` set to the tag's version. That downloads the public release assets and checks them.
+- It downloads `scripts/install.sh` from the tagged commit and runs it as a user does, with `SPROUTD_VERSION` set to the tag's version. That downloads the public release assets for the machine's architecture and checks them.
 - It checks `sproutd --version` prints `sproutd VERSION`.
 - `visits`: a Worker with a KV binding. `sproutd serve` compiles and serves it, and two requests answer `Visit 1.` and `Visit 2.`.
 - Three examples at pinned commits, fetched and not edited: `vite-react-template` and `durable-chat-template` from `cloudflare/templates`, and `durable-objects` from `honojs/examples`. Their UIs are built with their own commands (`npm ci && npm run build`; the esbuild command in `wrangler.json` plus `--minify`). `durable-objects` ships only a `wrangler.toml`, so the equivalent `wrangler.jsonc` is written for it. They are served as one folder with `sproutd serve --experimental`, and each is requested by its `NAME.localhost:8787` host: `GET /api/` on the first answers `{"name":"Cloudflare"}`, `GET /` on the second is the chat page and a WebSocket on `/parties/chat/ROOM` echoes a message, and `/increment?name=A` on the third answers count 1, then count 2.
@@ -109,7 +110,7 @@ A final release is published with `--latest=false`, so the installer (which inst
 
 By hand, on such a machine, against a published version: `bash test/release-gate.sh 2026.12.15-rc.1`. `GATE_REF` picks the ref the installer is fetched from, `GATE_KEEP=1` keeps the scratch directory, `GATE_DRY_RUN=1` only checks the version and prints the plan, and `GATE_PREPARE_ONLY=1` fetches and builds the apps on any machine and stops. The gate comes from the tagged commit, so a change to it takes effect with the next candidate.
 
-Before the docs point at the new version, it is re-tested on a fresh Linux x86-64 machine. Installing is not enough: the
+Before the docs point at the new version, it is re-tested on a fresh Linux machine of each architecture. Installing is not enough: the
 re-test must compile and serve a real app and answer requests. The gate does this; by hand it is:
 
 - Install it: `curl -fsSL https://sproutboat.com/sproutd/install.sh | SPROUTD_VERSION=${VERSION} sh`.
@@ -138,6 +139,8 @@ curl -LO "https://github.com/sproutboat/sproutd/releases/download/v${VERSION}/sp
 sha256sum -c "sproutd-${VERSION}-linux-x64.tar.gz.sha256"
 tar -xzf "sproutd-${VERSION}-linux-x64.tar.gz"
 ```
+
+On arm64, take `sproutd-${VERSION}-linux-arm64.tar.gz` and its `.sha256` file instead (and the kit `sproutd-kit-${VERSION}-linux-arm64.tar.gz`).
 
 The tarball expands to a directory holding the daemon as `sproutd` (a symlink to
 `native-host`, the same executable under the name that selects the `serve`
@@ -185,9 +188,13 @@ with an old Bun refused, and a tampered Bun zip (`SPROUTD_BUN_DOWNLOAD_BASE`)
 refused with nothing installed.
 Delete the tag, the release, the branch and the secret afterwards.
 
+The install-and-serve part of that is also run on every ready pull request, on both architectures and with no tag: `ci.yml` packs the release files
+(`scripts/stage-release.sh`, `build/kit.ts`), checks them (`scripts/check-release.sh`), and `test/release-pack-smoke.ts` installs them with
+`scripts/install.sh` from a local web server, compiles an app with the installed kit and serves it with the installed daemon, on a runner of the architecture of the files.
+
 The release files are also attested: the build records SLSA provenance with
 `actions/attest-build-provenance`, and `gh attestation verify` (GitHub CLI, signed in to GitHub) checks a
-download against it:
+download against it (the arm64 files the same way):
 
 ```sh
 gh attestation verify "sproutd-${VERSION}-linux-x64.tar.gz" -R sproutboat/sproutd
@@ -209,6 +216,7 @@ cannot decide what to do when `gh` is missing, signed out, or the release is old
 
 ## What a release contains
 
+- The release has the runtime and the compile kit for Linux x86-64 and Linux arm64 (glibc, `linux-x64` and `linux-arm64` in the file names).
 - The release is the **open-mode** binary: `sproutd serve` runs the open sandbox
   provider (rlimits only; no per-app uids, cgroups, Landlock or seccomp). The
   hardened multi-tenant provider ships separately and is not part of the release.

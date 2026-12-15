@@ -5,8 +5,11 @@
 //   bun build/kit.ts GENERATION VERSION [--out DIR] [--allow-new]
 //     GENERATION  a built generation (`bun run build out/ci` writes OUT/generation)
 //     VERSION     the release's date version, YYYY.MM.DD, YYYY.MM.DD.N for a later release that day, and -rc.K after either for a release candidate (tag v<version>)
-//     --out DIR    where sproutd-kit-<version>.tar.gz and its .sha256 go (default: the current directory)
-//     --allow-new  pack a generation whose four digests differ from inputs/expected.json
+//     --out DIR    where the kit tarball and its .sha256 go (default: the current directory)
+//     --allow-new  pack a generation whose four digests differ from the target's expected file
+//   The kit is for the target the generation was built for (SPROUTD_TARGET, build/deps.ts; the same variable must be set when the kit is
+//   packed): x86-64 is sproutd-kit-<version>.tar.gz and checks inputs/expected.json, aarch64 is sproutd-kit-<version>-linux-arm64.tar.gz
+//   and checks inputs/expected-aarch64.json. The kit links modules for the target it was packed for (manifest.json "target").
 //
 // What goes in, and nothing else:
 //   generation/  the frozen runtime ABI, the template app and the compiler the app
@@ -22,7 +25,7 @@
 //   compile      kit/compile.ts, the entry (run it with bun);
 //   LICENSE      sproutd's Apache-2.0 text;  NOTICE  the third-party notices of what is inside;
 //   THIRD-PARTY.md  the long form of NOTICE (copyright lines, licence texts, pins);
-//   manifest.json  { version, abi, generationDigests, runtime, hostTargets, files }.
+//   manifest.json  { version, abi, target, generationDigests, runtime, hostTargets, files }.
 //
 // The generation's app-0 files and native-host/manifest.json are copied with the build machine
 // taken out (absolute paths become placeholders, createdUTC becomes a fixed value), so the pack is
@@ -30,7 +33,7 @@
 //
 // Zig is not inside: the first `compile` fetches the pinned Zig for the running
 // host into the kit's `.zig/` (pins: build/deps.ts, verified against ziglang.org),
-// and the link targets Linux x86-64 from every host, so one tarball serves them all.
+// and the link targets the kit's own target (Linux x86-64 or aarch64) from every host, so one tarball per target serves all hosts.
 import { createHash } from "node:crypto";
 import {
   chmodSync,
@@ -48,10 +51,10 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
-import { CACHE, PORFFOR_PACKAGES_COMMIT, ROOT } from "./deps";
+import { CACHE, PORFFOR_PACKAGES_COMMIT, ROOT, TARGET, TARGET_ARCH } from "./deps";
 import { recordedProvider } from "./provider";
 
-/** The hosts one tarball serves: the compile is a Linux x86-64 link on every one of them. */
+/** The hosts one tarball serves: the compile is a link for the kit's own target (manifest.json "target") on every one of them. */
 export const HOST_TARGETS = ["linux-x64", "linux-arm64", "macos-arm64", "macos-x64"];
 
 /** The lane the entry runs in: Bun, at the version the compiler and Bun.build need (release.yml pins 1.4.5). */
@@ -329,6 +332,16 @@ export function buildPathsIn(text: string): string[] {
 
 const isText = (bytes: Uint8Array) => !bytes.subarray(0, 8192).includes(0);
 
+/** The expected digests of a target's generation: inputs/expected.json (x86-64) or inputs/expected-aarch64.json. */
+export function expectedFileFor(arch: "x86_64" | "aarch64"): string {
+  return join(ROOT, arch === "aarch64" ? "inputs/expected-aarch64.json" : "inputs/expected.json");
+}
+
+/** The kit's name (tarball and top directory) for a version and a target: the x86-64 name is the one every earlier release used. */
+export function kitName(version: string, arch: "x86_64" | "aarch64" = TARGET_ARCH): string {
+  return arch === "aarch64" ? `sproutd-kit-${version}-linux-arm64` : `sproutd-kit-${version}`;
+}
+
 /** What the compile reads from a generation: the template app, the frozen ABI, the module it links against and the compiler. */
 export const GENERATION_REQUIRED = [
   "manifest.json",
@@ -405,7 +418,7 @@ export function generationFiles(generation: string): string[] {
  * generation (the provider its manifest records) checks native-host against `native-host-open`, as build/build.ts does: the open
  * host differs from the hardened one by design, and the other three digests are the same.
  */
-export function generationDigests(generation: string, expectedFile = join(ROOT, "inputs/expected.json"), allowNew = false) {
+export function generationDigests(generation: string, expectedFile = expectedFileFor(TARGET_ARCH), allowNew = false) {
   const manifest = JSON.parse(readFileSync(join(generation, "manifest.json"), "utf8")) as { abi?: string };
   if (typeof manifest.abi !== "string" || !/^[0-9a-f]{64}$/.test(manifest.abi)) throw new Error(`${generation}/manifest.json has no abi`);
   const got: Record<string, string> = {
@@ -435,7 +448,7 @@ export async function pack(options: PackOptions) {
   const version = options.version;
   if (!/^\d{4}\.\d{2}\.\d{2}(\.[1-9]\d*)?(-rc\.[1-9]\d*)?$/.test(version)) throw new Error(`version "${version}" is not a date version (YYYY.MM.DD[.N][-rc.K])`);
   const outDir = resolve(options.outDir ?? process.cwd());
-  const name = `sproutd-kit-${version}`;
+  const name = kitName(version);
   const { got, matchesExpected } = generationDigests(generation, undefined, options.allowNew === true);
   const files = generationFiles(generation);
 
@@ -534,6 +547,7 @@ export async function pack(options: PackOptions) {
     const manifest = {
       version,
       abi: got.abi,
+      target: TARGET,
       generationDigests: got,
       runtime: RUNTIME,
       hostTargets: HOST_TARGETS,

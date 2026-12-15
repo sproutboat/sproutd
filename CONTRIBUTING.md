@@ -9,7 +9,7 @@ git clone https://github.com/sproutboat/sproutd.git
 cd sproutd
 ```
 
-You need [Bun](https://bun.sh) 1.4.5 (the version CI pins), a C++17 compiler, `bash`, `python3` (only for the lint script and the generation build's template step) and network access to fetch the pinned archives. The daemon runs only on Linux x86-64; the build cross-compiles on macOS.
+You need [Bun](https://bun.sh) 1.4.5 (the version CI pins), a C++17 compiler, `bash`, `python3` (only for the lint script and the generation build's template step) and network access to fetch the pinned archives. The daemon runs only on Linux (x86-64 and arm64); the build cross-compiles on macOS.
 
 ## Building
 

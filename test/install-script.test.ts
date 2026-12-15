@@ -32,10 +32,12 @@ function run(env: Record<string, string>, args: string[] = [], arch = "x86_64", 
   return { code: p.exitCode, err: p.stderr.toString(), home: join(dir, "home") };
 }
 
-test("refuses a platform other than Linux x86-64", () => {
-  const r = run({}, [], "aarch64");
-  expect(r.code).toBe(1);
-  expect(r.err).toContain("Linux x86-64 only");
+test("refuses a platform other than Linux x86-64 and arm64", () => {
+  for (const arch of ["armv7l", "i686", "riscv64"]) {
+    const r = run({}, [], arch);
+    expect([arch, r.code]).toEqual([arch, 1]);
+    expect(r.err).toContain("Linux x86-64 and arm64 only");
+  }
 });
 
 test("refuses a version that is not YYYY.MM.DD or YYYY.MM.DD.N, before any URL is built", () => {
@@ -93,6 +95,16 @@ test("refuses a musl system (Alpine) or one without the glibc loader, before any
   expect(Bun.spawnSync(["test", "-e", r.home]).exitCode).toBe(1);
 });
 
+test("the same on arm64: musl or no glibc loader is refused naming arm64 and its loader", () => {
+  const r = run({ SPROUTD_VERSION: "2026.12.10", SPROUTD_DOWNLOAD_BASE: "https://127.0.0.1:1/x" }, [], "aarch64", {
+    ldd: "#!/bin/sh\necho 'musl libc (aarch64)' >&2\nexit 1\n",
+  });
+  expect(r.code).toBe(1);
+  expect(r.err).toContain("needs glibc Linux arm64");
+  expect(r.err).toContain("/lib/ld-linux-aarch64.so.1");
+  expect(r.err).not.toContain("could not download");
+});
+
 test("accepts a later release of the same day (YYYY.MM.DD.N) and goes on to the download", () => {
   for (const v of ["2026.12.10.1", "2026.12.10.12", "2026.12.10.100", "2026.12.10.1000"]) {
     const r = run({ SPROUTD_VERSION: v, SPROUTD_DOWNLOAD_BASE: "https://127.0.0.1:1/x" });
@@ -147,12 +159,11 @@ test("--no-bun does not need unzip", () => {
 // The service is no longer the installer's: `sproutd service install` is (test/sproutd-service.test.ts). The installer has no
 // --service, --uninstall-service, --listen or --with-bun, and says where the service is.
 // ---------------------------------------------------------------------------------------------------------------------
-test("an ARM machine is told there is no ARM release yet", () => {
-  for (const arch of ["aarch64", "arm64", "armv7l"]) {
-    const r = run({}, [], arch);
-    expect(r.code).toBe(1);
-    expect(r.err).toContain("sproutd has no ARM release yet");
-    expect(r.err).toContain("Linux x86-64 only");
+test("an arm64 machine (uname -m aarch64 or arm64) is not refused for its architecture", () => {
+  for (const arch of ["aarch64", "arm64"]) {
+    const r = run({ SPROUTD_VERSION: "2026.12.10", SPROUTD_DOWNLOAD_BASE: "https://127.0.0.1:1/x" }, [], arch);
+    expect(r.err).not.toContain("only");
+    expect(r.err).not.toContain("no ARM release");
   }
 });
 
@@ -182,8 +193,8 @@ test("the script has no service code left", () => {
 // The install flow, with a fake release. Needs the glibc loader the installer insists on, so Linux only.
 const flow = existsSync("/lib64/ld-linux-x86-64.so.2") ? describe : describe.skip;
 
-/** Build a fake release for VERSION in DIR: the daemon tarball, the kit, their .sha256 files and the checksums file. */
-function fakeRelease(dir: string, version: string) {
+/** Build a fake release for VERSION in DIR: the daemon tarball, the kit, their .sha256 files and the checksums file (the arm64 files with arch "arm64"). */
+function fakeRelease(dir: string, version: string, arch: "x64" | "arm64" = "x64") {
   const sums: Record<string, { sha256: string }> = {};
   const pack = (name: string, files: Record<string, string>) => {
     const root = mkdtempSync(join(tmpdir(), "sproutd-fake-rel-"));
@@ -199,9 +210,12 @@ function fakeRelease(dir: string, version: string) {
     sums[name] = { sha256: sha };
   };
   mkdirSync(dir, { recursive: true });
-  pack(`sproutd-${version}-linux-x64.tar.gz`, { sproutd: `#!/bin/sh\necho daemon ${version}\n`, "bin/sproutd": `#!/bin/sh\necho front ${version}\n` });
-  pack(`sproutd-kit-${version}.tar.gz`, { compile: "#!/bin/sh\n" });
-  writeFileSync(join(dir, `sproutd-${version}-checksums.json`), JSON.stringify({ version, files: sums }));
+  pack(`sproutd-${version}-linux-${arch}.tar.gz`, { sproutd: `#!/bin/sh\necho daemon ${version} ${arch}\n`, "bin/sproutd": `#!/bin/sh\necho front ${version} ${arch}\n` });
+  pack(arch === "arm64" ? `sproutd-kit-${version}-linux-arm64.tar.gz` : `sproutd-kit-${version}.tar.gz`, { compile: "#!/bin/sh\n" });
+  // One checksums file per release: a release with both architectures lists all four files (the second call adds to it).
+  const sumsFile = join(dir, `sproutd-${version}-checksums.json`);
+  const known = existsSync(sumsFile) ? (JSON.parse(readFileSync(sumsFile, "utf8")).files as typeof sums) : {};
+  writeFileSync(sumsFile, JSON.stringify({ version, files: { ...known, ...sums } }));
 }
 
 // ---- Which release: the newest final one, asked of GitHub when the script runs (a fake GitHub on a local port) ----
@@ -243,10 +257,10 @@ function fakeGithub(root: string, mode: GhMode) {
 }
 
 /** Run the installer (serve-only, so no unzip and no Bun download) against a fake GitHub; the fake HOME is returned. */
-async function installFrom(gh: { origin: string }, args: string[] = [], env: Record<string, string> = {}, dir = mkdtempSync(join(tmpdir(), "sproutd-install-gh-"))) {
+async function installFrom(gh: { origin: string }, args: string[] = [], env: Record<string, string> = {}, dir = mkdtempSync(join(tmpdir(), "sproutd-install-gh-")), arch = "x86_64") {
   const shim = join(dir, "shim");
   mkdirSync(shim, { recursive: true });
-  writeFileSync(join(shim, "uname"), `#!/bin/sh\ncase "$1" in -s) echo Linux;; -m) echo x86_64;; *) echo Linux;; esac\n`);
+  writeFileSync(join(shim, "uname"), `#!/bin/sh\ncase "$1" in -s) echo Linux;; -m) echo ${arch};; *) echo Linux;; esac\n`);
   chmodSync(join(shim, "uname"), 0o755);
   const home = join(dir, "home");
   const p = Bun.spawn(["/bin/sh", script, "--no-bun", ...args], {
@@ -260,6 +274,8 @@ async function installFrom(gh: { origin: string }, args: string[] = [], env: Rec
 const current = (home: string) => Bun.spawnSync(["readlink", join(home, ".local/share/sproutd/current")]).stdout.toString().trim().split("/").pop();
 // The steps after the lookup need the glibc loader the installer insists on, so those tests run on Linux only.
 const onLinux = existsSync("/lib64/ld-linux-x86-64.so.2") ? test : test.skip;
+// The same for arm64: the installer looks for the glibc loader of the machine's architecture, so these run on Linux arm64 (the arm64 CI leg).
+const onArm64 = existsSync("/lib/ld-linux-aarch64.so.1") ? test : test.skip;
 
 describe("which release: the latest final one, looked up when the script runs", () => {
   const withReleases = (versions: string[], mode: GhMode) => {
@@ -284,6 +300,37 @@ describe("which release: the latest final one, looked up when the script runs", 
       expect(gh.hits[0]).toBe("/sproutboat/sproutd/releases/latest");
       expect(gh.hits.some((h) => h.startsWith("/repos/"))).toBe(false);
       expect(gh.hits.some((h) => h.endsWith("sproutd-2026.12.10.2-linux-x64.tar.gz"))).toBe(true);
+    } finally { gh.srv.stop(true); }
+  });
+
+  onArm64("on arm64 it takes the arm64 files, and none of the x64 ones", async () => {
+    const root = mkdtempSync(join(tmpdir(), "sproutd-gh-root-"));
+    fakeRelease(root, "2026.12.11");
+    fakeRelease(root, "2026.12.11", "arm64");
+    const gh = fakeGithub(root, { web: "2026.12.11" });
+    try {
+      const r = await installFrom(gh, [], {}, undefined, "aarch64");
+      expect([r.code, r.err]).toEqual([0, ""]);
+      expect(current(r.home)).toBe("2026.12.11");
+      expect(gh.hits.some((h) => h.endsWith("/sproutd-2026.12.11-linux-arm64.tar.gz"))).toBe(true);
+      expect(gh.hits.some((h) => h.endsWith("/sproutd-kit-2026.12.11-linux-arm64.tar.gz"))).toBe(true);
+      expect(gh.hits.some((h) => h.endsWith("-linux-x64.tar.gz") || h.endsWith("/sproutd-kit-2026.12.11.tar.gz"))).toBe(false);
+      // uname -m says arm64 on some systems (macOS, some BSDs): the same files.
+      const again = await installFrom(gh, ["--prefix", join(r.dir, "second")], {}, undefined, "arm64");
+      expect([again.code, again.err]).toEqual([0, ""]);
+    } finally { gh.srv.stop(true); }
+  });
+
+  onArm64("a release with no arm64 files is refused with a message that says so, and installs nothing", async () => {
+    const root = mkdtempSync(join(tmpdir(), "sproutd-gh-root-"));
+    fakeRelease(root, "2026.12.10");
+    const gh = fakeGithub(root, { web: "2026.12.10" });
+    try {
+      const r = await installFrom(gh, [], {}, undefined, "aarch64");
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("has no Linux arm64 build");
+      expect(r.err).toContain("sproutd-2026.12.10-linux-arm64.tar.gz");
+      expect(existsSync(join(r.home, ".local/share/sproutd/current"))).toBe(false);
     } finally { gh.srv.stop(true); }
   });
 
@@ -444,7 +491,7 @@ describe("which release: the latest final one, looked up when the script runs", 
 // The website serves a byte-for-byte copy of this script (sproutboat/site, web/public/sproutd/install.sh). Its test pins the same hash.
 // Change this script and this test fails until the hash below is the new one: that is the reminder to copy the script to the site.
 test("the script's hash is the one the website's copy is pinned to", () => {
-  const SITE_COPY_SHA256 = "52b134e5909a2ce8e9cb72fb55eb8c0787694f1f97db39293f5909505065d9f1";
+  const SITE_COPY_SHA256 = "308ac1160420bce765086898c6e1ef9ee0a61a9410b408f6435fec1d29e220fd";
   const got = createHash("sha256").update(readFileSync(script)).digest("hex");
   expect(
     got,

@@ -4,8 +4,9 @@
 #   bash test/release-gate.sh VERSION          VERSION is the tag without the v: 2026.12.10, 2026.12.10.1-rc.2, ...
 #
 # release.yml runs this after it publishes a release (a release candidate or a final), on a clean GitHub-hosted
-# Linux x86-64 runner. It can be run by hand on any Linux x86-64 machine with curl, git, node (22 or later) and npm: nothing is written outside a scratch
-# directory, and HOME is a fresh directory inside it.
+# Linux runner of each architecture (x86-64 and arm64). It can be run by hand on any Linux x86-64 or arm64 machine with curl, git, node (22 or later) and
+# npm: nothing is written outside a scratch directory, and HOME is a fresh directory inside it. The installer takes the release files of the machine's own
+# architecture, so each runner tests its own.
 #
 # What it does, in order. Any failure stops the script with a non-zero exit and the server logs on stderr.
 #   1. Downloads scripts/install.sh from the tagged commit (GATE_REF, default the tag) and runs it as a user does:
@@ -67,7 +68,7 @@ die() { echo "release gate: $*" >&2; exit 1; }
 
 for tool in curl git node npm tar; do command -v "$tool" >/dev/null 2>&1 || die "$tool is required"; done
 if [[ ${GATE_PREPARE_ONLY:-} != 1 ]]; then
-  [[ $(uname -s) = Linux && $(uname -m) =~ ^(x86_64|amd64)$ ]] || die "the release is Linux x86-64 only, and this is $(uname -s) $(uname -m) (GATE_DRY_RUN=1 or GATE_PREPARE_ONLY=1 run elsewhere)"
+  [[ $(uname -s) = Linux && $(uname -m) =~ ^(x86_64|amd64|aarch64|arm64)$ ]] || die "the release is for Linux x86-64 and arm64, and this is $(uname -s) $(uname -m) (GATE_DRY_RUN=1 or GATE_PREPARE_ONLY=1 run elsewhere)"
 fi
 
 WORK=${GATE_WORK:-$(mktemp -d "${TMPDIR:-/tmp}/sproutd-gate.XXXXXX")}

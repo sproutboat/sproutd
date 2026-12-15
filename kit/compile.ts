@@ -24,8 +24,9 @@
  * as they are), `bearssl/` (the pinned BearSSL archive the link takes its headers
  * from), and `manifest.json` with a SHA-256 for every file. Zig is not inside:
  * the first compile fetches the pinned Zig for the running host into `.zig/`
- * (Zig's licence files come with it) and links for Linux x86-64 whichever host
- * runs it, so one tarball serves every deploy machine. docs/kit.md has the rest.
+ * (Zig's licence files come with it) and links for the kit's own target (manifest.json
+ * "target": Linux x86-64, or aarch64 in the arm64 kit) whichever host runs it, so one
+ * tarball per target serves every deploy machine. docs/kit.md has the rest.
  */
 import { createHash } from "node:crypto";
 import {
@@ -51,7 +52,9 @@ export type Refusal = { reason: string; field: string };
 export type KitManifest = {
   version: string;
   abi: string;
-  /** The generation's four digests, from the release's inputs/expected.json. */
+  /** The Zig target the kit's modules are linked for (build/deps.ts TARGETS). Kits from before the arm64 build have none: x86-64. */
+  target?: string;
+  /** The generation's four digests, from the release's inputs/expected.json (inputs/expected-aarch64.json in the arm64 kit). */
   generationDigests: Record<string, string>;
   /** The lane the entry runs in: bun, >= the version it needs. */
   runtime: string;
@@ -60,6 +63,10 @@ export type KitManifest = {
   /** Every file in the tarball by relative path: its SHA-256. */
   files: Record<string, string>;
 };
+
+/** The Zig targets a kit can be for (build/deps.ts TARGETS), and the one a kit without a `target` field is for. */
+export const KIT_TARGETS = ["x86_64-linux-gnu.2.31", "aarch64-linux-gnu.2.31"];
+export const DEFAULT_KIT_TARGET = "x86_64-linux-gnu.2.31";
 
 /** A refusal as the CLI sees it: printed as one JSON line and exit 2. */
 export class CompileRefusal extends Error {
@@ -87,6 +94,18 @@ const isString = (value: unknown): value is string => typeof value === "string";
 // ---------------------------------------------------------------------------
 
 /**
+ * The target the kit links for. SPROUTD_TARGET may name it too (the same variable the build reads), but a different one is refused: the
+ * generation the kit carries is for its own target, and a module for the other architecture would not run on the daemon it was packed with.
+ */
+export function kitTarget(manifest: KitManifest, env: Record<string, string | undefined> = process.env): string {
+  const target = manifest.target ?? DEFAULT_KIT_TARGET;
+  const asked = env.SPROUTD_TARGET;
+  if (asked !== undefined && asked !== "" && asked !== target)
+    refuse("kit", `SPROUTD_TARGET=${asked}, but this kit is for ${target}: use the kit of the release for that architecture (sproutd-kit-VERSION-linux-arm64.tar.gz is the aarch64 one)`);
+  return target;
+}
+
+/**
  * Read `manifest.json` and check every file it lists, so a kit that was edited,
  * truncated or unpacked over something cannot compile. The manifest does not
  * list itself.
@@ -106,6 +125,8 @@ export function checkKit(kitRoot: string): KitManifest {
   if (!isString(manifest.abi) || !/^[0-9a-f]{64}$/.test(manifest.abi)) refuse("kit", `${path}: abi is not a SHA-256`);
   if (!Array.isArray(manifest.hostTargets) || manifest.hostTargets.length === 0)
     refuse("kit", `${path}: hostTargets is empty`);
+  if (manifest.target !== undefined && !KIT_TARGETS.includes(manifest.target as string))
+    refuse("kit", `${path}: target is not one of ${KIT_TARGETS.join(", ")}`);
   const listed = Object.entries(manifest.files);
   if (listed.length === 0) refuse("kit", `${path}: files is empty`);
   const bad: string[] = [];
@@ -139,7 +160,7 @@ export function checkKit(kitRoot: string): KitManifest {
     const more = bad.length > 6 ? ` (and ${bad.length - 6} more)` : "";
     refuse(
       "kit",
-      `the kit does not match its manifest.json, so it may have been edited or truncated: ${head}${more}. Download sproutd-kit-${manifest.version}.tar.gz again`,
+      `the kit does not match its manifest.json, so it may have been edited or truncated: ${head}${more}. Download sproutd-kit-${manifest.version}${manifest.target?.startsWith("aarch64") ? "-linux-arm64" : ""}.tar.gz again`,
     );
   }
   return manifest!;
@@ -1019,6 +1040,7 @@ export async function compile(argv: string[], kitRoot: string = import.meta.dir)
   // The CLI's rule for a Wrangler file's date: an older or missing one is raised to WORKERS_COMPAT_FLOOR,
   // and the compile says so on stderr with the CLI's wording.
   const project = applyCompatFloor(readProject(args.wrangler), await loadCompatFloor(kitRoot), (line) => console.error(line), args.wrangler);
+  const target = kitTarget(manifest);
   const cacheRoot = resolve(args.cache ?? join(kitRoot, ".zig"));
   seedBearssl(kitRoot, cacheRoot);
 
@@ -1048,7 +1070,7 @@ export async function compile(argv: string[], kitRoot: string = import.meta.dir)
       [process.execPath, join(kitRoot, "build/a21/compile-app.ts"), join(kitRoot, "generation"), generated, moduleOut, "--name", project.name, "--work", work],
       {
         cwd: kitRoot,
-        env: { ...process.env, ...linkEnv(), SPROUTD_CACHE: cacheRoot, SPROUTD_BUN: process.execPath },
+        env: { ...process.env, ...linkEnv(), SPROUTD_CACHE: cacheRoot, SPROUTD_BUN: process.execPath, SPROUTD_TARGET: target },
         stdout: "pipe",
         stderr: "pipe",
       },

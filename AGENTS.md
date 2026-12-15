@@ -44,7 +44,7 @@ Read `README.md` (design and limits) and `docs/operations.md` first.
 
 You need Bun 1.4.5 (the version CI pins), `bash` (the lint step runs `bash -n` on the
 build scripts), a C++17 compiler, and network access to fetch the pinned
-archives. The daemon runs only on Linux x86-64, but the build cross-compiles on macOS.
+archives. The daemon runs only on Linux (x86-64 and arm64), but the build cross-compiles on macOS.
 
 The build downloads the patched Porffor tarball from the public `sproutboat/packages` repo at the commit pinned in `build/deps.ts`, and checks it against the SHA-256 in `vendor/toolchain/vendor/porffor-patched.json`, so a fresh checkout needs no extra clone. If you already have a `packages` checkout and want to build offline, point `PACKAGES` at it (default `../sproutboat-packages`) and the build uses its copy instead:
 

@@ -7,11 +7,13 @@
 // handlers live on the prototype, threw TypeError on every batch and recorded nothing. This packs the compile kit from the
 // generation, compiles test/fixtures/queue-class/object and /class with it, serves both under the generation's host,
 // sends two messages through each app's producer binding and requires each consumer to have recorded both.
-// Linux x86-64, no root. Compiles two apps: a few minutes. Exit 0 when every check passes.
+// Linux x86-64 or arm64 (the kit packs and links for the architecture SPROUTD_TARGET names, the one the generation was built for), no root.
+// Compiles two apps: a few minutes. Exit 0 when every check passes.
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import http from "node:http";
 import { join, resolve } from "node:path";
+import { kitName } from "../build/kit";
 
 const ROOT = resolve(import.meta.dir, "..");
 const generation = resolve(process.argv[2] ?? "");
@@ -44,8 +46,8 @@ try {
   check("the compile kit packs from the generation", pack.status === 0, pack.out.slice(-300));
   if (pack.status !== 0) throw new Error("kit");
   mkdirSync(join(kitDir, "x"), { recursive: true });
-  run(["tar", "-xzf", join(kitDir, `sproutd-kit-${version}.tar.gz`), "-C", join(kitDir, "x")], ROOT);
-  const kit = join(kitDir, "x", `sproutd-kit-${version}`);
+  run(["tar", "-xzf", join(kitDir, `${kitName(version)}.tar.gz`), "-C", join(kitDir, "x")], ROOT);
+  const kit = join(kitDir, "x", kitName(version));
 
   const out = join(work, "apps");
   for (const name of APPS) {

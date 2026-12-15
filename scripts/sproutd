@@ -61,11 +61,15 @@ DAEMON=${SPROUTD_DAEMON:-$HERE/../sproutd}
 
 find_kit() {
   if [ -n "${SPROUTD_KIT:-}" ]; then printf '%s\n' "$SPROUTD_KIT"; return; fi
-  # Installed: <version>/daemon/bin/sproutd and <version>/kit. Unpacked by hand: sproutd-V-linux-x64/bin/sproutd beside sproutd-kit-V.
+  # Installed: <version>/daemon/bin/sproutd and <version>/kit. Unpacked by hand: sproutd-V-linux-x64/bin/sproutd beside sproutd-kit-V, or
+  # sproutd-V-linux-arm64/bin/sproutd beside sproutd-kit-V-linux-arm64.
   top=$(dirname "$HERE")
   if [ -f "$top/../kit/compile" ]; then printf '%s\n' "$top/../kit"; return; fi
-  v=$(basename "$top"); v=${v#sproutd-}; v=${v%-linux-x64}
-  if [ -f "$top/../sproutd-kit-$v/compile" ]; then printf '%s\n' "$top/../sproutd-kit-$v"; return; fi
+  v=$(basename "$top"); v=${v#sproutd-}
+  case $v in
+    *-linux-arm64) v=${v%-linux-arm64}; if [ -f "$top/../sproutd-kit-$v-linux-arm64/compile" ]; then printf '%s\n' "$top/../sproutd-kit-$v-linux-arm64"; return; fi ;;
+    *) v=${v%-linux-x64}; if [ -f "$top/../sproutd-kit-$v/compile" ]; then printf '%s\n' "$top/../sproutd-kit-$v"; return; fi ;;
+  esac
   printf '\n'
 }
 
@@ -1043,7 +1047,7 @@ cmd_build() {
 }
 
 # The release version: the VERSION file the release puts beside the daemon, else the install folder's name
-# (<version>/daemon/bin when installed, sproutd-<version>-linux-x64/bin when unpacked by hand).
+# (<version>/daemon/bin when installed, sproutd-<version>-linux-x64/bin or -linux-arm64/bin when unpacked by hand).
 release_version() {
   if [ -f "$HERE/../VERSION" ]; then
     v=$(head -n 1 "$HERE/../VERSION" | tr -d ' \r')
@@ -1051,7 +1055,7 @@ release_version() {
   fi
   top=$(basename "$(dirname "$HERE")")
   [ "$top" = daemon ] && top=$(basename "$(dirname "$(dirname "$HERE")")")
-  top=${top#sproutd-}; top=${top%-linux-x64}
+  top=${top#sproutd-}; top=${top%-linux-x64}; top=${top%-linux-arm64}
   if date_version "$top"; then printf '%s\n' "$top"; else printf 'unknown\n'; fi
 }
 

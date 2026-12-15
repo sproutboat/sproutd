@@ -17,6 +17,10 @@
 # workflow-level `paths-ignore` would leave them pending forever. That is also why `check` and `asan` are written as two
 # plain jobs each and not a matrix: a skipped matrix job is reported as "matrix.name", not under the name the ruleset requires.
 # `prepublish` is NOT skipped: it is the gate that reads docs (closed or archived note names, gitleaks).
+#
+# The release files are proved here on both architectures, without a tag: each `check` leg packs the release files (the runtime tarball and the
+# compile kit, as release.yml packs them), and `release-files` installs them with the installer from a local web server and compiles and serves an
+# app. It has an x86-64 job and an arm64 job on the matching runner, written twice (not a matrix) for the reason given above.
 name: ci
 on:
   push:
@@ -27,6 +31,10 @@ on:
 
 permissions:
   contents: read
+
+env:
+  # The version the release files are packed with in these jobs: a valid date version that no release will ever have.
+  CI_RELEASE_VERSION: 2000.01.01-rc.1
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -120,9 +128,9 @@ jobs:
       # their unit tests (stub daemon, stub kit, stub bun, a fake GitHub for the latest-release lookup, a fake systemd for sproutd service). shellcheck is on GitHub's Ubuntu images.
       - name: The front command and the installer
         run: |
-          if command -v shellcheck >/dev/null; then shellcheck -s sh --severity=warning scripts/sproutd scripts/install.sh; else echo "::warning::shellcheck is not on this runner"; fi
-          sh -n scripts/sproutd && sh -n scripts/install.sh
-          bun test test/sproutd-dispatcher.test.ts test/sproutd-service.test.ts test/install-script.test.ts
+          if command -v shellcheck >/dev/null; then shellcheck -s sh --severity=warning scripts/sproutd scripts/install.sh scripts/stage-release.sh scripts/check-release.sh scripts/release-checksums.sh; else echo "::warning::shellcheck is not on this runner"; fi
+          sh -n scripts/sproutd && sh -n scripts/install.sh && sh -n scripts/stage-release.sh && sh -n scripts/check-release.sh && sh -n scripts/release-checksums.sh
+          bun test test/sproutd-dispatcher.test.ts test/sproutd-service.test.ts test/install-script.test.ts test/release-scripts.test.ts
       # The release workflow file itself, checked with actionlint when the runner has it.
       - name: The release workflow
         run: if command -v actionlint >/dev/null; then actionlint .github/workflows/release.yml; else echo "::notice::actionlint is not on this runner"; fi
@@ -202,9 +210,8 @@ jobs:
       - name: sproutd serve smoke
         run: bun test/sproutd-serve-smoke.ts out/ci/generation/native-host
       # A queue consumer on a class default export (WorkerEntrypoint) and one on an object, each compiled with the kit and served.
-      # The kit links x86-64 modules only, which the arm64 leg cannot serve.
+      # The kit links for the target it is packed for (SPROUTD_TARGET), so the arm64 leg compiles aarch64 modules and serves them.
       - name: Queue consumer on a class export
-        if: runner.arch == 'X64'
         run: bun test/queue-class-smoke.ts out/ci/generation
       - name: Signals smoke
         run: bun test/term-signals-smoke.ts out/ci/generation/native-host
@@ -214,6 +221,24 @@ jobs:
       # The wake-tail half (--part tail) is timing on one pinned CPU and --part do needs a compiled Durable Object app: both are run by hand.
       - name: Idle wakeups smoke
         run: bun test/idle-wake-smoke.ts out/ci/generation/native-host --part idle
+      # The release files of this architecture, packed as release.yml packs them (scripts/stage-release.sh, build/kit.ts) and checked
+      # (scripts/check-release.sh: checksums, layout, the daemon's ELF machine, the kit's manifest and target). `release-files` uses them.
+      - name: Pack the release files
+        run: |
+          set -eu
+          mkdir -p dist
+          scripts/stage-release.sh out/ci "$CI_RELEASE_VERSION" dist
+          bun build/kit.ts out/ci "$CI_RELEASE_VERSION" --out dist
+          sh scripts/check-release.sh dist "$CI_RELEASE_VERSION"
+      - name: Keep the release files for the jobs after this one
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-files-${{ runner.arch }}
+          path: |
+            dist/sproutd-*.tar.gz
+            dist/sproutd-*.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 1
 
   # The arm64 leg of `check`: the same steps (the alias), on GitHub's arm64 runner.
   check-arm64:
@@ -225,6 +250,33 @@ jobs:
       SPROUTD_CACHE: ${{ github.workspace }}/.sproutd-cache
       SPROUTD_TARGET: aarch64-linux-gnu.2.31
     steps: *check-steps
+
+  # The release files installed and run: scripts/install.sh installs the files `check` packed, served from a local web server as GitHub would serve
+  # them, and the installed kit compiles an app and the installed daemon serves it (test/release-pack-smoke.ts). It runs on the architecture
+  # of the files, so the arm64 artifacts are installed, compiled with and served natively before any tag exists.
+  release-files:
+    needs: [changes, check]
+    if: needs.changes.outputs.code == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps: &release-files-steps
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.5
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-files-${{ runner.arch }}
+          path: dist
+      - name: Install the release files, compile an app with the kit, serve it
+        run: bun test/release-pack-smoke.ts dist "$CI_RELEASE_VERSION"
+
+  release-files-arm64:
+    needs: [changes, check-arm64]
+    if: needs.changes.outputs.code == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps: *release-files-steps
 
   # The API crate (deploy/api-rs, sproutd-api): format, lint, its tests against a fake admin socket, a release build and the black-box suite.
   api:
