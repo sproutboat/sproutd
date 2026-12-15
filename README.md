@@ -1,5 +1,12 @@
 # sproutd
 
+> [!WARNING]
+> **sproutd is alpha.** Use it for small apps you trust on one Linux x86-64 server with glibc. Do not use it yet for untrusted code, large server-rendered frameworks, CPU-heavy workloads (about 2.7 times workerd's time), or apps that need the unsupported features below.
+>
+> Partial or limited (full table: [COMPATIBILITY.md](COMPATIBILITY.md)): compatibility breadth (34 of 41 Cloudflare Workers examples and 8 of 26 real templates and Hono apps match workerd), `nodejs_compat` (a subset of Node modules), static assets (experimental), the Cache API, `HTMLRewriter`, Analytics Engine, streams, and computed `import()`/`require()`. Not supported: WebAssembly, `eval`/`new Function`, CommonJS entries, `XMLHttpRequest`, image resizing, Workflows, Tail Workers, Secrets Store, Containers, Browser Rendering, Hyperdrive, Vectorize, Workers AI and Email. Static data is limited to 526,128 bytes per app.
+>
+> Report bugs at [Issues](https://github.com/sproutboat/sproutd/issues). Report security problems privately as [SECURITY.md](SECURITY.md) describes (`security@sproutboat.com`).
+
 sproutd runs Workers and Durable Objects from a `wrangler.jsonc` on one Linux
 server. It compiles each app ahead of time to native code, so many apps fit in little
 memory.
