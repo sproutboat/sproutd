@@ -46,7 +46,7 @@ setup() {
   if [ "$APP_SET" = survey ]; then
     # The survey tree is fetched and built here, not carried in the checkout: each app at its pinned commit, with the
     # CLI that emits the standalone source the scan compiles. Pinned rather than "latest" so a run matches its record.
-    if ! sproutboat --version 2>/dev/null | grep -q '^sproutboat 0\.73\.0$'; then bun install -g sproutboat@0.73.0; fi
+    if ! sproutboat --version 2>/dev/null | grep -q '^0\.73\.0$'; then bun install -g sproutboat@0.73.0; fi
     prep_args=(--apps "$SURVEY_APPS")
     [ -n "${SURVEY_GROUPS:-}" ] && prep_args+=(--groups "$SURVEY_GROUPS")
     [ -n "${SURVEY_INCLUDE_REFUSED:-}" ] && prep_args+=(--include-refused)
