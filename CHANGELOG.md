@@ -20,6 +20,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Ent
 
 ## [Unreleased]
 
+### Added
+
+- An app can have a listen port of its own, beside its hostnames: `dev.port` in the wrangler file (Wrangler's field for the local port). A request on that port goes to that app, whatever its `Host` says; hostname routing on the main listener is unchanged. A port below 1024, the main listener's port, another app's or one another program holds is refused with a message that names both apps, and the app keeps serving by hostname. `sproutd list --verbose` has a PORT column, and `GET /apps` and `sproutd list --json` carry `port` and `portRefused`. New daemon config line `app-port ID PORT` and admin verbs `app-port` and `ports` (docs/operations.md, section 6) (#91).
+
+### Changed
+
+- `dev` moves from "accepted and ignored" to "served from the file": only `dev.port` is read. A wrangler file with `"dev": {"port": 8787}`, which was ignored, now asks for the serve's own default port: the app's port is refused (the app is still served by hostname). Remove the field or move the serve with `--listen`.
+
 ## [2026.12.14] - 2026-12-14
 
 ### Added

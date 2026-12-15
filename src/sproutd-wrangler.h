@@ -230,7 +230,7 @@ inline bool route_key(const std::string& pattern, std::string& key, std::string&
 struct FieldRow { const char* name; char kind; const char* caveat; };
 inline const std::vector<FieldRow>& field_table() {
   static const std::vector<FieldRow> rows = {
-    {"name", 'S', ""}, {"routes", 'S', ""}, {"route", 'S', ""}, {"workers_dev", 'S', ""}, {"limits", 'S', "only limits.cpu_ms is applied"}, {"vars", 'S', ""},
+    {"name", 'S', ""}, {"routes", 'S', ""}, {"route", 'S', ""}, {"workers_dev", 'S', ""}, {"dev", 'S', "only dev.port is applied: a listen port of its own for the app, beside its routes"}, {"limits", 'S', "only limits.cpu_ms is applied"}, {"vars", 'S', ""},
     {"kv_namespaces", 'S', ""}, {"d1_databases", 'S', ""}, {"r2_buckets", 'S', ""}, {"queues", 'S', ""}, {"durable_objects", 'S', ""}, {"triggers", 'S', ""},
     {"env", 'S', "named environments are not read: the top level is what is served"},
     {"services", 'P', "between apps of one serve only, default export only (no named entrypoints); RPC arguments cannot be functions or stubs"},
@@ -242,7 +242,7 @@ inline const std::vector<FieldRow>& field_table() {
     {"upload_source_maps", 'B', ""}, {"define", 'B', ""}, {"alias", 'B', ""}, {"secrets", 'B', ""}, {"ratelimits", 'B', ""}, {"version_metadata", 'B', ""},
     {"account_id", 'H', ""}, {"preview_urls", 'H', ""}, {"first_party_worker", 'H', ""}, {"logfwdr", 'H', ""}, {"logpush", 'H', ""}, {"placement", 'H', ""},
     {"observability", 'H', ""}, {"access", 'H', ""}, {"cache", 'H', ""}, {"compliance_region", 'H', ""}, {"previews", 'H', ""}, {"send_metrics", 'H', ""},
-    {"dependencies_instrumentation", 'H', ""}, {"dev", 'H', ""}, {"keep_vars", 'H', ""}, {"addresses", 'H', ""},
+    {"dependencies_instrumentation", 'H', ""}, {"keep_vars", 'H', ""}, {"addresses", 'H', ""},
     {"configPath", 'H', ""}, {"userConfigPath", 'H', ""}, {"topLevelName", 'H', ""}, {"definedEnvironments", 'H', ""},
     {"workflows", 'U', ""}, {"cloudchamber", 'U', ""}, {"containers", 'U', ""}, {"send_email", 'U', ""}, {"connect", 'U', ""}, {"vectorize", 'U', ""},
     {"ai_search_namespaces", 'U', ""}, {"ai_search", 'U', ""}, {"agent_memory", 'U', ""}, {"hyperdrive", 'U', ""}, {"browser", 'U', ""}, {"analytics", 'U', ""},
@@ -312,6 +312,7 @@ struct AppConfig {
   std::string name;
   AssetsConfig assets;
   std::vector<std::string> routes;  // route keys: `host` or `host/prefix`
+  long dev_port = 0;                // dev.port: a listen port of the app's own (src/app-ports.h), 0 when unset
   long cpu_ms = -1;                 // limits.cpu_ms, -1 when unset
   std::vector<std::string> services;  // BINDING=APP for each service binding
   std::vector<std::string> notes;     // what the file says that serve does not do (one line each)
@@ -428,6 +429,17 @@ inline bool read_wrangler(const std::string& text, const std::string& fallback_n
     if (!have) out.routes.push_back(host);
   }
   if (out.routes.empty()) out.notes.push_back("no route: `workers_dev` is false and the file has no routes, so nothing reaches this app");
+  // dev.port: Wrangler's own field for the local port. Only the port is read (not dev.ip or the rest of `dev`), and only a `dev` object that has one: anything else
+  // is as it always was, accepted and ignored. A port that is not an integer from 0 to 65535 is a bad file, because a wrong port must not be ignored; whether the
+  // port may be had (below 1024, the main listener's, another app's) is decided where the daemon is known (src/app-ports.h).
+  if (const Json* d = root.get("dev")) {
+    if (d->type == Json::Obj) {
+      if (const Json* p = d->get("port")) {
+        if (p->type != Json::Num || p->n != (double)(long)p->n || p->n < 0 || p->n > 65535) { error = "`dev.port` is not an integer from 0 to 65535"; return false; }
+        out.dev_port = (long)p->n;
+      }
+    }
+  }
   if (const Json* l = root.get("limits")) {
     if (l->type == Json::Obj) {
       if (const Json* c = l->get("cpu_ms")) {

@@ -8,6 +8,8 @@
 // wrangler fields, --experimental, -s http=ADDR and --data-dir, the default state directory, /ready and the polite stop; section 12: static assets (wrangler `assets`
 // served by the frontend: routing, HTML handling, not-found handling, run_worker_first, conditional and range requests, large files, live edits, hostile paths);
 // section 13: the quiet output (the serving line and one line per app by default; --verbose and SPROUTD_VERBOSE=1 bring the rest back; no colour).
+// Section 15: an app's own listen port (wrangler dev.port) beside hostname routing: two apps on two ports and one by hostname, a clash, a privileged port and the main
+// port refused, a reload that adds, moves and removes ports, keep-alive connections, a restart and a port another program holds.
 // Section 14: releases (apps/NAME/current -> releases/TS, secrets.env in the app folder), POST /reload/ID and its rows, a switch of current under load and a request in flight
 // across it, and the daemon's probation (a build rolled back by the daemon is shown on GET /apps and is not deployed again while the folder holds it).
 // The runs of the other sections pass --verbose, so what they read from stderr (the notes, the isolation report, the admin API line) is there.
@@ -160,7 +162,7 @@ try {
   check("list: no version, no hostname and no `ok N` line by default", !/hello\.test|[0-9a-f]{16}/.test(list.stdout) && !/^ok /m.test(list.stdout), list.stdout);
   const vlist = cli(s.state, "list", "--verbose");
   const VL = vlist.stdout.split("\n").filter(Boolean);
-  check("list --verbose: adds the version and the hostnames, and ends with `ok 6`", vlist.status === 0 && /^APP +STATE +PID +MEMORY +VERSION +HOSTS$/.test(VL[0] ?? "") && VL.some((l) => /^hello\s.*\b[0-9a-f]{16}\b.*hello\.test/.test(l)) && /^total \(sproutd \+ \d+ apps? awake\): /.test(VL[VL.length - 2] ?? "") && VL[VL.length - 1] === "ok 6", vlist.stdout);
+  check("list --verbose: adds the version and the hostnames, and ends with `ok 6`", vlist.status === 0 && /^APP +STATE +PID +MEMORY +VERSION +PORT +HOSTS$/.test(VL[0] ?? "") && VL.some((l) => /^hello\s.*\b[0-9a-f]{16}\b.*hello\.test/.test(l)) && /^total \(sproutd \+ \d+ apps? awake\): /.test(VL[VL.length - 2] ?? "") && VL[VL.length - 1] === "ok 6", vlist.stdout);
   const evlist = spawnSync(sproutd, ["list", "--state", s.state], { encoding: "utf8", timeout: 20000, env: { ...process.env, SPROUTD_VERBOSE: "1" } });
   check("list: SPROUTD_VERBOSE=1 is --verbose", evlist.status === 0 && evlist.stdout.trimEnd().endsWith("ok 6") && evlist.stdout.includes("hello.test"), evlist.stdout);
   const jlist = cli(s.state, "list", "--json");
@@ -961,6 +963,140 @@ try {
   try {
     check("serve DIR works on one app folder that holds current/", (await get(one.port, "rel.test", "/")).body === "rel r21" && /serving 1 app/.test(one.stderr()), one.stderr().slice(0, 300));
   } finally { await one.stop().catch(() => 0); }
+}
+
+// A keep-alive connection by hand (raw HTTP/1.1 on a socket): one request at a time on the same connection, so that a test can say whether it is still the one answering.
+function keepAlive(port: number) {
+  const sock = net.connect(port, "127.0.0.1");
+  let buf = "", closed = false, waiter: ((r: { status: number; body: string } | null) => void) | null = null;
+  sock.setEncoding("utf8");
+  const settle = () => {
+    const end = buf.indexOf("\r\n\r\n");
+    if (end < 0) return;
+    const head = buf.slice(0, end), len = Number(/content-length: (\d+)/i.exec(head)?.[1] ?? 0);
+    if (buf.length < end + 4 + len) return;
+    const reply = { status: Number(head.split(" ")[1]), body: buf.slice(end + 4, end + 4 + len) };
+    buf = buf.slice(end + 4 + len);
+    const w = waiter; waiter = null; w?.(reply);
+  };
+  sock.on("data", (d: string) => { buf += d; settle(); });
+  sock.on("close", () => { closed = true; const w = waiter; waiter = null; w?.(null); });
+  sock.on("error", () => {});
+  return {
+    get: (host: string, path = "/") => new Promise<{ status: number; body: string } | null>((done) => {
+      if (closed) return done(null);
+      waiter = done;
+      sock.write(`GET ${path} HTTP/1.1\r\nHost: ${host}\r\nConnection: keep-alive\r\n\r\n`);
+      setTimeout(() => { if (waiter === done) { waiter = null; done(null); } }, 8000);
+    }),
+    isClosed: () => closed,
+    close: () => sock.destroy(),
+  };
+}
+
+// ---- 15. an app's own listen port (wrangler dev.port): beside the hostname routing on the main listener ----
+// Two apps on two ports and one app reached by hostname only; a port two apps ask for, a privileged port and the main listener's own port are refused (the app is still served
+// by hostname); a reload adds a port, moves one from an app to another and removes one without touching the others; a keep-alive connection on one port survives the removal of
+// another, and one that outlived its own port is answered 404 and closed.
+{
+  const freePort = async () => new Promise<number>((done) => { const srv = net.createServer(); srv.listen(0, "127.0.0.1", () => { const p = (srv.address() as net.AddressInfo).port; srv.close(() => done(p)); }); });
+  const [P1, P2, P3] = [await freePort(), await freePort(), await freePort()];
+  const root = join(scratch, "apps-ports");
+  const wr = (name: string, port?: number) => `{"name":"${name}","routes":["${name}.test/*"],"workers_dev":false${port === undefined ? "" : `,"dev":{"port":${port}}`}}`;
+  app(root, "aa", "aa v1", wr("aa", P1));
+  app(root, "bb", "bb v1", wr("bb", P2));
+  app(root, "cc", "cc v1", wr("cc"));
+  app(root, "dd", "dd v1", wr("dd", P1));      // the same port as aa: aa keeps it (the lower id), dd is told
+  app(root, "ff", "ff v1", wr("ff", 80));      // below 1024: refused, with the reason
+  const stateDir = join(scratch, "state-ports");
+  const r = await serve(["--rescan-ms", "200", "--remove-grace-ms", "1000"], root, {}, stateDir);
+  const rows = async () => ((await api(stateDir, "GET", "/apps")).json ?? []) as any[];
+  const row = async (id: string) => (await rows()).find((a) => a.id === id);
+  const main = (host: string, path = "/") => get(r.port, host, path);
+  const on = (port: number, host: string, path = "/") => get(port, host, path);
+  try {
+    check("an app's own port answers for that app", (await on(P1, "aa.test")).body === "aa v1" && (await on(P2, "bb.test")).body === "bb v1");
+    check("the port wins over the Host header: bb's name on aa's port reaches aa", (await on(P1, "bb.test")).body === "aa v1" && (await on(P2, "nope.test")).body === "bb v1");
+    check("an app with a port is still reached by hostname on the main listener", (await main("aa.test")).body === "aa v1" && (await main("bb.test")).body === "bb v1");
+    check("an app with no port is reached by hostname only", (await main("cc.test")).body === "cc v1");
+    check("the main listener keeps routing by hostname alone: an unknown name is 404", (await main("nope.test")).status === 404);
+    check("the app sees its own hostname and path on its port", (await on(P1, "aa.test", "/host")).body === `aa.test:${P1}`);
+    check("a second app asking for aa's port is refused, naming both, and the first keeps it",
+      r.stderr().includes(`port ${P1} is held by app "aa"; app "dd" cannot have it`) && (await on(P1, "dd.test")).body === "aa v1", r.stderr().split("\n").filter((l) => l.includes("dd")).join("|"));
+    check("the refused app is still served by hostname", (await main("dd.test")).body === "dd v1");
+    check("a port below 1024 is refused with the reason, the app is served by hostname", /ff: port 80 is below 1024/.test(r.stderr()) && (await main("ff.test")).body === "ff v1", r.stderr().split("\n").filter((l) => l.includes("ff")).join("|"));
+    check("the start lines show each port beside the routes", r.stderr().includes(`aa <- aa.test and http://127.0.0.1:${P1}`) && r.stderr().includes(`bb <- bb.test and http://127.0.0.1:${P2}`), r.stderr().split("\n").filter((l) => l.includes("<-")).join("|"));
+    // The reload row of the refused app says so, with both names; the CLI exits 1.
+    const dd = await api(stateDir, "POST", "/reload/dd");
+    check("POST /reload/dd: refused, naming both apps", dd.json?.result === "refused" && /held by app "aa"; app "dd" cannot have it/.test(dd.json?.reason ?? ""), dd.text);
+    check("`sproutd reload dd` exits 1 for it", cli(stateDir, "reload", "dd").status === 1);
+    const aa = await row("aa"), ddRow = await row("dd"), ffRow = await row("ff");
+    check("GET /apps: port for the apps that have one, null and portRefused for the others", aa?.port === P1 && aa?.portRefused === null && ddRow?.port === null && /held by app "aa"/.test(ddRow?.portRefused ?? "") && ffRow?.port === null && /below 1024/.test(ffRow?.portRefused ?? ""), JSON.stringify([aa, ddRow, ffRow]));
+    const j = JSON.parse(cli(stateDir, "list", "--json").stdout);
+    check("list --json carries port and portRefused", j.apps.find((a: any) => a.id === "bb")?.port === P2 && j.apps.find((a: any) => a.id === "cc")?.port === null && typeof j.apps.find((a: any) => a.id === "dd")?.portRefused === "string");
+    const vl = cli(stateDir, "list", "--verbose").stdout.split("\n").filter(Boolean);
+    check("list --verbose: a PORT column", /^APP +STATE +PID +MEMORY +VERSION +PORT +HOSTS$/.test(vl[0] ?? "") && vl.some((l) => new RegExp(`^aa\\s.*\\s${P1}\\s+aa\\.test`).test(l)) && vl.some((l) => /^dd\s.*\srefused\s+dd\.test/.test(l)) && vl.some((l) => /^cc\s.*\s-\s+cc\.test/.test(l)), vl.join("|"));
+    check("list without --verbose is unchanged: no port column", !/PORT/.test(cli(stateDir, "list").stdout));
+
+    // A port the main listener has: refused (the message says how to move the main one), the app still answers by hostname.
+    app(root, "ee", "ee v1", wr("ee", r.port));
+    check("dev.port equal to the main listener's port is refused, the app is served by hostname", await until("ee", async () => (await main("ee.test")).body === "ee v1", 10000) && await until("ee said", () => r.stderr().includes(`ee: port ${r.port} is this daemon's own listener`), 5000), r.stderr().split("\n").filter((l) => l.includes("ee")).join("|"));
+    check("and nothing was routed by port on the main listener: another app's name still reaches its own app", (await main("aa.test")).body === "aa v1");
+
+    // Keep-alive connections: one on bb's port, one on aa's port.
+    const kb = keepAlive(P2), ka = keepAlive(P1);
+    check("keep-alive connections are opened on both ports", (await kb.get("bb.test"))?.body === "bb v1" && (await ka.get("aa.test"))?.body === "aa v1");
+
+    // A reload that removes aa's port and gives it to cc, and adds one for a new app: the others are not touched.
+    writeFileSync(join(root, "aa", "wrangler.jsonc"), wr("aa"));
+    writeFileSync(join(root, "cc", "wrangler.jsonc"), wr("cc", P1));
+    app(root, "gg", "gg v1", wr("gg", P3));
+    check("a port moves from one app to another in one reload (aa gave it up, cc takes it)", await until("moved", async () => (await on(P1, "x.test")).body === "cc v1", 10000), r.stderr().split("\n").slice(-6).join("|"));
+    check("dd, which asked for that port and was refused, gets it only when its holder is gone: cc took it first (the lowest id asking), dd is still refused", (await on(P1, "dd.test")).body === "cc v1" && /port refused/.test((await api(stateDir, "POST", "/reload/dd")).json?.reason ?? "") );
+    check("a new app with a port is served on it", await until("gg", async () => (await on(P3, "x.test")).body === "gg v1", 10000));
+    check("bb's port was not touched by any of it: the connection opened before is still the one answering", (await kb.get("bb.test"))?.body === "bb v1" && !kb.isClosed());
+    check("aa is still reached by hostname", (await main("aa.test")).body === "aa v1");
+    const stale = await ka.get("aa.test");
+    check("cc answers on the port now", (await on(P1, "aa.test")).body === "cc v1");
+    // The keep-alive connection on P1 was accepted by aa's listener; that listener is closed and a new one holds the port, but the connection's local port is the same: it follows the port.
+    check("a keep-alive connection opened to aa's listener follows the port: it is answered by the port's current app", stale?.body === "cc v1" && !ka.isClosed(), JSON.stringify(stale));
+
+    // A port removed: the listener closes, the other ports and the main listener stay.
+    writeFileSync(join(root, "gg", "wrangler.jsonc"), wr("gg"));
+    check("a port removed from an app closes", await until("closed", async () => (await on(P3, "gg.test")).status === 0, 10000));
+    check("the other ports and the main listener are untouched", (await on(P2, "x.test")).body === "bb v1" && (await on(P1, "x.test")).body === "cc v1" && (await main("gg.test")).body === "gg v1");
+    check("the keep-alive connection on bb's port survived the removal of another", (await kb.get("bb.test"))?.body === "bb v1" && !kb.isClosed());
+    kb.close();
+    ka.close();
+    // The removal of an app closes its port.
+    rmSync(join(root, "bb"), { recursive: true, force: true });
+    check("an app that is removed gives its port up", await until("removed", async () => (await on(P2, "x.test")).status === 0, 15000));
+
+    // A connection that outlived its own port: open one on P3 first, then remove the port again later. (A fresh port, so the 404 is the one `http` answers for a local port nobody has.)
+    app(root, "hh", "hh v1", wr("hh", P3));
+    check("a port added again is served", await until("hh", async () => (await on(P3, "x.test")).body === "hh v1", 10000));
+    const held = keepAlive(P3);
+    check("a keep-alive connection on it", (await held.get("hh.test"))?.body === "hh v1");
+    writeFileSync(join(root, "hh", "wrangler.jsonc"), wr("hh"));
+    check("its port closes", await until("hh closed", async () => (await on(P3, "x.test")).status === 0, 10000));
+    const outlived = await held.get("hh.test");
+    check("a connection that outlived its port is answered 404 and is never routed by its Host", outlived?.status === 404 && outlived.body === "app not found", JSON.stringify(outlived));
+    held.close();
+    check("the daemon said which ports it opened", r.stderr().includes("aa: listening on port") || r.stderr().includes(`aa <- aa.test and http://127.0.0.1:${P1}`));
+  } finally { await r.stop().catch(() => 0); }
+
+  // A restart: the ports come back from the wrangler files, with the main listener on another port.
+  const r2 = await serve(["--rescan-ms", "200"], root, {}, stateDir);
+  try {
+    check("after a restart the ports are open again", (await get(P1, "x.test", "/")).body === "cc v1" && (await get(P3, "x.test", "/")).status === 0);
+  } finally { await r2.stop().catch(() => 0); }
+  // A port another program holds: refused with that reason, the daemon serves the rest.
+  const taken = net.createServer();
+  await new Promise<void>((done) => taken.listen(P1, "127.0.0.1", () => done()));
+  const r3 = await serve(["--rescan-ms", "200"], root, {}, join(scratch, "state-ports-taken"));
+  try {
+    check("a port another program holds is refused, said so, and the app is served by hostname", /cc: port \d+ is already in use by another program/.test(r3.stderr()) && (await get(r3.port, "cc.test", "/")).body === "cc v1", r3.stderr().split("\n").filter((l) => l.includes("cc")).join("|"));
+  } finally { await r3.stop().catch(() => 0); taken.close(); }
 }
 
 rmSync(scratch, { recursive: true, force: true });

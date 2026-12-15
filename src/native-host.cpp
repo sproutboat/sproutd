@@ -15,6 +15,7 @@
 #include "shard.h"
 #include "app-copies.h"
 #include "listen-probe.h"
+#include "app-ports.h"
 // The quotas' shared maths is not in the open tree (it leaves with the quota helper); only the slot count is used here.
 #if __has_include("quota-common.h")
 #include "quota-common.h"
@@ -1680,6 +1681,10 @@ static bool stage_version(AppSpec& spec,const std::vector<std::string>& keep,std
 //   path-routing on      also serve /ID/... on hosts without a route (diagnostics)
 //   app ID MODULE        ID: 1-64 of [A-Za-z0-9_-]
 //   host ID HOSTNAME     route; repeatable
+//   app-port ID PORT     the app's own listen port, beside its routes (wrangler `dev.port`; src/app-ports.h): from 1024 up, not this daemon's own `port`, not another app's
+//                        (the config does not start, naming both), on the same addresses as `port`. A port another program holds is refused when it is opened (said on
+//                        stderr, the app is served by hostname without it). Applied at start and by SIGHUP when the line changed. A generation before this one refuses the word:
+//                        remove the lines before a rollback
 //   secrets ID FILE      NAME=VALUE lines (B11)
 //   capture ID DB        capture D1 database DB's writes as LTX files (docs/bindings.md)
 //   capture-scope ID L   capture every file of kinds L (d1, store, do-sql) of app ID as LTX, into STATE/ID.ltx (storage S1, docs/bindings.md)
@@ -1713,7 +1718,7 @@ static bool stage_version(AppSpec& spec,const std::vector<std::string>& keep,std
 // the apps it serves, admin changes included, in STATE/.sproutd/apps, with the config they
 // were made on top of in STATE/.sproutd/config, so a restart comes back to the same apps; an
 // app whose config lines changed since then follows the config.
-struct AppEntry {AppSpec spec;std::vector<std::string> hosts;bool suspended=false,local=false;long slot=-1;std::vector<std::string> crons;std::string split;double split_percent=0;};
+struct AppEntry {AppSpec spec;std::vector<std::string> hosts;bool suspended=false,local=false;long slot=-1;std::vector<std::string> crons;std::string split;double split_percent=0;long port=0;};  // port: the app's own listen port (config line `app-port`, src/app-ports.h), 0 for none; not part of same_entry, the saved files or entry_text (see set_app_port)
 static bool same_entry(const AppEntry& a,const AppEntry& b){
   const AppSpec &x=a.spec,&y=b.spec;auto ha=a.hosts,hb=b.hosts;std::sort(ha.begin(),ha.end());std::sort(hb.begin(),hb.end());
   return x.module==y.module && x.secrets==y.secrets && x.cpu==y.cpu && x.wall==y.wall && x.memory==y.memory && x.rate==y.rate && x.burst==y.burst && x.storage==y.storage && x.do_idle==y.do_idle && x.do_max==y.do_max && x.do_wait==y.do_wait && x.capture==y.capture && x.services==y.services && x.assets==y.assets && ha==hb;
@@ -1753,7 +1758,7 @@ static bool valid_app_id(const std::string& id){return fork_guard::app_id_ok(id)
 // S9: the words of a config file that are about an app (its lines are the host's app table). The daemon's second pass reads the file without them before it forks the fork server
 // (parse_config, SETTINGS_ONLY), so that the fork server, and every worker forked from it, never holds a line of the table in its heap or its stack.
 static bool app_word(const char* s,size_t n){
-  static const char* const words[]={"app","host","secrets","capture","capture-scope","services","assets","limits","rate","slot","source","version","suspend","local","split","cron"};
+  static const char* const words[]={"app","host","secrets","capture","capture-scope","services","assets","limits","rate","slot","source","version","suspend","local","split","cron","app-port"};
   for(const char* w:words)if(strlen(w)==n && !memcmp(w,s,n))return true;
   return false;
 }
@@ -1846,7 +1851,7 @@ static bool parse_config(const std::string& path,Config& c,bool saved,bool setti
     else if(k=="egress-allow" && w.size()==2)c.egress=w[1];
     else if(k=="trusted-proxies" && w.size()==2){std::vector<egresslimit::Net> nets;std::string bad;ok=egresslimit::parse_nets(w[1],nets,bad);if(ok)c.trusted_proxies=w[1];else fprintf(stderr,"config: trusted-proxies: %s is not an address or CIDR range\n",bad.c_str());}
     else if(k=="egress-deny" && w.size()==2){std::vector<egresslimit::Net> nets;std::string bad;ok=egresslimit::parse_nets(w[1],nets,bad);if(ok)c.egress_deny=w[1];else fprintf(stderr,"config: egress-deny: %s is not an address or CIDR range\n",bad.c_str());}
-    else if(((k=="host" || k=="secrets" || k=="capture" || k=="capture-scope" || k=="services" || k=="assets") && w.size()==3) || (k=="limits" && w.size()>=4) || (k=="rate" && w.size()>=3) ||
+    else if((!saved && k=="app-port" && w.size()==3) || ((k=="host" || k=="secrets" || k=="capture" || k=="capture-scope" || k=="services" || k=="assets") && w.size()==3) || (k=="limits" && w.size()>=4) || (k=="rate" && w.size()>=3) ||
             (saved && (((k=="slot" || k=="source" || k=="version") && w.size()==3) || ((k=="suspend" || k=="local") && w.size()==2) || (k=="split" && w.size()==4) || (k=="cron" && w.size()>=3))))about.push_back(w);
     else ok=false;
     if(!ok)fprintf(stderr,"%s %s:%d: invalid line\n",saved?"state":"config",file.c_str(),number);
@@ -1879,11 +1884,18 @@ static bool parse_config(const std::string& path,Config& c,bool saved,bool setti
     }
   }
   if(!c.capture_default.empty())for(auto& a:c.apps)if(a.spec.capture.empty())a.spec.capture="scope:"+c.capture_default;
-  std::unordered_map<std::string,std::string> taken;
+  std::unordered_map<std::string,std::string> taken;std::map<long,std::string> taken_ports;
   for(auto& w:about){
     AppEntry* a=c.find(w[1]);const std::string& k=w[0];bool good=a!=nullptr;
     if(!good){}
     else if(k=="host"){std::string h=normalize_route_key(w[2]);auto t=taken.emplace(h,w[1]);good=t.second || t.first->second==w[1];if(good && t.second)a->hosts.push_back(h);}
+    else if(k=="app-port"){
+      // An app's own listen port. What can be said without the daemon running is said here, naming both apps; the rest (a port another program holds) when it is opened.
+      char* e;const long p=strtol(w[2].c_str(),&e,10);good=!*e && p>0 && p<=65535;
+      if(!good)fprintf(stderr,"config: app-port %s: %s is not a port (1 to 65535)\n",w[1].c_str(),w[2].c_str());
+      else if(const std::string why=appports::refusal(p,c.port);!why.empty()){fprintf(stderr,"config: app-port %s: %s\n",w[1].c_str(),why.c_str());good=false;}
+      else{auto t=taken_ports.emplace(p,w[1]);if(!t.second && t.first->second!=w[1]){fprintf(stderr,"config: app-port: %s\n",appports::taken(p,t.first->second,w[1]).c_str());good=false;}else a->port=p;}
+    }
     else if(k=="secrets")a->spec.secrets=resolve(w[2]);
     else if(k=="capture")good=(valid_app_id(w[2]) || (is_scope(w[2]) && scope_ok(w[2].substr(6)))) && (a->spec.capture=w[2],true);
     else if(k=="capture-scope")good=scope_ok(w[2]) && (a->spec.capture="scope:"+w[2],true);
@@ -2027,6 +2039,22 @@ static std::set<std::pair<std::string,std::string>> load_copy_flags(const std::s
   }
   fclose(f);return out;
 }
+// The ports the admin verb `app-port` gave apps, from STATE/.sproutd/ports: lines of `ID PORT` (the file is in a place of its own, as .sproutd/copies is: a generation before
+// per-app ports refuses an unknown word in .sproutd/apps and would drop every saved app). The config alone decides for an app it names; this file is for the others.
+static std::map<std::string,long> load_ports_file(const std::string& path){
+  std::map<std::string,long> out;
+  FILE* f=fopen(path.c_str(),"r");if(!f)return out;
+  char raw[512];
+  while(fgets(raw,sizeof(raw),f)){
+    std::vector<std::string> w;std::string line(raw);size_t at=0;
+    while((at=line.find_first_not_of(" \t\r\n",at))!=std::string::npos){size_t end=line.find_first_of(" \t\r\n",at);w.push_back(line.substr(at,end-at));at=end;}
+    char* e=nullptr;long p=w.size()==2 && w[0][0]!='#' && valid_app_id(w[0])?strtol(w[1].c_str(),&e,10):0;
+    if(p>0 && p<=65535 && e && !*e)out[w[0]]=p;
+  }
+  fclose(f);return out;
+}
+// The ports to open once the frontend listens, by app id (so in id order): what the config says for its apps and the ports file for the rest.
+static std::map<std::string,long> boot_ports;
 // S9: the config in two parts. The settings (every word that is not about an app) come first and are all the fork server's start needs; the app table (the config's app
 // lines, STATE/.sproutd/apps, the version store) is read by load_config_apps, which the daemon's second pass calls after the fork server exists. A first pass reads both at once.
 static bool load_config_settings(const char* path,Config& config,bool settings_only){
@@ -2065,6 +2093,16 @@ static bool load_config_apps(const char* path,Config& config,bool reparse){
     // Storage S12: an app the config does not name (an admin deploy) was given its capture by `capture-default` and saved it. The off switch removes that
     // default, so a scope kept from the saved file is dropped with it: turning capture off must stop capture for every app, not only the config's.
     if(config.capture_default.empty())for(auto& a:state.apps)if(is_scope(a.spec.capture) && !config.find(a.spec.id))a.spec.capture.clear();
+  }
+  // An app's port: the config's for an app it names, else the one the admin verb saved. (Not part of what merge_config keeps: the saved files carry no port.)
+  boot_ports.clear();
+  {
+    const std::map<std::string,long> given=load_ports_file(dir+"/ports");
+    for(auto& a:state.apps){
+      const AppEntry* named=config.find(a.spec.id);auto g=given.find(a.spec.id);
+      a.port=named?named->port:g==given.end()?0:g->second;
+      if(a.port>0)boot_ports[a.spec.id]=a.port;
+    }
   }
   // Slots (cgroup names, uids with `uids`) stay as they were; new apps take the next free ones.
   std::vector<AppEntry> slots;
@@ -3585,7 +3623,79 @@ static void drop_version_caches_later(const std::string& id){
   if(!cache_timer && !(cache_timer=us_create_timer((us_loop_t*)uWS::Loop::get(),0,0)))return;
   if(!cache_armed){cache_armed=true;us_timer_set(cache_timer,cache_drop_run,1000,1000);}
 }
+// ---- an app's own listen port (src/app-ports.h; `dev.port` in a wrangler file, config line `app-port ID PORT`, admin verb `app-port ID PORT|-`) ----
+// The frontend's one HTTP handler serves every listener, so an app's port is one more listen socket per address on the same uWS app; `http` reads the connection's
+// local port and a port that is an app's goes to that app before any hostname is looked at. These sockets are kept apart from `listeners`: the restart handover
+// passes those (one port, at most four sockets) and an app's port is not part of it. A bind never reports a clash (uSockets binds with SO_REUSEPORT), so every
+// refusal is made before it: appports::refusal, the table below, and listenprobe for a port another program holds.
+static uWS::App* frontend_app=nullptr;                                      // the frontend's uWS app, which every listener serves
+static long main_listen_port=0;                                             // the main listener's port, once it is bound
+static bool app_ports_seen=false;                                           // an app port has been open since this daemon started: only then does a request's local port get read
+static bool took_listeners=false;                                           // this daemon started by taking a running daemon's sockets (that one still holds the app ports until it drains)
+static std::map<long,std::vector<us_listen_socket_t*>> app_listeners;       // port -> its listen sockets, one per address
+static std::unordered_map<long,long> port_routes;                           // port -> app index
+static std::map<std::string,long> app_port_of;                              // app id -> the port it has open
+static std::map<std::string,std::pair<long,std::string>> app_port_refused;  // app id -> (the port it asked for, why not): the app is served by hostname without it
+// The addresses the main listener is bound to, which an app's port takes too. PROBE: the ones to check for a port another program holds (a dual-stack `::` covers 127.0.0.1).
+static std::vector<std::string> listen_addresses(bool probe){
+  const std::string first=listen_address.empty()?"127.0.0.1":listen_address;
+  std::vector<std::string> v{first};
+  if(listen_address.empty())v.push_back("::1");
+  else if(first!="127.0.0.1" && first!="0.0.0.0" && (probe?first!="::":true))v.push_back("127.0.0.1");
+  return v;
+}
+// Close what an app has open (other apps' ports, the main listener and every accepted connection stay: closing a listen socket does not close them).
+static void close_app_port(const std::string& id){
+  auto it=app_port_of.find(id);if(it==app_port_of.end())return;
+  const long port=it->second;
+  auto l=app_listeners.find(port);
+  if(l!=app_listeners.end()){for(auto* s:l->second)us_listen_socket_close(0,s);app_listeners.erase(l);}
+  port_routes.erase(port);app_port_of.erase(it);state_dirty=true;
+}
+// An app's port becomes PORT (0: none). "" when it is done, else why the port was refused: the app keeps what it had on a refusal, and is served by hostname either way.
+// The new sockets are opened before the old are closed.
+static std::string set_app_port(App* app,long port){
+  const std::string id=app->spec.id;
+  if(port<=0){close_app_port(id);app_port_refused.erase(id);return "";}
+  auto have=app_port_of.find(id);
+  if(have!=app_port_of.end() && have->second==port){app_port_refused.erase(id);return "";}
+  auto refuse=[&](const std::string& why){app_port_refused[id]={port,why};return why;};
+  if(draining)return refuse("port "+std::to_string(port)+": the daemon is draining");
+  std::string why=appports::refusal(port,main_listen_port);
+  if(why.empty())for(auto& [other,p]:app_port_of)if(p==port && other!=id){why=appports::taken(port,other,id);break;}
+  if(!why.empty())return refuse(why);
+  if(!frontend_app)return refuse("port "+std::to_string(port)+": the daemon is not listening yet");
+  // After a handover the daemon that passed its sockets still holds the app ports until it has drained: bind beside it, as the main listener does.
+  if(!took_listeners)for(const std::string& a:listen_addresses(true))if(listenprobe::probe(a,port)==listenprobe::PortState::Taken)return refuse("port "+std::to_string(port)+" is already in use by another program on "+a);
+  const std::vector<std::string> addresses=listen_addresses(false);
+  std::vector<us_listen_socket_t*> opened;bool first_ok=false;
+  for(size_t i=0;i<addresses.size();i++)frontend_app->listen(addresses[i],(int)port,[&](auto* s){if(s)opened.push_back((us_listen_socket_t*)s);if(i==0)first_ok=s!=nullptr;});
+  // The first address is the one that matters; a second (::1 with IPv6 off, 127.0.0.1 beside a dual-stack wildcard) may fail.
+  if(!first_ok){for(auto* s:opened)us_listen_socket_close(0,s);return refuse("port "+std::to_string(port)+": cannot bind "+addresses[0]);}
+  close_app_port(id);
+  app_listeners[port]=std::move(opened);port_routes[port]=app->index;app_port_of[id]=port;app_port_refused.erase(id);app_ports_seen=true;state_dirty=true;
+  return "";
+}
+// The same, for a caller with no one to answer to (boot, reload): a refusal is said on stderr and the app is served by hostname without its port.
+static void apply_app_port(const std::string& id,long port){
+  App* app=find_app(id);if(!app || app->removed)return;
+  const std::string why=set_app_port(app,port);
+  if(!why.empty())fprintf(stderr,"app %s: %s; the app is served by hostname without its port\n",id.c_str(),why.c_str());
+  else if(port>0 && !startup_quiet)fprintf(stderr,"app %s: listening on port %ld\n",id.c_str(),port);
+}
+// `ports`: `port ID PORT open` or `port ID PORT refused WHY` for each app that has or asked for a port, then `ok N`.
+static std::string describe_ports(){
+  std::string out;long n=0;
+  for(auto& app:apps){
+    if(app->removed || app->primary)continue;
+    const std::string& id=app->spec.id;auto open=app_port_of.find(id);auto no=app_port_refused.find(id);
+    if(open!=app_port_of.end()){out+="port "+id+" "+std::to_string(open->second)+" open\n";n++;}
+    else if(no!=app_port_refused.end()){out+="port "+id+" "+std::to_string(no->second.first)+" refused "+no->second.second+"\n";n++;}
+  }
+  return out+"ok "+std::to_string(n);
+}
 static void remove_app(App* app){
+  close_app_port(app->spec.id);app_port_refused.erase(app->spec.id);
   if(app->canary){app->canary->retired=true;app->canary=nullptr;app->split_percent=0;}  // P3: its split ends too
   app->drop_next("error removed");app->watch=App::Watch{};app->rollback_due=false;
   app->kill_copies("app removed");
@@ -3624,6 +3734,12 @@ static void save_state(){
   // from before it refuses an unknown limits word in `apps` and would then drop every saved app; it never reads this file. No comment line: the reader is strict.
   std::string flags;
   for(auto& app:apps)if(!app->removed && !app->primary && app->spec.copies==1 && !app->spec.version.empty())flags+=app->spec.id+" "+app->spec.version+" 1\n";
+  // The ports an app has open (the config alone decides for an app it names; this is for the others), in a file of its own for the same reason.
+  std::string ports;
+  for(auto& [id,port]:app_port_of)ports+=id+" "+std::to_string(port)+"\n";
+  const std::string ports_file=state_root+"/.sproutd/ports";
+  if(ports.empty())unlink(ports_file.c_str());
+  else if(!write_atomic(ports_file,ports))fprintf(stderr,"state: cannot write %s\n",ports_file.c_str());
   const std::string flag_file=state_root+"/.sproutd/copies";
   if(flags.empty())unlink(flag_file.c_str());
   else if(!write_atomic(flag_file,flags))fprintf(stderr,"state: cannot write %s\n",flag_file.c_str());
@@ -3726,6 +3842,9 @@ static std::string describe_apps(){
 //   data-exec ID DEADLINE-MS     start the host agent's data helper as the app's own uid (config `data-helper`),
 //                                reply "ok data-exec" with one end of a socketpair attached (SCM_RIGHTS)
 //   host ID HOSTNAME / unhost HOSTNAME
+//   app-port ID PORT|-           the app's own listen port, beside its hostnames (a port from 1024 up that is not the main listener's, another app's or another
+//                                program's; the same addresses as the main listener): `ok`, or `error WHY`. `-` closes it. Kept in STATE/.sproutd/ports
+//   ports                        `port ID PORT open` / `port ID PORT refused WHY` per app that has or asked for one, then `ok N`
 //   services ID [BINDING=APP,... | -]  the service bindings of ID (callee app ids on this host)
 //   triggers ID                  {"crons":[...],"due":MS or null,"known":BOOL} (B22)
 //   logs ID [LINES]              the log's last lines as a JSON array (B21)
@@ -3921,6 +4040,14 @@ struct AdminConn:Peer {
       reply(out);return;
     }
     if(w[0]=="host" && w.size()==3){App* app=find(w[1]);if(!app)return reply("error unknown app");reply(host_routes.emplace(normalize_route_key(w[2]),app_ids[w[1]]).second?"ok":"error host taken");return;}
+    if(w[0]=="app-port" && w.size()==3){
+      // An app's own listen port: PORT to open it (the one it had is closed once the new one is open), - to close it. A refusal names why (and the other app, for a clash).
+      App* app=find(w[1]);if(!app)return reply("error unknown app");
+      char* e=nullptr;const long port=w[2]=="-"?0:strtol(w[2].c_str(),&e,10);
+      if(w[2]!="-" && (w[2].empty() || *e || port<0))return reply("error usage: app-port ID PORT|-");
+      const std::string why=set_app_port(app,port);reply(why.empty()?"ok":"error "+why);return;
+    }
+    if(w[0]=="ports" && w.size()==1){reply(describe_ports());return;}
     if(w[0]=="unhost" && w.size()==2){reply(host_routes.erase(normalize_route_key(w[1]))?"ok":"error unknown host");return;}
     if(w[0]=="purge" && w.size()==2){
       // Operator-only, like every admin command (the socket is 0600). Removed apps only: the
@@ -4181,9 +4308,9 @@ static void reload_config(){
     }
     {std::string error;if(!stage_version(spec,in_use(app),error)){fprintf(stderr,"reload: %s: %s\n",id.c_str(),error.c_str());continue;}}
     const std::vector<std::string> hosts=n.hosts;
-    const std::string refused=deploy_app(spec,[id,hosts](const std::string& line){
+    const std::string refused=deploy_app(spec,[id,hosts,port=n.port](const std::string& line){
       fprintf(stderr,"reload: %s: %s\n",id.c_str(),line.c_str());
-      if(!line.compare(0,3,"ok "))if(App* a=find_app(id))set_hosts(a,hosts);
+      if(!line.compare(0,3,"ok "))if(App* a=find_app(id)){set_hosts(a,hosts);apply_app_port(id,port);}
     },DEPLOY_WATCHED);
     if(!refused.empty())fprintf(stderr,"reload: %s: %s\n",id.c_str(),refused.c_str());
   }
@@ -4203,6 +4330,19 @@ static void reload_config(){
       const std::string refused=deploy_app(spec,[id](const std::string& line){fprintf(stderr,"reload: %s: capture off: %s\n",id.c_str(),line.c_str());});
       if(!refused.empty())fprintf(stderr,"reload: %s: capture off: %s\n",id.c_str(),refused.c_str());
     }
+  }
+  // Each app's own port, for an app whose `app-port` line changed (or that asked for one and was refused: it is tried again). What an app gave up or moves is released first, then
+  // the asks are claimed in id order, so a port can pass from one app to another in one reload. An app that is only now being deployed claims in its deploy's callback above.
+  // The others are as they were: a port the admin verb gave an app stays until its config line changes, as the other admin changes do.
+  {
+    std::map<std::string,long> asks;
+    for(auto& n:c.apps){const AppEntry* o=applied_config.find(n.spec.id);if(!o || o->port!=n.port || app_port_refused.count(n.spec.id))asks[n.spec.id]=n.port;}
+    for(auto& [id,port]:asks){
+      auto have=app_port_of.find(id);
+      if(have!=app_port_of.end() && have->second!=port)close_app_port(id);
+      if(port==0)app_port_refused.erase(id);
+    }
+    for(auto& [id,port]:asks)if(port>0)apply_app_port(id,port);
   }
   applied_config=c;save_applied_config();state_dirty=true;
   fprintf(stderr,"reload: %zu apps changed\n",changed);
@@ -4227,6 +4367,8 @@ static void start_drain(){
   for(auto& app:apps)app->retire_copies();  // design 048: only the new daemon scales, so a handover never doubles an app's copies
   for(auto* l:listeners)us_listen_socket_close(0,l);
   listeners.clear();listener_hosts.clear();admin_listener.detach();
+  for(auto& [port,sockets]:app_listeners)for(auto* s:sockets)us_listen_socket_close(0,s);
+  app_listeners.clear();port_routes.clear();
   fprintf(stderr,"draining, at most %.0f s\n",drain_after);
 }
 static bool drained(){
@@ -4959,7 +5101,7 @@ int main(int argc,char** argv){
   if(serve && !admin_path.empty()){
     long taken=take_over_listeners(admin_path,port);
     if(taken>0){
-      port=taken;
+      port=taken;took_listeners=true;
       // Plan 002b: the running daemon (this one's parent in the unit's cgroup, or the unit's earlier main process) is draining and this one holds its
       // sockets: say so to systemd at once, so that the old daemon's exit is not the unit's.
       sd_notify("MAINPID="+std::to_string(getpid())+"\n");
@@ -4999,7 +5141,7 @@ int main(int argc,char** argv){
     if(egresslimit::dirty.exchange(false))for(auto& [id,m]:egress_meters)if(m->changed.exchange(false)){auto it=app_ids.find(id);if(it!=app_ids.end())apps[(size_t)it->second]->touch();}
     if(state_dirty){state_dirty=false;save_state();}
   },100,100);
-  uWS::App frontend;
+  uWS::App frontend;frontend_app=&frontend;
   // Every HTTP request, and (B19) every WebSocket upgrade, which reaches the app as a request
   // too: ws_context is the uWS context to upgrade into once the app answers 101.
   // SERVICE_ONLY: the request came in on the service context (S3), a connection the host made for a worker's service call: no host routing, a valid ticket on every request.
@@ -5046,12 +5188,22 @@ int main(int argc,char** argv){
     }
     std::string hostname=host_header.substr(0,host_header[0]=='['?host_header.find(']')+1:host_header.find(':'));
     std::transform(hostname.begin(),hostname.end(),hostname.begin(),[](unsigned char c){return (char)tolower(c);});
-    auto route=service?host_routes.end():find_route(host_routes,hostname,path);long index;std::string rest;  // longest route-key prefix, then the bare host; the app gets the full URL
+    // An app's own port (src/app-ports.h): the connection's local port first, then the hostname. A port that is neither the main listener's nor an app's is a keep-alive connection
+    // that outlived a closed app port: it is answered and closed, never routed by its Host. Nothing is read on a daemon that has opened no app port.
+    long port_index=-1;
+    if(!service && app_ports_seen){
+      const long local=us_socket_local_port(0,(us_socket_t*)res);
+      auto hit=port_routes.find(local);
+      if(hit!=port_routes.end())port_index=hit->second;
+      else if(local>0 && local!=main_listen_port){res->writeStatus("404 Not Found")->end("app not found",true);return;}
+    }
+    auto route=(service || port_index>=0)?host_routes.end():find_route(host_routes,hostname,path);long index;std::string rest;  // longest route-key prefix, then the bare host; the app gets the full URL
     if(service){
       auto named=app_ids.find(call.callee);
       if(named==app_ids.end() || apps[(size_t)named->second]->removed){res->writeStatus("502 Bad Gateway")->end("service callee is not deployed");return;}
       index=named->second;rest=path;
     }
+    else if(port_index>=0){index=port_index;rest=path;}
     else if(route!=host_routes.end()){index=route->second;rest=path;}
     else if(ready_path && path=="/ready" && (req->getMethod()=="get" || req->getMethod()=="head")){
       // Load balancer probes carry an IP or no app's name as Host: this answers there, never for a host an app owns.
@@ -5165,10 +5317,7 @@ int main(int argc,char** argv){
   // check the kernel would split new connections between the two and a leftover serve would keep answering with its old build. The
   // restart handover is the one meant overlap: inherited listeners skip the probe (src/listen-probe.h).
   if(port>0 && inherited_listeners.empty()){
-    std::vector<std::string> addresses{first_address};
-    if(listen_address.empty())addresses.push_back("::1");
-    else if(first_address!="127.0.0.1" && first_address!="0.0.0.0" && first_address!="::")addresses.push_back("127.0.0.1");
-    for(const std::string& address:addresses)if(listenprobe::probe(address,port)==listenprobe::PortState::Taken){
+    for(const std::string& address:listen_addresses(true))if(listenprobe::probe(address,port)==listenprobe::PortState::Taken){
       fprintf(stderr,"frontend: %s:%ld is already in use (another sproutd serve, or another program, holds the port); not starting: stop it, or give this one another port with --listen\n",address.c_str(),port);
       for(pid_t pid:children)kill(pid,SIGTERM);
       _exit(3);
@@ -5177,7 +5326,7 @@ int main(int argc,char** argv){
   frontend.any("/*",[&](auto* res,auto* req){http(res,req,nullptr,false);}).listen(first_address,(int)port,[&](auto* socket){
     if(!socket){fprintf(stderr,"frontend bind failed (%s:%ld)\n",first_address.c_str(),port);shutdown_host(SIGTERM);}
     listeners.push_back((us_listen_socket_t*)socket);listener_hosts.push_back(first_address);
-    int bound=us_socket_local_port(0,(us_socket_t*)socket);
+    int bound=us_socket_local_port(0,(us_socket_t*)socket);main_listen_port=bound;
     if(listen_address.empty()){
       // Same port on ::1 for localhost names; IPv6 may be off, which is not fatal.
       frontend.listen("::1",bound,[](auto* v6){if(!v6)fprintf(stderr,"frontend: no ::1 listener\n");else{listeners.push_back((us_listen_socket_t*)v6);listener_hosts.push_back("::1");}});
@@ -5185,6 +5334,8 @@ int main(int argc,char** argv){
       const bool dual=first_address=="::";  // a dual-stack wildcard may already hold 127.0.0.1: then the second bind fails, which is fine
       frontend.listen("127.0.0.1",bound,[dual](auto* v4){if(v4){listeners.push_back((us_listen_socket_t*)v4);listener_hosts.push_back("127.0.0.1");}else if(!dual){fprintf(stderr,"frontend: no 127.0.0.1 listener\n");shutdown_host(SIGTERM);}});
     }
+    // Each app's own port, in id order, now that the main port is known (a clash with it is refused). One that cannot be had does not stop the daemon.
+    for(auto& [id,app_port]:boot_ports)apply_app_port(id,app_port);
     if(serve && !daemon_abi.empty() && !write_atomic(state_root+"/.sproutd/abi",daemon_abi+"\n"))fprintf(stderr,"abi: cannot record %s in %s/.sproutd/abi\n",daemon_abi.c_str(),state_root.c_str());
     if(serve)sd_notify("READY=1\nMAINPID="+std::to_string(getpid())+"\nSTATUS=serving "+std::to_string(count)+" apps on port "+std::to_string(bound)+(daemon_abi.empty()?"":", abi "+daemon_abi)+"\n");
     printf("{\"port\":%d,\"apps\":%ld,\"backend\":\"native-host-process-abi\",\"sandbox\":%s,\"reapMs\":%.0f%s%s,\"listen\":\"%s\"}\n",bound,count,dynamic_template?(sandbox_open_selected?"\"rlimit\"":cgroup_on?"\"landlock+cgroup\"":"\"landlock\""):"false",reap_after*1000,daemon_abi.empty()?"":(",\"abi\":\""+daemon_abi+"\"").c_str(),isolation_level.empty()?"":(",\"isolation\":\""+isolation_level+"\"").c_str(),listen_address.empty()?"127.0.0.1,::1":listen_address.c_str());fflush(stdout);

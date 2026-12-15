@@ -81,6 +81,24 @@ int main() {
     check(!read("{\"name\": \"a\", \"workers_dev\": \"yes\"}", c, e), "workers_dev must be a boolean");
     check(read("{\"name\": \"My_App-2\"}", c, e) && c.name == "my_app-2", "underscore and digits are kept, lowercased", c.name);
   }
+  // dev.port: a listen port of the app's own. Only the port is read.
+  {
+    AppConfig c;
+    std::string e;
+    check(read("{\"name\": \"a\"}", c, e) && c.dev_port == 0, "no dev: no port", e);
+    check(read("{\"name\": \"a\", \"dev\": {\"port\": 9001}}", c, e) && c.dev_port == 9001, "dev.port is read", e);
+    check(read("{\"name\": \"a\", \"dev\": {\"port\": 9001}}", c, e) && join(c.routes) == "a.localhost", "dev.port leaves the routes alone", join(c.routes));
+    check(read("{\"name\": \"a\", \"dev\": {\"ip\": \"0.0.0.0\", \"inspector_port\": 9229, \"local_protocol\": \"https\"}}", c, e) && c.dev_port == 0, "the rest of dev is accepted and ignored", e);
+    check(read("{\"name\": \"a\", \"dev\": {\"port\": 0}}", c, e) && c.dev_port == 0, "dev.port 0 is no port", e);
+    check(read("{\"name\": \"a\", \"dev\": null}", c, e) && c.dev_port == 0, "a dev that is not an object is ignored as it always was", e);
+    check(read("{\"name\": \"a\", \"dev\": {\"port\": 80}}", c, e) && c.dev_port == 80, "a privileged port is read: the daemon side refuses it, with a message", e);
+    check(!read("{\"name\": \"a\", \"dev\": {\"port\": \"9001\"}}", c, e) && e.find("dev.port") != std::string::npos, "dev.port must be a number", e);
+    check(!read("{\"name\": \"a\", \"dev\": {\"port\": 90.5}}", c, e), "dev.port must be an integer");
+    check(!read("{\"name\": \"a\", \"dev\": {\"port\": 70000}}", c, e), "dev.port above 65535 is refused");
+    check(!read("{\"name\": \"a\", \"dev\": {\"port\": -1}}", c, e), "a negative dev.port is refused");
+    const FieldRow* row = find_field("dev");
+    check(row && row->kind == 'S', "dev is served from the file now", row ? std::string(1, row->kind) : "");
+  }
   // Limits, services, notes.
   {
     AppConfig c;

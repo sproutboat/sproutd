@@ -171,6 +171,9 @@ jobs:
         run: c++ -std=c++17 -Wall -Wextra -Werror -o "$RUNNER_TEMP/assets-serve-test" test/assets-serve-test.cpp && "$RUNNER_TEMP/assets-serve-test"
       - name: Listen port probe
         run: c++ -std=c++17 -Wall -Wextra -Werror -o "$RUNNER_TEMP/listen-probe-test" test/listen-probe-test.cpp && "$RUNNER_TEMP/listen-probe-test"
+      # An app's own listen port: what may be asked for and who keeps a port when two ask (src/app-ports.h).
+      - name: App ports
+        run: c++ -std=c++17 -Wall -Wextra -Werror -o "$RUNNER_TEMP/app-ports-test" test/app-ports-test.cpp && "$RUNNER_TEMP/app-ports-test"
       # What the frontend accepts of a worker's reply (src/reply-rules.h).
       - name: Reply rules
         run: c++ -std=c++17 -Wall -Wextra -Werror -o "$RUNNER_TEMP/reply-rules-test" test/reply-rules-test.cpp && "$RUNNER_TEMP/reply-rules-test"
@@ -201,6 +204,9 @@ jobs:
         run: bun test/app-copies-smoke.ts out/ci/generation/native-host
       - name: sproutd serve smoke
         run: bun test/sproutd-serve-smoke.ts out/ci/generation/native-host
+      # An app's own listen port at the daemon: the config line, the admin verbs, SIGHUP, a refusal, keep-alive connections. Linux, no root.
+      - name: App ports smoke
+        run: bun test/app-ports-smoke.ts out/ci/generation/native-host
       # A queue consumer on a class default export (WorkerEntrypoint) and one on an object, each compiled with the kit and served.
       # The kit links x86-64 modules only, which the arm64 leg cannot serve.
       - name: Queue consumer on a class export

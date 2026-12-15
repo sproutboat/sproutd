@@ -77,11 +77,11 @@ a single file compiled with `c++ -std=c++17 -Wall -Wextra -Werror`; see
   `config-dropin-test.cpp`, `gate-client-test.cpp`, `not-owner-test.cpp`, `shard-test.cpp`,
   `egress-limit-test.cpp`, `log-stamp-test.cpp`, `isolation-test.cpp`,
   `parent-guard-test.cpp`, `app-copies-test.cpp`, `sproutd-wrangler-test.cpp`,
-  `assets-serve-test.cpp`, `listen-probe-test.cpp`
+  `assets-serve-test.cpp`, `app-ports-test.cpp`, `listen-probe-test.cpp`
 - Bun tests and smokes against the built daemon:
   `test/fork-server-test.ts out/ci/generation`, `test/log-cap-smoke.ts ...`,
   `test/spin-smoke.ts ... --mode plain`, `test/init-timer-smoke.ts`,
-  `test/deploy-drain-smoke.ts`, `test/sproutd-serve-smoke.ts out/ci/generation/native-host`,
+  `test/deploy-drain-smoke.ts`, `test/sproutd-serve-smoke.ts out/ci/generation/native-host`, `test/app-ports-smoke.ts out/ci/generation/native-host`,
   `test/split-unit.test.ts`, `test/compile-levers-gate.ts out/ci/generation`
 
 ### Which tests need what
