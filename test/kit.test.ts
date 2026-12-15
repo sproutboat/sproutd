@@ -11,11 +11,12 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PORFFOR_PACKAGES_COMMIT } from "../build/deps";
-import { FORBIDDEN, RUNTIME_WRAP, pack, generationFile, generationFiles, buildPathsIn, normaliseBuildDetail } from "../build/kit";
+import { FORBIDDEN, RUNTIME_WRAP, expectedFileFor, kitName, pack, generationFile, generationFiles, buildPathsIn, normaliseBuildDetail } from "../build/kit";
 import {
   CompileRefusal,
   buildInfo,
   checkKit,
+  kitTarget,
   contentType,
   bundleApp,
   generatedSource,
@@ -905,5 +906,32 @@ describe("an assets directory outside the project", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+// One kit per target: the x86-64 kit keeps the name every release has had, the aarch64 kit is -linux-arm64, and a kit links for its own target.
+describe("the kit's target", () => {
+  test("the kit's name and the expected-digests file follow the architecture", () => {
+    expect(kitName("2026.12.22", "x86_64")).toBe("sproutd-kit-2026.12.22");
+    expect(kitName("2026.12.22-rc.1", "aarch64")).toBe("sproutd-kit-2026.12.22-rc.1-linux-arm64");
+    expect(expectedFileFor("x86_64")).toMatch(/inputs\/expected\.json$/);
+    expect(expectedFileFor("aarch64")).toMatch(/inputs\/expected-aarch64\.json$/);
+  });
+
+  test("a kit without a target is x86-64, and one with a target is that target", () => {
+    const base = { version: "2026.12.22", abi: "a", generationDigests: {}, runtime: "bun>=1.3", hostTargets: ["linux-x64"], files: {} };
+    expect(kitTarget(base, {})).toBe("x86_64-linux-gnu.2.31");
+    expect(kitTarget({ ...base, target: "aarch64-linux-gnu.2.31" }, {})).toBe("aarch64-linux-gnu.2.31");
+  });
+
+  test("SPROUTD_TARGET may repeat the kit's target but not contradict it", () => {
+    const arm = { version: "2026.12.22", abi: "a", generationDigests: {}, runtime: "bun>=1.3", hostTargets: ["linux-x64"], files: {}, target: "aarch64-linux-gnu.2.31" };
+    expect(kitTarget(arm, { SPROUTD_TARGET: "aarch64-linux-gnu.2.31" })).toBe("aarch64-linux-gnu.2.31");
+    expect(kitTarget(arm, { SPROUTD_TARGET: "" })).toBe("aarch64-linux-gnu.2.31");
+    const r = refusal(() => kitTarget(arm, { SPROUTD_TARGET: "x86_64-linux-gnu.2.31" }));
+    expect(r.refusals[0]!.field).toBe("kit");
+    expect(r.refusals[0]!.reason).toContain("this kit is for aarch64-linux-gnu.2.31");
+    const x64 = { ...arm, target: undefined };
+    expect(refusal(() => kitTarget(x64, { SPROUTD_TARGET: "aarch64-linux-gnu.2.31" })).refusals[0]!.reason).toContain("sproutd-kit-VERSION-linux-arm64.tar.gz");
   });
 });

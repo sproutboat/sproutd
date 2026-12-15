@@ -21,7 +21,9 @@ memory.
 
 On Linux x86-64 with glibc (sproutd and the Bun it compiles with are glibc programs: Alpine and
 other musl systems, and NixOS without nix-ld, are not supported), with `curl`, `tar` and `unzip`
-(`unzip` is not needed with `--no-bun`):
+(`unzip` is not needed with `--no-bun`). Linux arm64 is supported from the next release: the same command installs it there, and the files are
+`sproutd-VERSION-linux-arm64.tar.gz` and `sproutd-kit-VERSION-linux-arm64.tar.gz`. To run sproutd in a container instead, see
+[Run with Docker or Podman](#run-with-docker-or-podman).
 
 ```
 curl -fsSL https://sproutboat.com/sproutd/install.sh | sh
@@ -63,8 +65,8 @@ the state stay, and the service restarts onto the new version. `sproutd service 
 folders, linger and whether `/ready` answers, and `sproutd service uninstall` removes the unit and keeps everything else. See
 [docs/operations.md](docs/operations.md), section 7.
 
-To install by hand instead, take `sproutd-VERSION-linux-x64.tar.gz`, the kit
-`sproutd-kit-VERSION.tar.gz` and their `.sha256` files from the
+To install by hand instead, take `sproutd-VERSION-linux-x64.tar.gz` (`-linux-arm64` on arm64), the kit
+`sproutd-kit-VERSION.tar.gz` (`sproutd-kit-VERSION-linux-arm64.tar.gz` on arm64) and their `.sha256` files from the
 [releases page](https://github.com/sproutboat/sproutd/releases), then check and unpack them:
 
 ```
@@ -79,6 +81,24 @@ daemon's directory. A hand install has no Bun of its own, so it compiles with
 `--use-system-bun` (Bun 1.4.5 or later on `PATH`).
 
 [RELEASING.md](RELEASING.md) shows how to verify a release's provenance.
+
+## Run with Docker or Podman
+
+> Available from the next release; until then there is no image to pull.
+
+Each release publishes two images, for `linux/amd64` and `linux/arm64`, on `ghcr.io/sproutboat/sproutd`. They run as a non-root user and
+work on a read-only root file system. `:slim` (about 35 MB unpacked) serves apps that are compiled already. `:latest` also has the compile
+kit and Bun, and compiles a project before it serves it. Compile an app with one and serve it with the other:
+
+```
+docker run --rm -v "$PWD/hello:/src:ro" -v apps:/apps -v sproutd-cache:/cache \
+  ghcr.io/sproutboat/sproutd build /src --out /apps/hello
+docker run -d -p 8787:8787 -v apps:/apps:ro -v sproutd-data:/data ghcr.io/sproutboat/sproutd:slim
+curl -H 'Host: hello.localhost:8787' http://127.0.0.1:8787/
+```
+
+Podman takes the same commands. [docs/container.md](docs/container.md) has the folders, the permissions, stopping and health checks, the
+memory a compile needs, how the first compile gets Zig, and a Dockerfile that builds an app image.
 
 ## Quickstart
 
@@ -221,8 +241,8 @@ The full table is in [COMPATIBILITY.md](COMPATIBILITY.md).
 
 ### Limits
 
-- **Linux x86-64 only.** The released daemon is x86-64; aarch64 is built in CI but not
-  released yet.
+- **Linux only, x86-64 and arm64.** Releases up to 2026.12.14 are x86-64 only; the arm64 build is published
+  from the next release. There is no macOS or Windows daemon: compile there, serve on Linux.
 - **About 1 MiB of static data per app.** Data compiled into a module (strings, large
   tables, inlined assets) has a 1 MiB region, and the shared runtime uses part of it, so an
   app has 526,128 bytes. An app over it is refused at compile with
@@ -258,7 +278,8 @@ app and cold start. The method, every row and where sproutd loses are on the
 
 ## Building from source
 
-The daemon runs only on Linux x86-64. The build cross-compiles on macOS or Linux:
+The daemon runs only on Linux (x86-64 and arm64). The build cross-compiles on macOS or Linux
+(`SPROUTD_TARGET=aarch64-linux-gnu.2.31` builds the arm64 daemon):
 
 ```
 bun build/build.ts out/gen

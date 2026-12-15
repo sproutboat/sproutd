@@ -425,7 +425,7 @@ curl -fsSL https://sproutboat.com/sproutd/install.sh | sh
 sproutd service install
 ```
 
-The installer is the usual one and has no service mode; the service is a command of the `sproutd` it installs. It needs a Linux x86-64 server with glibc and systemd as PID 1, run as a normal user (not root) in a login that has a systemd user manager. An ssh login has one; `su` and `sudo -u` do not start one. On a machine with no systemd, or as root, it stops before anything is created and says why. It must be the `sproutd` the installer put in `PREFIX/bin`: one unpacked by hand is refused, because its path does not go through `current` and an upgrade could not move it.
+The installer is the usual one and has no service mode; the service is a command of the `sproutd` it installs. It needs a Linux server (x86-64, or arm64 from the release that adds it) with glibc and systemd as PID 1, run as a normal user (not root) in a login that has a systemd user manager. An ssh login has one; `su` and `sudo -u` do not start one. On a machine with no systemd, or as root, it stops before anything is created and says why. It must be the `sproutd` the installer put in `PREFIX/bin`: one unpacked by hand is refused, because its path does not go through `current` and an upgrade could not move it.
 
 ```
 sproutd service install [--listen [HOST:]PORT]

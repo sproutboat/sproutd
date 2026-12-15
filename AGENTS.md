@@ -37,6 +37,7 @@ Three processes matter:
 | `docs/` | `operations.md` (config, limits, generations), `bindings.md`, `websockets.md` |
 | `inputs/`, `vendor/` | Pinned inputs and the vendored toolchain, with origins in `inputs/PROVENANCE.md`. `inputs/shared-prelude.js` is generated, about 25,000 lines: skim it, do not review it line by line |
 | `deploy/systemd/` | Unit files for the daemon |
+| `docker/` | The container images: `slim.Dockerfile` (serve only), `full.Dockerfile` (with the compiler) and `build.sh`; docs in `docs/container.md` |
 
 Read `README.md` (design and limits) and `docs/operations.md` first.
 
@@ -44,7 +45,7 @@ Read `README.md` (design and limits) and `docs/operations.md` first.
 
 You need Bun 1.4.5 (the version CI pins), `bash` (the lint step runs `bash -n` on the
 build scripts), a C++17 compiler, and network access to fetch the pinned
-archives. The daemon runs only on Linux x86-64, but the build cross-compiles on macOS.
+archives. The daemon runs only on Linux (x86-64 and arm64), but the build cross-compiles on macOS.
 
 The build downloads the patched Porffor tarball from the public `sproutboat/packages` repo at the commit pinned in `build/deps.ts`, and checks it against the SHA-256 in `vendor/toolchain/vendor/porffor-patched.json`, so a fresh checkout needs no extra clone. If you already have a `packages` checkout and want to build offline, point `PACKAGES` at it (default `../sproutboat-packages`) and the build uses its copy instead:
 

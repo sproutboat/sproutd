@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install sproutd, the open-source Workers-compatible runtime (Linux x86-64).
+# Install sproutd, the open-source Workers-compatible runtime (Linux x86-64 and arm64).
 #   curl -fsSL https://sproutboat.com/sproutd/install.sh | sh
 #   curl -fsSL https://sproutboat.com/sproutd/install.sh | sh -s -- --prefix DIR
 #   curl -fsSL https://sproutboat.com/sproutd/install.sh | sh -s -- --version 2026.12.10    (pin a release instead of the latest)
@@ -14,7 +14,9 @@
 #   PREFIX/share/sproutd/<version>/{daemon,kit,bun}   PREFIX/share/sproutd/current -> <version>
 #   PREFIX/bin/sproutd -> current/daemon/bin/sproutd, the front command: it compiles a project with the kit when its
 #   source changed, with current/bun/bun (sproutd's own Bun, never put on PATH), and runs the daemon,
-#   current/daemon/sproutd. The binaries need glibc Linux x86-64 (not Alpine/musl, not NixOS without nix-ld).
+#   current/daemon/sproutd. The binaries need glibc Linux, x86-64 or arm64 (not Alpine/musl, not NixOS without nix-ld).
+#   On arm64 it takes the release's arm64 files (sproutd-VERSION-linux-arm64.tar.gz and sproutd-kit-VERSION-linux-arm64.tar.gz) and Bun's
+#   aarch64 build; a release that has no arm64 files is refused with a message that says so.
 # Needs curl, tar and unzip (not unzip with --no-bun). No sudo, no telemetry. Nothing is written outside PREFIX and a
 # temp directory. To run sproutd as a service on a server afterwards: sproutd service install (a systemd user unit; no sudo).
 #
@@ -24,18 +26,18 @@
 #   SPROUTD_DOWNLOAD_BASE=<url>           directory that holds the release files, for a mirror (default: the GitHub release
 #                                         download URL of the version). A mirror is not asked what is latest: it needs a version.
 #   SPROUTD_NO_BUN=1                      same as --no-bun: no Bun, so no compiling; apps compiled already still serve
-#   SPROUTD_BUN_DOWNLOAD_BASE=<url>       directory that holds bun-linux-x64.zip, for a mirror (default: Bun's GitHub release)
+#   SPROUTD_BUN_DOWNLOAD_BASE=<url>       directory that holds bun-linux-x64.zip (bun-linux-aarch64.zip on arm64), for a mirror (default: Bun's GitHub release)
 #   SPROUTD_ALLOW_HTTP=1                  TEST HATCH: with SPROUTD_DOWNLOAD_BASE / SPROUTD_BUN_DOWNLOAD_BASE, allow plain http
 #   SPROUTD_GITHUB_WEB=<url>, SPROUTD_GITHUB_API=<url>   TEST HATCHES: stand-ins for https://github.com and https://api.github.com
 #                                         (plain http only with SPROUTD_ALLOW_HTTP=1)
 set -eu
 
 REPO=sproutboat/sproutd
-# The Bun the compile kit runs on: oven-sh/bun bun-v1.4.5, asset bun-linux-x64.zip, its SHA-256 as the release's
-# SHASUMS256.txt gives it.
+# The Bun the compile kit runs on: oven-sh/bun bun-v1.4.5, assets bun-linux-x64.zip and bun-linux-aarch64.zip, their SHA-256 as the
+# release's SHASUMS256.txt gives them.
 BUN_VERSION=1.4.5
-BUN_ZIP=bun-linux-x64.zip
-BUN_SHA256=94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb
+BUN_SHA256_X64=94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb
+BUN_SHA256_ARM64=18656a3bf0ea5641f5796ae4213b75255579a70a0fded2f337933785568cdf84
 
 die() { printf 'sproutd install: %s\n' "$*" >&2; exit 1; }
 # A version is the UTC date it shipped, plus .N (N = 1, 2, ...) for a later release on the same day, plus -rc.K (K = 1, 2, ...) for
@@ -128,8 +130,13 @@ main() {
   done
   case $prefix in /*) ;; *) die "pass an absolute --prefix DIR (HOME is not set, or the path is relative)" ;; esac
 
-  [ "$(uname -s)" = Linux ] || die "sproutd runs on Linux x86-64 only, and this is $(uname -s) $(uname -m)."
-  case $(uname -m) in x86_64|amd64) ;; *) die "sproutd runs on Linux x86-64 only, and this is Linux $(uname -m): sproutd has no ARM release yet." ;; esac
+  [ "$(uname -s)" = Linux ] || die "sproutd runs on Linux x86-64 and arm64 only, and this is $(uname -s) $(uname -m)."
+  # The architecture decides the release files, Bun's build, and the glibc loader to look for.
+  case $(uname -m) in
+    x86_64|amd64) arch=x64; archname=x86-64; bun_zip=bun-linux-x64.zip; bun_dir=bun-linux-x64; bun_sha=$BUN_SHA256_X64; loader=/lib64/ld-linux-x86-64.so.2 ;;
+    aarch64|arm64) arch=arm64; archname=arm64; bun_zip=bun-linux-aarch64.zip; bun_dir=bun-linux-aarch64; bun_sha=$BUN_SHA256_ARM64; loader=/lib/ld-linux-aarch64.so.1 ;;
+    *) die "sproutd runs on Linux x86-64 and arm64 only, and this is Linux $(uname -m)." ;;
+  esac
   for t in curl tar tr sed; do command -v "$t" >/dev/null 2>&1 || die "$t is required"; done
   # unzip unpacks the Bun the compiler runs on (busybox's, when that is what the system has). Checked before anything is
   # downloaded or created; a serve-only install (--no-bun) does not need it.
@@ -179,8 +186,8 @@ main() {
 
   # The daemon and Bun are glibc programs: they start through the glibc loader, which musl systems (Alpine) and NixOS
   # without nix-ld do not have.
-  if [ ! -e /lib64/ld-linux-x86-64.so.2 ] || { command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl; }; then
-    die "sproutd needs glibc Linux x86-64, and this system has no glibc loader (/lib64/ld-linux-x86-64.so.2): Alpine and other musl systems, and NixOS without nix-ld, are not supported."
+  if [ ! -e "$loader" ] || { command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl; }; then
+    die "sproutd needs glibc Linux $archname, and this system has no glibc loader ($loader): Alpine and other musl systems, and NixOS without nix-ld, are not supported."
   fi
 
   share=$prefix/share/sproutd; dest=$share/$ver; bin=$prefix/bin
@@ -196,14 +203,22 @@ main() {
     trap 'rm -rf "$tmp" ${stage:+"$stage"}' EXIT
     trap 'exit 1' INT TERM HUP
 
-    tgz=sproutd-$ver-linux-x64.tar.gz; kit=sproutd-kit-$ver.tar.gz; sums=sproutd-$ver-checksums.json
+    # x86-64 keeps the names every release has used; the arm64 files carry -linux-arm64 in both names.
+    if [ "$arch" = arm64 ]; then tgz=sproutd-$ver-linux-arm64.tar.gz; kit=sproutd-kit-$ver-linux-arm64.tar.gz
+    else tgz=sproutd-$ver-linux-x64.tar.gz; kit=sproutd-kit-$ver.tar.gz; fi
+    sums=sproutd-$ver-checksums.json
     say "Downloading sproutd $ver ..."
     for f in "$tgz" "$tgz.sha256" "$kit" "$kit.sha256" "$sums"; do
-      curl -fsSL --proto "$proto" --proto-redir '=https' -o "$tmp/$f" "$base/$f" || die "could not download $base/$f"
+      # The status is read, so that a release with no arm64 files (the ones before arm64 was released) says so and not just "could not download".
+      code=$(curl -sSL --proto "$proto" --proto-redir '=https' -o "$tmp/$f" -w '%{http_code}' "$base/$f" 2>/dev/null) || code=000
+      if [ "$code" != 200 ]; then
+        [ "$f" = "$tgz" ] && [ "$arch" = arm64 ] && [ "$code" = 404 ] && die "sproutd $ver has no Linux arm64 build (there is no $tgz in it): sproutd ran on Linux x86-64 only before arm64 was released. Install a release that has arm64 files, or use an x86-64 machine."
+        die "could not download $base/$f"
+      fi
     done
     if [ "$with_bun" = 1 ]; then
       say "Downloading Bun $BUN_VERSION (the compiler runs on it; it stays inside sproutd's folder) ..."
-      curl -fsSL --proto "$bun_proto" --proto-redir '=https' -o "$tmp/$BUN_ZIP" "$bun_base/$BUN_ZIP" || die "could not download $bun_base/$BUN_ZIP"
+      curl -fsSL --proto "$bun_proto" --proto-redir '=https' -o "$tmp/$bun_zip" "$bun_base/$bun_zip" || die "could not download $bun_base/$bun_zip"
     fi
 
     # Each tarball must match its .sha256 file (hash and file name) and the checksums file. Nothing is installed before this passes.
@@ -215,7 +230,7 @@ main() {
       [ "$pinned" = "$got" ] || die "checksum mismatch for $f (checksums file). Nothing was installed."
     done
     if [ "$with_bun" = 1 ]; then
-      [ "$(sha "$tmp/$BUN_ZIP")" = "$BUN_SHA256" ] || die "checksum mismatch for $BUN_ZIP (Bun $BUN_VERSION). Nothing was installed."
+      [ "$(sha "$tmp/$bun_zip")" = "$bun_sha" ] || die "checksum mismatch for $bun_zip (Bun $BUN_VERSION). Nothing was installed."
       say "Checked the downloads against the release checksums and Bun's pinned checksum."
     else
       say "Checked both downloads against the release checksums."
@@ -229,11 +244,11 @@ main() {
     [ -x "$stage/daemon/sproutd" ] && [ -x "$stage/daemon/bin/sproutd" ] && [ -f "$stage/kit/compile" ] || die "the release files do not have the expected layout"
     if [ "$with_bun" = 1 ]; then
       mkdir "$tmp/bunzip" "$stage/bun"
-      unzip_to "$tmp/$BUN_ZIP" "$tmp/bunzip" || die "could not unpack $BUN_ZIP"
-      [ -f "$tmp/bunzip/bun-linux-x64/bun" ] || die "$BUN_ZIP does not have the expected layout"
-      mv "$tmp/bunzip/bun-linux-x64/bun" "$stage/bun/bun"; chmod 755 "$stage/bun/bun"
+      unzip_to "$tmp/$bun_zip" "$tmp/bunzip" || die "could not unpack $bun_zip"
+      [ -f "$tmp/bunzip/$bun_dir/bun" ] || die "$bun_zip does not have the expected layout"
+      mv "$tmp/bunzip/$bun_dir/bun" "$stage/bun/bun"; chmod 755 "$stage/bun/bun"
       got=$("$stage/bun/bun" --version 2>/dev/null) || got=
-      [ "$got" = "$BUN_VERSION" ] || die "the downloaded Bun does not run here (expected $BUN_VERSION, got '${got:-nothing}'): sproutd needs glibc Linux x86-64"
+      [ "$got" = "$BUN_VERSION" ] || die "the downloaded Bun does not run here (expected $BUN_VERSION, got '${got:-nothing}'): sproutd needs glibc Linux $archname"
     fi
     rm -rf "$dest"; mv "$stage" "$dest"; stage=
     ln -sfn "$dest" "$share/current"
