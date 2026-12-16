@@ -8,6 +8,7 @@
 // OUT.so linked. Exit 0 with OUT.so, or 1 with the reason: compile_failed, compile_timeout (the compiler hit SPROUTD_COMPAT_TIMEOUT_S, default 30 s per job), or abi_rejected
 // and the parts of the runtime the app would have changed.
 // --work DIR: where the scratch tree goes (default out/ in this checkout); nothing is written elsewhere but OUT.so and the admission cache ($SPROUTD_CACHE).
+// A warm admission cache hit (including a thinned tree from a slim scan) is enough to pack and link without compiling again.
 // The Porffor compiler runs on the Bun that SPROUTD_BUN names, else the one on PATH.
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { cpus, homedir } from "node:os";

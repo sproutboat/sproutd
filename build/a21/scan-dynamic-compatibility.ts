@@ -6,10 +6,12 @@
 //
 // A spec has either a handler `body` (inserted into the template app) or `generated`, the path (relative to the spec file) of a real
 // project's standalone-build source. --jobs: programs compiled at once (default 4; each compile is itself multi-threaded). --slim: keep
-// only what packing needs. Results are cached per generation and program source in $SPROUTD_CACHE/admission/KEY/; --no-cache compiles
-// everything again. --fail-fast: stop at the first program that is not admitted (unless its id is in --allow-rejected), skip the rest
-// and exit 3. --stop-file: once PATH exists, skip the remaining programs and exit 3. --work: where the scan's tree goes (default out/).
-// The compiler runs on the Bun that SPROUTD_BUN names, else the one on PATH. Prints one JSON line per program and a last line {output, summary}.
+// only what packing needs. Results are cached per generation, program source and compile flags in $SPROUTD_CACHE/admission/KEY/;
+// every entry is manifest-checked, so corrupt, tampered or foreign-generation entries are misses, and the directory can be copied
+// to seed other workers safely. --no-cache compiles everything again. --fail-fast: stop at the first program that is not admitted
+// (unless its id is in --allow-rejected), skip the rest and exit 3. --stop-file: once PATH exists, skip the remaining programs and
+// exit 3. --work: where the scan's tree goes (default out/). The compiler runs on the Bun that SPROUTD_BUN names, else the one on
+// PATH. Prints one JSON line per program and a last line {output, summary}.
 import { cpus, homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { mkdirSync, readFileSync } from "node:fs";

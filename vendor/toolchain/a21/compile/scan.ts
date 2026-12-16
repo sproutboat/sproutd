@@ -3,6 +3,7 @@ import {
   copyFileSync,
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -10,18 +11,20 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   utimesSync,
   writeFileSync,
   writeSync,
 } from "node:fs";
 import { availableParallelism } from "node:os";
-import { basename, join, relative, sep } from "node:path";
+import { basename, dirname, join, relative, sep } from "node:path";
 import { createHash } from "node:crypto";
-import { gzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { at, sha256Hex } from "./c-text";
 import {
   IDENTITY_KEYS,
   commonIdentity,
+  commonUnitNames,
   deepEqual,
   readJson,
   type CommonIdentity,
@@ -151,6 +154,318 @@ export function admissionKey(frozen: string): string {
     key.update(Buffer.from("\0"));
   }
   return key.digest("hex");
+}
+
+/** Compile flags other than the generation and the program source that can change the result. */
+export interface CompileCacheFlags {
+  allowIntrinsics: boolean;
+  bunVersion: string;
+}
+
+export interface AdmissionCacheLocation {
+  cacheRoot: string;
+  frozen: string;
+  generationKey: string;
+  cacheKey: string;
+  dir: string;
+}
+
+export interface AdmissionCacheQuery {
+  location: AdmissionCacheLocation;
+  sourceSha256: string;
+  flags: CompileCacheFlags;
+}
+
+export interface AdmissionCacheWrite extends AdmissionCacheQuery {
+  row: ScanRow;
+  app?: string;
+  appIsThinned?: boolean;
+}
+
+export interface AdmissionCacheHit {
+  row: ScanRow;
+  entryDir: string;
+  appDir: string;
+  materialize: (target: string, full: boolean) => void;
+}
+
+const CACHE_FORMAT = 1;
+const CACHE_OMITTED_ROW_KEYS = ["id", "family", "command", "cached"];
+
+interface CacheManifest {
+  format: number;
+  key: string;
+  generationKey: string;
+  sourceSha256: string;
+  allowIntrinsics: boolean;
+  bunVersion: string;
+  rowSha256: string;
+  appSha256?: string;
+  appFiles?: number;
+  appBytes?: number;
+}
+
+/** The compiler flags for one program; the key records both values so a different flag set cannot hit. */
+export function compileCacheFlags(allowIntrinsics: boolean, bunVersion: string = Bun.version): CompileCacheFlags {
+  return { allowIntrinsics, bunVersion };
+}
+
+/** Where a generation's admission cache lives: keyed by the first 16 hex of `admissionKey(frozen)`. */
+export function admissionCacheLocation(cacheRoot: string, frozen: string): AdmissionCacheLocation {
+  const generationKey = admissionKey(frozen);
+  const cacheKey = generationKey.slice(0, 16);
+  return { cacheRoot, frozen, generationKey, cacheKey, dir: join(cacheRoot, "admission", cacheKey) };
+}
+
+/** The full content-addressed key of one program compile: generation/compiler identity, source hash and flags. */
+export function compileCacheEntryKey(generationKey: string, sourceSha256: string, flags: CompileCacheFlags): string {
+  return sha256Hex(
+    JSON.stringify({
+      format: CACHE_FORMAT,
+      generationKey,
+      sourceSha256,
+      allowIntrinsics: flags.allowIntrinsics,
+      bunVersion: flags.bunVersion,
+    }),
+  );
+}
+
+function flagSuffix(flags: CompileCacheFlags): string {
+  return sha256Hex(`${flags.allowIntrinsics}\u0000${flags.bunVersion}`).slice(0, 8);
+}
+
+function treeDigest(root: string): { sha256: string; files: number; bytes: number } | undefined {
+  if (!existsSync(root)) return undefined;
+  const hash = createHash("sha256");
+  let files = 0;
+  let bytes = 0;
+  let supported = true;
+  const walk = (dir: string, prefix: string): void => {
+    const entries = readdirSync(dir, { withFileTypes: true }).sort((left, right) =>
+      left.name < right.name ? -1 : left.name > right.name ? 1 : 0,
+    );
+    for (const entry of entries) {
+      if (!supported) return;
+      const full = join(dir, entry.name);
+      const rel = prefix === "" ? entry.name : `${prefix}/${entry.name}`;
+      const info = lstatSync(full);
+      if (info.isDirectory()) {
+        hash.update(`D\u0000${rel}\u0000`);
+        walk(full, rel);
+      } else if (info.isFile()) {
+        const data = readFileSync(full);
+        hash.update(`F\u0000${rel}\u0000${data.length}\u0000`);
+        hash.update(data);
+        files++;
+        bytes += data.length;
+      } else supported = false;
+    }
+  };
+  try {
+    walk(root, "");
+  } catch {
+    return undefined;
+  }
+  return supported ? { sha256: hash.digest("hex"), files, bytes } : undefined;
+}
+
+function materializeApp(entryDir: string, target: string, frozen: string, full: boolean): void {
+  rmSync(target, { recursive: true, force: true });
+  cpSync(join(entryDir, "app"), target, { recursive: true, verbatimSymlinks: true });
+  if (!full) return;
+  for (const [compressed, plain] of [
+    ["c/porf__main.c.gz", "c/porf__main.c"],
+    ["metadata.json.bin.gz", "metadata.json.bin"],
+  ] as const) {
+    const source = join(target, compressed);
+    if (existsSync(source)) {
+      mkdirSync(dirname(join(target, plain)), { recursive: true });
+      writeFileSync(join(target, plain), gunzipSync(readFileSync(source)));
+      rmSync(source, { force: true });
+    }
+  }
+  const frozenApp = join(frozen, "app-0");
+  for (const file of ["shared-prelude.js", "anchor-ns.js"]) copyFileSync(join(frozenApp, file), join(target, file));
+  for (const unit of commonUnitNames(join(frozenApp, "c"))) {
+    const dest = join(target, "c", unit);
+    if (!existsSync(dest)) copyFileSync(join(frozenApp, "c", unit), dest);
+  }
+}
+
+function readCacheEntry(
+  dir: string,
+  location: AdmissionCacheLocation,
+  sourceSha256: string,
+  flags: CompileCacheFlags,
+  programKey: string,
+): { row: ScanRow; app: boolean } | undefined {
+  try {
+    const manifest = readJson<CacheManifest>(join(dir, "entry.json"));
+    if (
+      manifest.format !== CACHE_FORMAT ||
+      manifest.key !== programKey ||
+      manifest.generationKey !== location.generationKey ||
+      manifest.sourceSha256 !== sourceSha256 ||
+      manifest.allowIntrinsics !== flags.allowIntrinsics ||
+      manifest.bunVersion !== flags.bunVersion
+    )
+      return undefined;
+    const rowText = readFileSync(join(dir, "row.json"), "utf8");
+    if (sha256Hex(rowText) !== manifest.rowSha256) return undefined;
+    const row: ScanRow = JSON.parse(rowText);
+    if (
+      row.sourceSha256 !== sourceSha256 ||
+      (row.status !== "admitted" && row.status !== "abi_rejected" && row.status !== "compile_failed")
+    )
+      return undefined;
+    const appDir = join(dir, "app");
+    if (row.status === "admitted") {
+      if (manifest.appSha256 === undefined || !existsSync(join(appDir, "metadata.json"))) return undefined;
+      const digest = treeDigest(appDir);
+      if (
+        digest === undefined ||
+        digest.sha256 !== manifest.appSha256 ||
+        digest.files !== manifest.appFiles ||
+        digest.bytes !== manifest.appBytes
+      )
+        return undefined;
+      return { row, app: true };
+    }
+    if (manifest.appSha256 !== undefined || existsSync(appDir)) return undefined;
+    return { row, app: false };
+  } catch {
+    return undefined;
+  }
+}
+
+/** A validated cache entry for a program, or undefined on a miss, tamper, or different generation/flags. */
+export function readAdmissionCache(query: AdmissionCacheQuery): AdmissionCacheHit | undefined {
+  const { location, sourceSha256, flags } = query;
+  const programKey = compileCacheEntryKey(location.generationKey, sourceSha256, flags);
+  for (const dir of [join(location.dir, sourceSha256), join(location.dir, `${sourceSha256}.${flagSuffix(flags)}`)]) {
+    const entry = readCacheEntry(dir, location, sourceSha256, flags, programKey);
+    if (entry !== undefined)
+      return {
+        row: entry.row,
+        entryDir: dir,
+        appDir: join(dir, "app"),
+        materialize: (target, full) => materializeApp(dir, target, location.frozen, full),
+      };
+  }
+  return undefined;
+}
+
+function otherFlagsEntry(
+  dir: string,
+  location: AdmissionCacheLocation,
+  sourceSha256: string,
+  programKey: string,
+): boolean {
+  try {
+    const manifest = readJson<CacheManifest>(join(dir, "entry.json"));
+    return (
+      manifest.format === CACHE_FORMAT &&
+      manifest.generationKey === location.generationKey &&
+      manifest.sourceSha256 === sourceSha256 &&
+      manifest.key !== programKey &&
+      manifest.key.length === 64
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function withCacheLock(lock: string, body: () => void): Promise<void> {
+  const deadline = Date.now() + 2 * 60_000;
+  for (;;) {
+    try {
+      mkdirSync(lock);
+      break;
+    } catch (error) {
+      if (!String(error).includes("EEXIST")) throw error;
+      try {
+        const info = statSync(lock);
+        if (Date.now() - info.mtimeMs > 10 * 60_000) rmSync(lock, { recursive: true, force: true });
+      } catch {
+        // Another writer released the lock between mkdir and stat.
+      }
+      if (Date.now() > deadline) throw new Error(`timed out waiting for compile cache lock ${lock}`);
+      await Bun.sleep(20 + Math.floor(Math.random() * 25));
+    }
+  }
+  try {
+    body();
+  } finally {
+    rmSync(lock, { recursive: true, force: true });
+  }
+}
+
+/** Store a program's row (and, for an admitted program, its thinned app tree) atomically under the cache lock. */
+export async function writeAdmissionCache(write: AdmissionCacheWrite): Promise<void> {
+  const { location, sourceSha256, flags, row, app } = write;
+  if (row.sourceSha256 !== undefined && row.sourceSha256 !== sourceSha256)
+    throw new Error("cache row source does not match its key");
+  if (row.status === "admitted" && app === undefined) throw new Error("admitted cache entry needs an app tree");
+  if (row.status !== "admitted" && app !== undefined) throw new Error("only admitted cache entries carry an app tree");
+  mkdirSync(location.dir, { recursive: true });
+  const lock = join(location.dir, `.${sourceSha256}.lock`);
+  const programKey = compileCacheEntryKey(location.generationKey, sourceSha256, flags);
+  await withCacheLock(lock, () => {
+    if (readAdmissionCache(write) !== undefined) return;
+    const primary = join(location.dir, sourceSha256);
+    const alternate = join(location.dir, `${sourceSha256}.${flagSuffix(flags)}`);
+    const target =
+      existsSync(primary) && otherFlagsEntry(primary, location, sourceSha256, programKey) ? alternate : primary;
+    const token = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}`;
+    const temporary = join(location.dir, `.tmp-${sourceSha256}-${token}`);
+    try {
+      mkdirSync(temporary, { recursive: true });
+      if (app !== undefined) {
+        cpSync(app, join(temporary, "app"), { recursive: true, verbatimSymlinks: true });
+        if (write.appIsThinned !== true) thin(join(temporary, "app"));
+      }
+      const rowText = pythonJson(jsonWithout(row, CACHE_OMITTED_ROW_KEYS));
+      writeFileSync(join(temporary, "row.json"), rowText);
+      const appDigest = app === undefined ? undefined : treeDigest(join(temporary, "app"));
+      if (app !== undefined && appDigest === undefined) return;
+      const manifest: CacheManifest = {
+        format: CACHE_FORMAT,
+        key: programKey,
+        generationKey: location.generationKey,
+        sourceSha256,
+        allowIntrinsics: flags.allowIntrinsics,
+        bunVersion: flags.bunVersion,
+        rowSha256: sha256Hex(rowText),
+      };
+      if (appDigest !== undefined) {
+        manifest.appSha256 = appDigest.sha256;
+        manifest.appFiles = appDigest.files;
+        manifest.appBytes = appDigest.bytes;
+      }
+      writeFileSync(join(temporary, "entry.json"), `${JSON.stringify(manifest, null, 2)}\n`);
+      let displaced: string | undefined;
+      if (existsSync(target)) {
+        displaced = join(location.dir, `.trash-${basename(target)}-${token}`);
+        renameSync(target, displaced);
+      }
+      try {
+        renameSync(temporary, target);
+      } catch (error) {
+        if (displaced !== undefined && !existsSync(target)) {
+          try {
+            renameSync(displaced, target);
+            displaced = undefined;
+          } catch {
+            // Keep the displaced entry for inspection; the caller sees the original rename error.
+          }
+        }
+        throw error;
+      }
+      if (displaced !== undefined) rmSync(displaced, { recursive: true, force: true });
+    } finally {
+      rmSync(temporary, { recursive: true, force: true });
+    }
+  });
 }
 
 function pythonRepr(items: readonly string[]): string {
@@ -392,8 +707,8 @@ export async function scanPrograms(options: ScanOptions): Promise<{ rows: ScanRo
   const expectedCount = expected.fnBase[expected.appUnit] ?? 0;
   const frozenC = join(frozen, "app-0/c");
   const baseline: CommonIdentity = commonIdentity(join(frozen, "app-0"), expected, frozenC);
-  const key = admissionKey(frozen);
-  const cache = join(options.cacheRoot, "admission", key.slice(0, 16));
+  const location = admissionCacheLocation(options.cacheRoot, frozen);
+  const cache = location.dir;
   if (options.useCache) {
     mkdirSync(cache, { recursive: true });
     utimesSync(cache, new Date(), new Date());
@@ -419,19 +734,21 @@ export async function scanPrograms(options: ScanOptions): Promise<{ rows: ScanRo
   const bun = Bun.which(options.bun, { PATH: options.environment.PATH ?? "" }) ?? options.bun;
   let stopped = false;
 
-  const store = (row: ScanRow, app: string | undefined): void => {
+  const store = async (
+    row: ScanRow,
+    app: string | undefined,
+    appIsThinned: boolean,
+    flags: CompileCacheFlags,
+  ): Promise<void> => {
     if (!options.useCache || row.sourceSha256 === undefined) return;
-    const hit = join(cache, row.sourceSha256);
-    const temporary = join(cache, `.${row.sourceSha256}.${process.pid}.${Math.random().toString(36).slice(2)}`);
-    if (existsSync(join(hit, "row.json")) || (row.status === "admitted" && app === undefined)) return;
-    mkdirSync(temporary, { recursive: true });
-    if (app !== undefined) cpSync(app, join(temporary, "app"), { recursive: true, verbatimSymlinks: true });
-    writeFileSync(join(temporary, "row.json"), pythonJson(jsonWithout(row, ["id", "family", "command"])));
-    try {
-      renameSync(temporary, hit);
-    } catch {
-      rmSync(temporary, { recursive: true, force: true });
-    }
+    await writeAdmissionCache({
+      location,
+      sourceSha256: row.sourceSha256,
+      flags,
+      row,
+      app,
+      appIsThinned,
+    });
   };
 
   const scan = async (spec: ScanSpec, keep: boolean): Promise<ScanRow> => {
@@ -451,23 +768,20 @@ export async function scanPrograms(options: ScanOptions): Promise<{ rows: ScanRo
       join(app, "c"),
       "--sb-entry-file=/sproutd/app.js",
     ];
-    if (spec.generated === undefined || spec.firstParty === true) command.push("--sb-allow-intrinsics");
+    const allowIntrinsics = spec.generated === undefined || spec.firstParty === true;
+    if (allowIntrinsics) command.push("--sb-allow-intrinsics");
+    const flags = compileCacheFlags(allowIntrinsics);
+    const sourceSha256 = sha256Hex(readFileSync(join(app, "worker.js")));
     const row: ScanRow = {
       id: spec.id,
       family: spec.family,
-      sourceSha256: sha256Hex(readFileSync(join(app, "worker.js"))),
+      sourceSha256,
       command,
     };
-    const hit = join(cache, row.sourceSha256 ?? "");
-    const cachedRow =
-      options.useCache && !keep && existsSync(join(hit, "row.json"))
-        ? readJson<ScanRow>(join(hit, "row.json"))
-        : undefined;
-    if (cachedRow && (cachedRow.status !== "admitted" || slim)) {
-      if (cachedRow.status === "admitted") {
-        rmSync(app, { recursive: true, force: true });
-        cpSync(join(hit, "app"), app, { recursive: true, verbatimSymlinks: true });
-      }
+    const hit = options.useCache ? readAdmissionCache({ location, sourceSha256, flags }) : undefined;
+    if (hit !== undefined) {
+      const cachedRow = hit.row;
+      if (cachedRow.status === "admitted") hit.materialize(app, keep || !slim);
       for (const [name, value] of Object.entries(cachedRow)) if (!(name in row)) Object.assign(row, { [name]: value });
       row.cached = true;
       return row;
@@ -496,7 +810,7 @@ export async function scanPrograms(options: ScanOptions): Promise<{ rows: ScanRo
         status: "compile_failed",
         error: `Command ${pythonRepr(command)} returned non-zero exit status ${outcome.exitCode}.`,
       });
-      store(row, undefined);
+      await store(row, undefined, false, flags);
       return row;
     }
     const actual = commonIdentity(app, readJson<DynamicMeta>(join(app, "metadata.json")), frozenC);
@@ -523,7 +837,7 @@ export async function scanPrograms(options: ScanOptions): Promise<{ rows: ScanRo
     }
     const keptThin = slim && !keep && row.status === "admitted";
     if (keptThin) thin(app);
-    store(row, keptThin ? app : undefined);
+    await store(row, row.status === "admitted" ? app : undefined, keptThin, flags);
     return row;
   };
 
