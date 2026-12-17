@@ -150,6 +150,7 @@ jobs:
         with:
           path: .sproutd-cache/archives
           key: sproutd-archives-${{ runner.arch }}-${{ hashFiles('build/deps.ts', 'vendor/toolchain/vendor/porffor-patched.json') }}
+          restore-keys: sproutd-archives-${{ runner.arch }}-
       # The patched Porffor tarball is not downloadable by itself: it ships in the public
       # sproutboat/packages repo (packages/toolchain/vendor/). A public read-only clone, no
       # token; the build re-verifies the tarball's SHA-256 (build/deps.ts).
@@ -333,6 +334,7 @@ jobs:
         with:
           path: .sproutd-cache/archives
           key: sproutd-archives-${{ runner.arch }}-${{ hashFiles('build/deps.ts', 'vendor/toolchain/vendor/porffor-patched.json') }}
+          restore-keys: sproutd-archives-${{ runner.arch }}-
       - name: Set up Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
@@ -379,6 +381,7 @@ jobs:
         with:
           path: .sproutd-cache/archives
           key: sproutd-archives-${{ runner.arch }}-${{ hashFiles('build/deps.ts', 'vendor/toolchain/vendor/porffor-patched.json') }}
+          restore-keys: sproutd-archives-${{ runner.arch }}-
       - name: Download release-files artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:

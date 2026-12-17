@@ -89,6 +89,7 @@ jobs:
         with:
           path: .sproutd-cache/archives
           key: sproutd-archives-${{ runner.arch }}-${{ hashFiles('build/deps.ts', 'vendor/toolchain/vendor/porffor-patched.json') }}
+          restore-keys: sproutd-archives-${{ runner.arch }}-
 
       - name: Test template base inputs
         run: bun test test/a21-base-inputs.test.ts
