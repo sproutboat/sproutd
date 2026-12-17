@@ -189,17 +189,18 @@ whatever machine runs the compile, so one tarball per target serves all of them.
 the SHA-256 pinned in `build/deps.ts` (the same pins the release build uses, and
 the ones ziglang.org publishes), and keeps Zig's licence files with it. The
 hosts `hostTargets` names are `linux-x64`, `linux-arm64`, `macos-arm64` and
-`macos-x64`. A machine that cannot reach ziglang.org sets
-`SPROUTD_ZIG_MIRROR` to a base that serves `<mirror>/0.16.0/<archive>` as
-`ziglang.org/download` does (the pinned SHA-256 is checked either way; a base
-with credentials, a query or a fragment in it is refused, since the download
-URL is printed), or
-`SPROUTD_ZIG` to a Zig 0.16.0 binary and skips the download, or
-`SPROUTD_ZIG_ARCHIVE` to a verified Zig archive on disk. Every pinned-input
-download gives up after five minutes per attempt with a message naming the
-URL (three attempts by default, retrying a timeout, a network error or an HTTP
-408/429/5xx); `SPROUTD_DOWNLOAD_TIMEOUT_MS` and `SPROUTD_DOWNLOAD_ATTEMPTS`
-change that.
+`macos-x64`. The first compile tries Zig's shuffled community mirrors from
+`https://ziglang.org/download/community-mirrors.txt` (one attempt each), then
+ziglang.org with the retries; every source is checked against the pinned
+SHA-256. `SPROUTD_ZIG_MIRROR` pins one base that serves
+`<mirror>/0.16.0/<archive>` as `ziglang.org/download` does instead of the
+community list (a base with credentials, a query or a fragment in it is
+refused, since the download URL is printed), `SPROUTD_ZIG` names a Zig 0.16.0
+binary and skips the download, and `SPROUTD_ZIG_ARCHIVE` names a verified Zig
+archive on disk. Every pinned-input download gives up after 150 seconds per
+attempt with a message naming the URL; the final source gets three attempts by
+default (retrying a timeout, a network error or an HTTP 408/429/5xx).
+`SPROUTD_DOWNLOAD_TIMEOUT_MS` and `SPROUTD_DOWNLOAD_ATTEMPTS` change that.
 
 A macOS-hosted compile produces the same Linux module (x86-64 with the x86-64 kit, aarch64 with the arm64 kit) as a Linux-hosted
 one (same compiler, same target, same flags); whether the bytes are identical

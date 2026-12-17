@@ -2,7 +2,7 @@
 // take before it gives up with a message. Cheap: no outside network, and the timeout case talks
 // only to a loopback server that never answers.
 import { expect, test } from "bun:test";
-import { downloadAttempts, downloadPinnedArchive, downloadTimeoutMs, zigDownloadUrl } from "../build/deps";
+import { downloadAttempts, downloadPinnedArchive, downloadTimeoutMs, zigDownloadUrl, zigDownloadUrls } from "../build/deps";
 
 test("Zig downloads from ziglang.org by default", () => {
   expect(zigDownloadUrl("zig-x86_64-linux-0.16.0", undefined)).toBe(
@@ -55,9 +55,45 @@ test("a mirror with userinfo, a query or a fragment is refused, without echoing 
   );
 });
 
-test("a download times out after five minutes unless SPROUTD_DOWNLOAD_TIMEOUT_MS says otherwise", () => {
-  expect(downloadTimeoutMs(undefined)).toBe(300_000);
+test("a download times out after 150 seconds per attempt unless SPROUTD_DOWNLOAD_TIMEOUT_MS says otherwise", () => {
+  expect(downloadTimeoutMs(undefined)).toBe(150_000);
   expect(downloadTimeoutMs("45000")).toBe(45_000);
+});
+
+test("Zig tries shuffled community mirrors before ziglang.org, unless SPROUTD_ZIG_MIRROR names one base", async () => {
+  const list = "https://mirror.one/zig\nhttps://mirror.two/zig\nnot-a-url\n";
+  const urls = await zigDownloadUrls(
+    "zig-x86_64-linux-0.16.0",
+    undefined,
+    async () => new Response(list, { status: 200 }),
+    1000,
+  );
+  expect(urls).toHaveLength(3);
+  expect(urls.at(-1)).toBe("https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz");
+  expect(new Set(urls.slice(0, -1))).toEqual(
+    new Set(["https://mirror.one/zig/zig-x86_64-linux-0.16.0.tar.xz", "https://mirror.two/zig/zig-x86_64-linux-0.16.0.tar.xz"]),
+  );
+  let fetched = false;
+  const pinned = await zigDownloadUrls(
+    "zig-x86_64-linux-0.16.0",
+    "https://mirror.example/zig",
+    async () => {
+      fetched = true;
+      return new Response("");
+    },
+    1000,
+  );
+  expect(pinned).toEqual(["https://mirror.example/zig/0.16.0/zig-x86_64-linux-0.16.0.tar.xz"]);
+  expect(fetched).toBe(false);
+  const offline = await zigDownloadUrls(
+    "zig-x86_64-linux-0.16.0",
+    undefined,
+    async () => {
+      throw new Error("offline");
+    },
+    1000,
+  );
+  expect(offline).toEqual(["https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz"]);
 });
 
 test("a timeout that is not a positive number of milliseconds is refused by name", () => {
@@ -145,5 +181,39 @@ test("a permanent HTTP answer is not retried, and exhausted retries say how many
     expect(failures).toBe(2);
   } finally {
     failing.stop(true);
+  }
+});
+
+test("a failed mirror falls through to the next URL and the final source still retries", async () => {
+  const seen: string[] = [];
+  const server = Bun.serve({
+    port: 0,
+    fetch(req) {
+      const path = new URL(req.url).pathname;
+      seen.push(path);
+      if (path === "/mirror.tar.xz") return new Response("missing", { status: 404 });
+      if (seen.filter((p) => p === "/official.tar.xz").length === 1) return new Response("busy", { status: 503 });
+      return new Response("zig bytes", { status: 200 });
+    },
+  });
+  try {
+    const urls = [`http://127.0.0.1:${server.port}/mirror.tar.xz`, `http://127.0.0.1:${server.port}/official.tar.xz`];
+    const bytes = await downloadPinnedArchive("zig-x86_64-linux-0.16.0.tar.xz", urls, 1000, 2, 1);
+    expect(new TextDecoder().decode(bytes)).toBe("zig bytes");
+    expect(seen).toEqual(["/mirror.tar.xz", "/official.tar.xz", "/official.tar.xz"]);
+  } finally {
+    server.stop(true);
+  }
+});
+
+test("when every fallback URL fails, the error lists the sources tried", async () => {
+  const server = Bun.serve({ port: 0, fetch: () => new Response("missing", { status: 404 }) });
+  try {
+    const urls = [`http://127.0.0.1:${server.port}/one.tar.xz`, `http://127.0.0.1:${server.port}/two.tar.xz`];
+    await expect(downloadPinnedArchive("zig-x86_64-linux-0.16.0.tar.xz", urls, 1000, 2, 1)).rejects.toThrow(
+      "could not download from any source; tried 2 URL(s)",
+    );
+  } finally {
+    server.stop(true);
   }
 });

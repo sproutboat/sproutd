@@ -90,11 +90,11 @@ const ZIG_SHA256: Record<string, string> = {
 
 const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 
-// A download may not hang a compile forever: five minutes per attempt by default (the Zig tarball is
+// A download may not hang a compile forever: 150 seconds per attempt by default (the Zig tarball is
 // the largest pinned input, ~55 MB), SPROUTD_DOWNLOAD_TIMEOUT_MS to change it. The whole transfer
 // of one attempt counts, not just connecting, so a stalled body also gives up.
 export function downloadTimeoutMs(value: string | undefined = process.env.SPROUTD_DOWNLOAD_TIMEOUT_MS): number {
-  if (value === undefined) return 300_000;
+  if (value === undefined) return 150_000;
   if (!/^[0-9]+$/.test(value) || Number(value) === 0) {
     throw new Error(`SPROUTD_DOWNLOAD_TIMEOUT_MS=${value}: expected a positive number of milliseconds`);
   }
@@ -148,54 +148,110 @@ export function zigDownloadUrl(name: string, mirror: string | undefined = proces
   return `${base || "https://ziglang.org/download"}/${ZIG_VERSION}/${name}.tar.xz`;
 }
 
+// Zig's community mirrors serve the archive directly under their base (<base>/<archive>), unlike
+// SPROUTD_ZIG_MIRROR's ziglang.org layout (<base>/<version>/<archive>). Try them shuffled before
+// ziglang.org, as ziglang.org asks tooling to do; every source is checked against the same pinned SHA-256.
+const ZIG_MIRRORS_URL = "https://ziglang.org/download/community-mirrors.txt";
+
+function shuffle<T>(items: T[]): T[] {
+  for (let i = items.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [items[i], items[j]] = [items[j]!, items[i]!];
+  }
+  return items;
+}
+
+/** Ordered Zig archive URLs: SPROUTD_ZIG_MIRROR alone when set, else shuffled community mirrors then ziglang.org. */
+export async function zigDownloadUrls(
+  name: string,
+  mirror: string | undefined = process.env.SPROUTD_ZIG_MIRROR,
+  fetcher: (input: string | URL | Request, init?: RequestInit) => Promise<Response> = fetch,
+  timeoutMs: number = downloadTimeoutMs(),
+): Promise<string[]> {
+  if (mirror?.trim()) return [zigDownloadUrl(name, mirror)];
+  const official = zigDownloadUrl(name, undefined);
+  const archive = `${name}.tar.xz`;
+  try {
+    const response = await fetcher(ZIG_MIRRORS_URL, { signal: AbortSignal.timeout(Math.min(timeoutMs, 10_000)) });
+    if (response.ok) {
+      const mirrors = (await response.text())
+        .split(/\s+/)
+        .filter((line) => line.startsWith("https://"))
+        .map((base) => `${base.replace(/\/+$/, "")}/${archive}`);
+      if (mirrors.length > 0) return [...shuffle(mirrors), official];
+    }
+  } catch {
+    // Mirror list unreachable: ziglang.org alone.
+  }
+  return [official];
+}
+
 // One pinned-input download: it says what it is fetching, gives each attempt timeoutMs
 // (downloadTimeoutMs() unless the caller says otherwise), and retries a transient failure up to
 // attempts times (downloadAttempts() unless the caller says otherwise) with a short backoff.
+// With several URLs (Zig's mirrors), each non-final source is tried once; the final source gets the attempts.
 export async function downloadPinnedArchive(
   name: string,
-  url: string,
+  url: string | string[],
   timeoutMs: number = downloadTimeoutMs(),
   attempts: number = downloadAttempts(),
   retryDelayMs = 1000,
 ): Promise<Uint8Array> {
-  for (let attempt = 1; attempt <= attempts; attempt++) {
-    console.error(
-      `downloading ${name} from ${url} (attempt ${attempt} of ${attempts}, giving up after ${timeoutMs} ms per attempt; ` +
-        `SPROUTD_DOWNLOAD_TIMEOUT_MS and SPROUTD_DOWNLOAD_ATTEMPTS change that)`,
-    );
-    let retryable = true;
-    try {
-      const response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
-      if (!response.ok) {
-        retryable = response.status === 408 || response.status === 429 || response.status >= 500;
-        throw new Error(`${name}: HTTP ${response.status} from ${url}`);
+  const urls = Array.isArray(url) ? url : [url];
+  if (urls.length === 0) throw new Error(`${name}: no download URL`);
+  const failures: string[] = [];
+  for (let source = 0; source < urls.length; source++) {
+    const current = urls[source]!;
+    const last = source === urls.length - 1;
+    const maxAttempts = urls.length === 1 ? attempts : last ? attempts : 1;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const sourceNote = urls.length > 1 ? `, source ${source + 1} of ${urls.length}` : "";
+      console.error(
+        `downloading ${name} from ${current} (attempt ${attempt} of ${maxAttempts}${sourceNote}, giving up after ${timeoutMs} ms per attempt; ` +
+          `SPROUTD_DOWNLOAD_TIMEOUT_MS and SPROUTD_DOWNLOAD_ATTEMPTS change that)`,
+      );
+      let retryable = true;
+      try {
+        const response = await fetch(current, { signal: AbortSignal.timeout(timeoutMs) });
+        if (!response.ok) {
+          retryable = response.status === 408 || response.status === 429 || response.status >= 500;
+          throw new Error(`${name}: HTTP ${response.status} from ${current}`);
+        }
+        return new Uint8Array(await response.arrayBuffer());
+      } catch (error) {
+        let failure: Error;
+        if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) {
+          failure = new Error(
+            `${name}: downloading ${current} did not finish within ${timeoutMs} ms; check the connection, ` +
+              `raise SPROUTD_DOWNLOAD_TIMEOUT_MS, or seed the archive in ${join(CACHE, "archives")}`,
+          );
+        } else if (error instanceof Error) {
+          failure = error;
+        } else {
+          failure = new Error(String(error));
+        }
+        if (urls.length === 1 && (!retryable || attempt === maxAttempts)) {
+          if (attempts > 1 && retryable) throw new Error(`${failure.message} (gave up after ${attempts} attempts)`);
+          throw failure;
+        }
+        if (urls.length > 1 && attempt === maxAttempts) {
+          failures.push(`${failure.message}${maxAttempts > 1 && retryable ? ` (gave up after ${maxAttempts} attempts)` : ""}`);
+          break;
+        }
+        if (!retryable) {
+          failures.push(failure.message);
+          break;
+        }
+        const delay = retryDelayMs * attempt;
+        console.error(`${failure.message}; retrying in ${delay} ms`);
+        await new Promise((resolve) => setTimeout(resolve, delay));
       }
-      return new Uint8Array(await response.arrayBuffer());
-    } catch (error) {
-      let failure: Error;
-      if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) {
-        failure = new Error(
-          `${name}: downloading ${url} did not finish within ${timeoutMs} ms; check the connection, ` +
-            `raise SPROUTD_DOWNLOAD_TIMEOUT_MS, or seed the archive in ${join(CACHE, "archives")}`,
-        );
-      } else if (error instanceof Error) {
-        failure = error;
-      } else {
-        failure = new Error(String(error));
-      }
-      if (!retryable || attempt === attempts) {
-        if (attempts > 1 && retryable) throw new Error(`${failure.message} (gave up after ${attempts} attempts)`);
-        throw failure;
-      }
-      const delay = retryDelayMs * attempt;
-      console.error(`${failure.message}; retrying in ${delay} ms`);
-      await new Promise((resolve) => setTimeout(resolve, delay));
     }
   }
-  throw new Error(`${name}: no download attempts`);
+  throw new Error(`${name}: could not download from any source; tried ${urls.length} URL(s):\n  ${failures.join("\n  ")}`);
 }
 
-async function archive(name: string, pin: { url?: string; sha256: string; seeds: string[] }): Promise<string> {
+async function archive(name: string, pin: { url?: string | string[]; sha256: string; seeds: string[] }): Promise<string> {
   const path = join(CACHE, "archives", name);
   if (existsSync(path) && sha256(readFileSync(path)) === pin.sha256) return path;
   mkdirSync(join(CACHE, "archives"), { recursive: true });
@@ -258,7 +314,7 @@ export async function zig(): Promise<string> {
   const key = `${arch}-${os}`;
   const name = `zig-${key}-${ZIG_VERSION}`;
   const file = await archive(`${name}.tar.xz`, {
-    url: zigDownloadUrl(name),
+    url: await zigDownloadUrls(name),
     sha256: ZIG_SHA256[key],
     seeds: [
       ...(process.env.SPROUTD_ZIG_ARCHIVE ? [process.env.SPROUTD_ZIG_ARCHIVE] : []),

@@ -111,11 +111,12 @@ container is the boundary, so run apps you trust, or one container per party.
 ## Compiling in a container
 
 - **Memory.** A plain app compiles in about 1 GB, an Effect-style app peaks at 2.5 to 3 GB. Give the build container `--memory 4g`.
-- **Zig.** The first compile downloads Zig 0.16.0 (about 55 MB, 400 MB unpacked) into `/cache`, with its SHA-256 checked. Keep `/cache` in
-  a volume and it happens once. A timeout, a network error or an HTTP 408/429/5xx is tried up to three times (`SPROUTD_DOWNLOAD_ATTEMPTS`). On
-  a machine with no route to ziglang.org, set `SPROUTD_ZIG_MIRROR` to a mirror (a base that serves `<mirror>/0.16.0/<archive>`), mount a
-  verified archive and name it in `SPROUTD_ZIG_ARCHIVE`, or fill the cache volume from a machine that can reach it. The image does not carry
-  Zig: it would make every pull 55 MB larger for a step that happens once.
+- **Zig.** The first compile downloads Zig 0.16.0 (about 55 MB, 400 MB unpacked) into `/cache`, with its SHA-256 checked, trying shuffled
+  community mirrors from `ziglang.org/download/community-mirrors.txt` and then ziglang.org. Keep `/cache` in a volume and it happens once.
+  Each attempt gives up after 150 seconds (`SPROUTD_DOWNLOAD_TIMEOUT_MS`); a timeout, network error or HTTP 408/429/5xx on the final source is
+  retried up to three times (`SPROUTD_DOWNLOAD_ATTEMPTS`). Set `SPROUTD_ZIG_MIRROR` to one mirror base that serves
+  `<mirror>/0.16.0/<archive>`, mount a verified archive and name it in `SPROUTD_ZIG_ARCHIVE`, or fill the cache volume from a machine that
+  can reach it. The image does not carry Zig: it would make every pull 55 MB larger for a step that happens once.
 - **Bun.** The image brings the Bun the kit needs. `--use-system-bun` is not needed.
 - **As a build stage.** The full image works as the first stage of your own image, and the slim image as the last:
 
