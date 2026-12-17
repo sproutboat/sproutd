@@ -121,11 +121,15 @@ type phaseCounters struct {
 	ok, bad, errors, dropped, offered int64
 	mu                                sync.Mutex
 	h                                 *hist
+	allHist                           *hist // when set, every latency is also kept for the overall summary across interval windows
 }
 
 func (p *phaseCounters) addLatency(ms float64) {
 	p.mu.Lock()
 	p.h.add(ms)
+	if p.allHist != nil {
+		p.allHist.add(ms)
+	}
 	p.mu.Unlock()
 }
 
@@ -239,7 +243,7 @@ func runOpen(ts []target, c, rate, queue int, duration, warm, interval time.Dura
 	if queue < 1 {
 		queue = 1
 	}
-	p := &phaseCounters{h: newHist()}
+	p := &phaseCounters{h: newHist(), allHist: newHist()}
 	arrivals := make(chan time.Time, queue)
 	var wg sync.WaitGroup
 	for w := 0; w < c; w++ {
@@ -358,7 +362,9 @@ func runOpen(ts []target, c, rate, queue int, duration, warm, interval time.Dura
 	if total.Secs > 0 {
 		total.Rps = float64(total.Ok) / total.Secs
 	}
-	total.P50, total.P95, total.P99, total.P999, total.Max = final.P50, final.P95, final.P99, final.P999, final.Max
+	p.mu.Lock()
+	total.P50, total.P95, total.P99, total.P999, total.Max = p.allHist.snapshot()
+	p.mu.Unlock()
 	total.C = c
 	total.Targets = len(ts)
 	return total
