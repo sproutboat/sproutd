@@ -51,7 +51,7 @@ open gaps; where the two differ, COMPATIBILITY.md is the current one.
 Each gate is measured against workerd running the same code on the same host.
 
 1. **Compatibility.** Cloudflare's published examples: every one sproutd can run
-   behaves identically (today 34 of 41, 33 strict; see [COMPATIBILITY.md](COMPATIBILITY.md)).
+   behaves identically (today 35 of 41, 34 strict; see [COMPATIBILITY.md](COMPATIBILITY.md)).
    A second corpus of real apps (templates, Hono apps): 8 of 26 identical today, and the
    95% target is not yet met.
 2. **API conformance.** A differential suite of small tests per API (fetch, Request,

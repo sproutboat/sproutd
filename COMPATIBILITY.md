@@ -19,22 +19,29 @@ own work items.
 
 ## The scores
 
-Measured 2026-12-03 by running each app against both runtimes with the same request plan, then
+Measured 2026-12-17 by running each app against both runtimes with the same request plan, then
 comparing only the non-volatile response fields.
 
 | Corpus | Result |
 | --- | --- |
-| Cloudflare's own Workers examples ("the 41 set") | **34 of 41 identical** (83%). Strictly 33 of 41 (80%) if the one random-output example is not counted. 4 differ, 3 could not be compared. |
-| Same, with workerd's own local-mode quirks taken out of the denominator | 34 of 39 (87%) |
-| All 48 docs examples (the 41 plus the 7 the 41 set excludes) | 38 of 48 (79%) |
-| A second corpus of 26 real templates and Hono apps | **8 of 26 identical** (31%). 14 refused at build, 4 not comparable, 0 differed. |
+| Cloudflare's own Workers examples ("the 41 set") | **35 of 41 identical** (85%). Strictly 34 of 41 (83%) if the one random-output example is not counted. 5 differ, 1 could not be compared. |
+| Same, with workerd's own local-mode quirks taken out of the denominator | 35 of 39 (90%) |
+| All 48 docs examples (the 41 plus the 7 the 41 set excludes) | 39 of 48 (81%). 5 differ, 4 could not be compared. |
+| A second corpus of 26 real templates and Hono apps | **8 of 26 identical** (31%). 14 refused at build or compile, 4 not comparable, 0 differed. |
 | Same, with the not-comparable apps removed | 8 of 22 (36%) |
 
 How it was measured:
 
-- **Engines:** sproutd `3c09ca7` (origin/main, 2026-12-03) with generation `34f12baf`, built clean
-  (`matchesExpected: true`); the CLI 0.73.0 (runtime 0.51.5, emit 0.1.2); workerd `1.20261201.1`
-  (`2026-12-01`) as the reference; wrangler 4.170.0 to bundle the workerd side.
+- **Engines:** sproutd `573b3dc` (origin/main, 2026-12-17) with generation `95408437`, built clean
+  (`matchesExpected: true`; open native-host `112f6387`); the CLI 0.77.1 (runtime 0.52.2,
+  toolchain 0.33.0, dev 0.1.7); workerd `1.20261201.1` (`2026-12-01`) as the reference;
+  wrangler 4.170.0 to bundle the workerd side.
+- **Corpus:** the 48 docs handlers fetched from cloudflare-docs at the pinned commit
+  `d723a5f45258449d98bbac8c9dd3e6dba4cf6ccd`; the second corpus at cloudflare/templates
+  `9674298`, honojs/starter `c59d199` and honojs/examples `3b0b628`. The `websockets` docs
+  example (not in the 41 set) pins `hono` to `4.13.27`, the 4.x line; `hono` 5.0.3, the current
+  latest, no longer exports `hono/cloudflare-workers`, which the example and workerd's bundler
+  both need.
 - **Differential run:** each app's own workerd build and its own sproutd build run the
   same request plan (six requests per docs handler, three to eleven per second-corpus app), with
   Host `example.com` so a pass-through Worker reaches the same real origin on both. The plan runs
@@ -51,7 +58,7 @@ How it was measured:
 
 Limits of these numbers:
 
-- 13 of the 34 passes on the 41 set only exercise one origin page: every response body is that
+- 13 of the 35 passes on the 41 set only exercise one origin page: every response body is that
   origin's HTML. They check that headers, cookies and redirects behave and that nothing crashes;
   they do not test a transform on rich input. The 41 set checks that apps build and route; it is
   a shallow check.
@@ -65,8 +72,10 @@ Limits of these numbers:
   measured number today.
 - The run used `sproutboat build --emit-only` and sproutd's own compile, not a deploy through a
   hosted service. Differences between that path and a hosted builder are unmeasured (unverified).
-- Static-asset apps could not be compared: the harness ran the worker host without the
-  asset-serving path (see "What was not measured").
+- Static-asset apps: spa-shell exercises the compiled app's asset binding with the example's own
+  config and was compared (it fails on default `cache-control`); hono-serve-static and
+  d1-starter-sessions-api need the daemon's asset-serving path, which this harness does not run
+  (see "What was not measured").
 
 ---
 
@@ -172,40 +181,35 @@ natively.
 
 ## Every known refusal reason
 
-Grouped by cause. "Apps" is how many apps in the measured corpora sit behind it. Rows marked
-"after the dynamic-import fix" are the follow-up study on that change, which this release carries;
-the rest are at the released runtime 0.51.5 that produced the scores.
+Grouped by cause. "Apps" is how many apps in the measured corpora sit behind it.
 
 | Cause | The build's response (its own words where it refused) | Apps |
 | --- | --- | --- |
-| Dynamic `import()` with a non-literal specifier (runtime 0.51.5 only; this release compiles it, see above) | `dynamic import() is not supported: nothing can resolve it at build time` (it does not name the specifier) | 6: openauth, Remix, React Router twice, Astro, to-do-list-kv |
-| Static data over the 1 MiB module region | `static data exceeds module ABI region` | 3: durable-chat, r2-explorer, x402-proxy |
-| The shared runtime units do not match the generation | `abi_rejected`; changed: `commonGlobals`, `commonBases`, `commonUnits`, `initializer`, `staticRanges` | 3: vite-react, react-starter, commerce-llms-txt (all React 19 bundles) |
-| An app declares a new global name | `abi_rejected` on the common globals table (e.g. `OPENAUTH_THEME`, or the `Performance*` and `process` names a `nodejs_compat` bundle brings) | 2, after the dynamic-import fix |
-| A runtime global the generation does not install | `MessageChannel is not available in the shared generation` | 2: Remix and to-do-list-kv, after the dynamic-import fix |
+| A runtime global the generation does not install | `MessageChannel is not available in the shared generation`; `PerformanceMark is not available in the shared generation`; `PerformanceEntry is not available in the shared generation` | 6: to-do-list-kv, remix-starter (MessageChannel); react-router-starter (PerformanceMark); commerce-llms-txt, vite-react, react-starter (PerformanceEntry) |
+| Static data over the 1 MiB module region | `static data exceeds module ABI region` | 5: durable-chat, r2-explorer, x402-proxy, react-router-hono-fullstack, astro-blog-starter |
+| The shared runtime units do not match the generation | `abi_rejected`; changed: `commonUnits`, `initializer` for hono-jsx-ssr; `commonGlobals`, `commonBases`, `commonUnits`, `initializer`, `staticRanges` for openauth | 2: hono-jsx-ssr, openauth |
 | `cloudflare:node` missing | the bundle cannot resolve `cloudflare:node` (`httpServerHandler`) | 1: nodejs-http-server |
-| The CLI bundler ignores `tsconfig`'s `jsxImportSource` | the bundle asks for `react/jsx-dev-runtime`; wrangler's esbuild bundles it | 1: hono-jsx-ssr, and any Hono JSX app |
 | A feature used before its compatibility date | `cloudflare:sockets needs compatibility_date 2026-11-17 or later`; `WebSocket() needs compatibility_date 2026-11-01 or later` | 0 in the corpora; reachable only below the 2026-11-22 Wrangler floor |
 | `wasm_modules` | not supported (the build refuses it) | 0 in the corpora (no app used WebAssembly) |
 | `node:worker_threads`, `node:child_process`, `node:sqlite` | not provided | 0 in the corpora |
 | Service-worker syntax (`addEventListener("fetch", ...)`) | `handler must default-export an object with fetch(request), scheduled() or queue(), or a WorkerEntrypoint class` | 0 in the corpora; module syntax only |
 
-Two of the four FAILs in the 41 set are differences in sproutd's own behaviour. Neither is a build refusal:
+Dynamic `import()` with a non-literal specifier is no longer refused by this CLI: it was the
+top refusal in the 2026-12-03 scorecard (6 real-template apps), and in this run all 6 compile
+past that step and reach one of the causes above. Scorecard delta: 0 apps newly identical, 6 of
+6 past the dynamic-import refusal. Three more templates (commerce-llms-txt, vite-react,
+react-starter) moved from a shared-unit ABI rejection to the missing `PerformanceEntry` global.
 
-- **Cache API method.** `cache.match()` of a POST returns the cached GET response on sproutd;
-  workerd misses. 1 app: cache-api.
+Three of the five FAILs in the 41 set are differences in sproutd's own behaviour. None is a build refusal:
+
+- **Cache API method.** `cache.match()` of a POST returns the cached GET response (200) on
+  sproutd; workerd misses and reaches the origin (405). 1 app: cache-api (3 of 6 requests match).
 - **`Error.stack`.** The example returns `error.stack` in the body; workerd prints a V8 frame
-  line, sproutd prints only `Name: message`. 1 app: debugging-logs. This is a difference by
-  design (see "Porffor ahead-of-time limits").
-
-The dynamic-import refusal was the top refusal in real templates. The fix in this release removes the
-refusal, but does not by itself make the six apps pass: each then hits a later blocker. Remix and
-to-do-list-kv need `MessageChannel` in the shared generation (an ABI change); openauth and
-react-router-starter change the shared-globals ABI; react-router-hono-fullstack runs but differs in
-`Function.prototype.toString()` (React Router inlines a function's source into the HTML) and in
-React Suspense streaming flush order; Astro's server chunk fails at startup. Scorecard delta from
-the fix alone: 0 apps newly identical, 6 of 6 past the dynamic-import refusal, 2 of 6 admitted by
-the compiler.
+  line, sproutd prints only `Name: message`. 1 app: debugging-logs (2 of 6 match). This is a
+  difference by design (see "Porffor ahead-of-time limits").
+- **Static-asset binding cache-control.** With the example's own `run_worker_first` and
+  `not_found_handling` config, sproutd serves the same 200 HTML body but omits workerd's default
+  `cache-control: public, max-age=0, must-revalidate`. 1 app: spa-shell (0 of 6 match).
 
 Differences that come from workerd and do not count against parity:
 
@@ -219,8 +223,9 @@ Differences that come from workerd and do not count against parity:
 Not comparable because of how it was measured, so these are not product gaps: cron-only Workers have no HTTP
 behaviour to compare (the cron itself is not driven by the harness), the OpenAI example needs a
 live key, the D1 template needs applied migrations, the Stripe example is broken upstream (its
-`package.json` does not list `hono`, so it does not bundle for workerd either), and the
-static-asset apps need the asset-serving path the harness did not run.
+`package.json` does not list `hono`, so it does not bundle for workerd either), and two
+static-asset templates (hono-serve-static, d1-starter-sessions-api) need the daemon's
+asset-serving path, which this harness did not run.
 
 ---
 
@@ -246,16 +251,14 @@ static-asset apps need the asset-serving path the harness did not run.
 
 - **WebAssembly.** No app in either corpus used it, so it is untested. There is no
   engine for `wasm_modules`.
-- **Static assets and `env.ASSETS` in the differential harness.** The assets path needs a daemon
-  that serves them (plain serve for the working parts; the experimental forms need `--experimental`) and a built asset directory; the harness ran the worker host alone, so
-  spa-shell, hono-serve-static and d1-starter-sessions-api are not compared.
+- **The daemon's static-asset serving layer.** The harness ran the worker host alone. spa-shell
+  exercises `env.ASSETS` inside the compiled module with the example's own config;
+  hono-serve-static and d1-starter-sessions-api depend on the daemon's asset-serving path, which
+  was not configured, so they are not compared.
 - **Node module breadth.** Only the shims listed above are documented. Bun's browser bundler
   inlines other built-ins, and whether each compiles is per package (unverified).
 - **`eval` of an ordinary string.** The documented rule is "do not run code from a string that
   exists only at run time"; the exact error for a plain literal `eval` was not checked.
-- **The dynamic-import change, corpus-wide.** It is in this release and has its own direct test
-  (six `Module not found` cases match workerd, status and body), but the six apps and the two
-  corpora were not re-scored with it.
 - **A hosted deploy.** The scores come from the CLI's build and sproutd's compile, not from a
   deploy through a hosted builder.
 
@@ -263,102 +266,106 @@ static-asset apps need the asset-serving path the harness did not run.
 
 ## Per-app scorecards
 
-Measured 2026-12-03 with the released runtime. PASS, FAIL, REFUSED and NOT-MEASURED mean the same
-as above. "(workerd also)" marks a difference that comes from workerd.
+Measured 2026-12-17 on sproutd `573b3dc` (generation `95408437`), CLI 0.77.1. PASS, FAIL, REFUSED
+and NOT-MEASURED mean the same as above. "(workerd also)" marks a difference that comes from workerd.
 
 ### Cloudflare's Workers examples (48; the 41 set is every row without "(not in the 41)")
 
 | App | Result | Reason |
 | --- | --- | --- |
-| 103-early-hints | PASS | |
+| 103-early-hints | PASS |  |
 | ab-testing | PASS | random output: the only difference is the A/B cookie value (`Math.random`); both runtimes assign a group |
 | accessing-the-cloudflare-object | FAIL (workerd also) | `request.cf.clientIp` differs (see above) |
-| aggregate-requests | PASS | |
-| alter-headers | PASS | |
+| aggregate-requests | PASS |  |
+| alter-headers | PASS |  |
 | analytics-engine | FAIL (workerd also) | workerd wrangler mode refuses `analytics_engine_datasets` |
-| auth-with-headers | PASS | |
-| basic-auth (not in the 41) | PASS | |
-| block-on-tls | PASS | |
-| bulk-origin-proxy | PASS | |
-| bulk-redirects | PASS | |
+| auth-with-headers | PASS |  |
+| basic-auth (not in the 41) | PASS |  |
+| block-on-tls | PASS |  |
+| bulk-origin-proxy | PASS |  |
+| bulk-redirects | PASS |  |
 | cache-api | FAIL | Cache API matches by URL and ignores the request method |
-| cache-post-request | PASS | |
-| cache-tags | PASS | |
-| cache-using-fetch | PASS | |
-| conditional-response | PASS | |
-| cors-header-proxy | PASS | |
-| country-code-redirect | PASS | |
+| cache-post-request | PASS |  |
+| cache-tags | PASS |  |
+| cache-using-fetch | PASS |  |
+| conditional-response | PASS |  |
+| cors-header-proxy | PASS |  |
+| country-code-redirect | PASS |  |
 | cron-trigger (not in the 41) | NOT-MEASURED | scheduled-only Worker: no fetch handler; the cron itself is not driven |
-| data-loss-prevention | PASS | |
+| data-loss-prevention | PASS |  |
 | debugging-logs | FAIL | `Error.stack` has no frames |
-| extract-cookie-value | PASS | |
-| fetch-html | PASS | |
-| fetch-json | PASS | |
+| extract-cookie-value | PASS |  |
+| fetch-html | PASS |  |
+| fetch-json | PASS |  |
 | geolocation-app-weather | NOT-MEASURED | no origin / external API; both runtimes answer 500 |
-| geolocation-custom-styling | PASS | |
-| geolocation-hello-world | PASS | |
-| hot-link-protection | PASS | |
-| images-workers | PASS | |
-| logging-headers | PASS | |
-| modify-request-property | PASS | |
-| modify-response | NOT-MEASURED | no origin / external API; both runtimes answer 500 |
+| geolocation-custom-styling | PASS |  |
+| geolocation-hello-world | PASS |  |
+| hot-link-protection | PASS |  |
+| images-workers | PASS |  |
+| logging-headers | PASS |  |
+| modify-request-property | PASS |  |
+| modify-response | PASS |  |
 | multiple-cron-triggers (not in the 41) | NOT-MEASURED | scheduled-only Worker |
 | openai-sdk-streaming (not in the 41) | NOT-MEASURED | needs a live OpenAI call |
-| post-json | PASS | |
-| protect-against-timing-attacks | PASS | |
-| read-post | PASS | |
-| redirect | PASS | |
-| respond-with-another-site | PASS | |
-| return-html | PASS | |
-| return-json | PASS | |
-| rewrite-links | PASS | |
-| security-headers | PASS | |
-| signing-requests (not in the 41) | PASS | |
-| spa-shell | NOT-MEASURED | static assets need the asset-serving path |
-| streaming-json (not in the 41) | PASS | |
-| turnstile-html-rewriter | PASS | |
-| websockets (not in the 41) | PASS | |
+| post-json | PASS |  |
+| protect-against-timing-attacks | PASS |  |
+| read-post | PASS |  |
+| redirect | PASS |  |
+| respond-with-another-site | PASS |  |
+| return-html | PASS |  |
+| return-json | PASS |  |
+| rewrite-links | PASS |  |
+| security-headers | PASS |  |
+| signing-requests (not in the 41) | PASS |  |
+| spa-shell | FAIL | assets response lacks workerd's default `cache-control: public, max-age=0, must-revalidate` |
+| streaming-json (not in the 41) | PASS |  |
+| turnstile-html-rewriter | PASS |  |
+| websockets (not in the 41) | PASS |  |
 
 ### Second corpus (real templates and Hono apps)
 
 | App | Result | Reason |
 | --- | --- | --- |
-| hono-starter-workers | PASS | |
-| hono-starter-workers-vite | PASS | |
-| hono-starter-honox | PASS | |
-| hono-basic | PASS | |
-| hono-blog-kv | PASS | |
-| hono-durable-objects | PASS | |
+| hono-starter-workers | PASS |  |
+| hono-starter-workers-vite | PASS |  |
+| hono-starter-honox | PASS |  |
+| hono-basic | PASS |  |
+| hono-blog-kv | PASS |  |
+| hono-durable-objects | PASS |  |
 | hono-env-vars-stripe | NOT-MEASURED | broken upstream (no `hono` in `package.json`) |
-| hono-jsx-ssr | REFUSED | CLI bundler ignores tsconfig `jsxImportSource` |
-| hono-serve-static | NOT-MEASURED | static assets need the asset-serving path |
-| tpl-chanfana-openapi | PASS | |
+| hono-jsx-ssr | REFUSED | ABI mismatch of shared runtime units (`commonUnits`, `initializer`) |
+| hono-serve-static | NOT-MEASURED | static assets need the asset-serving path (not run by this harness) |
+| tpl-chanfana-openapi | PASS |  |
 | tpl-d1 | NOT-MEASURED | needs applied D1 migrations |
-| tpl-d1-starter-sessions-api | NOT-MEASURED | static assets need the asset-serving path |
-| tpl-to-do-list-kv | REFUSED | dynamic `import()` with a non-literal specifier |
-| tpl-hello-world-do | PASS | |
+| tpl-d1-starter-sessions-api | NOT-MEASURED | static assets need the asset-serving path (not run by this harness) |
+| tpl-to-do-list-kv | REFUSED | `MessageChannel` is not available in the shared generation |
+| tpl-hello-world-do | PASS |  |
 | tpl-durable-chat | REFUSED | static data over the 1 MiB module region |
 | tpl-r2-explorer | REFUSED | static data over the 1 MiB module region |
-| tpl-openauth | REFUSED | dynamic `import()` with a non-literal specifier |
+| tpl-openauth | REFUSED | ABI mismatch of shared runtime units (`commonGlobals`, `commonBases`, `commonUnits`, `initializer`, `staticRanges`) |
 | tpl-x402-proxy | REFUSED | static data over the 1 MiB module region |
 | tpl-nodejs-http-server | REFUSED | `cloudflare:node` missing |
-| tpl-commerce-llms-txt | REFUSED | ABI mismatch of the shared runtime units |
-| tpl-vite-react | REFUSED | ABI mismatch of the shared runtime units |
-| tpl-react-starter | REFUSED | ABI mismatch of the shared runtime units |
-| tpl-react-router-starter | REFUSED | dynamic `import()` with a non-literal specifier |
-| tpl-react-router-hono-fullstack | REFUSED | dynamic `import()` with a non-literal specifier |
-| tpl-remix-starter | REFUSED | dynamic `import()` with a non-literal specifier |
-| tpl-astro-blog-starter | REFUSED | dynamic `import()` with a non-literal specifier |
+| tpl-commerce-llms-txt | REFUSED | `PerformanceEntry` is not available in the shared generation |
+| tpl-vite-react | REFUSED | `PerformanceEntry` is not available in the shared generation |
+| tpl-react-starter | REFUSED | `PerformanceEntry` is not available in the shared generation |
+| tpl-react-router-starter | REFUSED | `PerformanceMark` is not available in the shared generation |
+| tpl-react-router-hono-fullstack | REFUSED | static data over the 1 MiB module region |
+| tpl-remix-starter | REFUSED | `MessageChannel` is not available in the shared generation |
+| tpl-astro-blog-starter | REFUSED | static data over the 1 MiB module region |
 
-After the dynamic-import fix (in this release), the six refusals in that last group change to the blockers
-listed under "Every known refusal reason": still not PASS, for the reasons given there.
+The 2026-12-03 scorecard was 34 of 41 and 8 of 26. On this run `modify-response` becomes comparable
+and passes (the harness now uses a JSON origin), `spa-shell` becomes comparable with the example's
+own assets config and fails on default `cache-control`, and the second corpus's 8 passes are the
+same 8 apps; its 14 refusals moved from dynamic `import()` to the later blockers above.
 
 ---
 
 ## Evidence
 
-- The scores and per-app rows: the 2026-12-03 differential scorecard (the method is the one
-  described above), sproutd `3c09ca7`, CLI 0.73.0, workerd `1.20261201.1`.
+- The scores and per-app rows: the 2026-12-17 differential scorecard (the method is the one
+  described above), sproutd `573b3dc`, generation `95408437` (`matchesExpected: true`; open
+  native-host `112f6387`), CLI 0.77.1 (runtime 0.52.2, toolchain 0.33.0), workerd `1.20261201.1`,
+  wrangler 4.170.0.
 - Node shims and the bundler's gates: `sproutboat-cli` `src/node-shims.ts` (`NODE_SHIMS`,
   `SOCKET_NODE_SHIMS`), `src/bundle.ts` (`SOCKETS_DATE`, `PROCESS_GLOBAL_DATE`),
   `src/wrangler-config.ts` (`WORKERS_COMPAT_FLOOR`, `QUIET_FLAGS`), checked on 2026-12-06.
@@ -369,5 +376,4 @@ listed under "Every known refusal reason": still not PASS, for the reasons given
   `src/sproutd-serve.h` (`assets` served by default; the experimental forms refused without `--experimental`), checked on 2026-12-16.
 - The 1 MiB static-data region: sproutd `build/a21/prepare-dynamic-template.ts`, the generation build.
 - The dynamic-import change: `@sproutboat/runtime` changeset `dynamic-import-resolver.md` and
-  `src/wrap.ts`; the direct test and the six apps' next blockers are from the 2026-12-03 follow-up
-  study.
+  `src/wrap.ts`; the six apps' next blockers are from the 2026-12-17 differential run.
