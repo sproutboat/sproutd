@@ -74,7 +74,7 @@ The compile-kit check in `release.yml` reads a list of names that must not appea
 `env:` in the public log, and only a secret is masked. The check prints `file:line` only, never the matched text.
 A fork has no such secret, so the release workflow fails there by design.
 
-From a clean `main` that you have verified, tag the commit as the first candidate and push it. The push triggers the workflow:
+From a clean `main` that you have verified, with the CHANGELOG heading already cut for the ship date, tag the commit as the first candidate and push it. The heading is cut in a pull request on `main` before `-rc.1`: move the entries under `## [Unreleased]` to a new `## [VERSION] - YYYY-MM-DD` below it (the UTC ship date, the release's own version) and leave `## [Unreleased]` empty above it. Everything the release needs, the CHANGELOG heading included, is on that commit before `-rc.1`; if the ship date changes, re-cut the heading on a new commit and tag the next candidate. The push triggers the workflow:
 
 ```sh
 VERSION=2026.12.15                    # today's UTC date; .N after it for a later release the same day
@@ -96,7 +96,7 @@ The flow, one candidate at a time:
 - Nothing else points at the new version: once the gate has passed on the final release's assets, the release is already what the installer installs (see "The website and the installer" below). Update the docs that name a version, if any.
 - **Release day, after the gate passed and the release is latest:** merge the release post on sproutboat.com (a blog post with `release: "VERSION"` in its front matter, prepared as a draft PR in sproutboat/site; merging it publishes the post and lights up the release line on /sproutd), set its real version and date first, and check it is live. Then post on X linking the post.
   - The post's title is only the version, `sproutd VERSION`; the features go in its dek (`description`), biggest first, e.g. "Server deploys with automatic rollback, sproutd service install, wrangler.toml, and rebuilds about 2× faster". The /sproutd release line reads "sproutd VERSION: <dek up to its first comma>".
-  - Cut the CHANGELOG heading in a pull request on `main`: move the entries under `## [Unreleased]` to a new `## [VERSION] - YYYY-MM-DD` below it (the ship date, the release's own version) and leave `## [Unreleased]` empty above it. It is done after the final, because the final is tagged on the candidate's commit and named for the day it ships; the release post's changelog link points at the new heading's anchor (`CHANGELOG.md#VERSION---YYYY-MM-DD` with the dots of VERSION removed, as GitHub builds it).
+  - The CHANGELOG heading was cut on the candidate commit before `-rc.1`; the release post's changelog link points at that heading's anchor (`CHANGELOG.md#VERSION---YYYY-MM-DD` with the dots of VERSION removed, as GitHub builds it).
   - The post's "Thanks to N contributors!" list comes from `bun scripts/contributors.ts vPREVIOUS...vVERSION --write` in the site repository.
   - Its address is `/blog/sproutd-<VERSION with dashes>` (`sproutd-2026-12-15`). The draft uses a placeholder version; on release day set the real one in `release`, `title`, the file and transcript folder names and `run_sprout_first` (the site's AGENTS.md, "Release posts", lists them; its tests check the title and file name).
 
