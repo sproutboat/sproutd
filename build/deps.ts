@@ -90,13 +90,24 @@ const ZIG_SHA256: Record<string, string> = {
 
 const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 
-// A download may not hang a compile forever: five minutes by default (the Zig tarball is the
-// largest pinned input, ~55 MB), SPROUTD_DOWNLOAD_TIMEOUT_MS to change it. The whole transfer
-// counts, not just connecting, so a stalled body also gives up.
+// A download may not hang a compile forever: five minutes per attempt by default (the Zig tarball is
+// the largest pinned input, ~55 MB), SPROUTD_DOWNLOAD_TIMEOUT_MS to change it. The whole transfer
+// of one attempt counts, not just connecting, so a stalled body also gives up.
 export function downloadTimeoutMs(value: string | undefined = process.env.SPROUTD_DOWNLOAD_TIMEOUT_MS): number {
   if (value === undefined) return 300_000;
   if (!/^[0-9]+$/.test(value) || Number(value) === 0) {
     throw new Error(`SPROUTD_DOWNLOAD_TIMEOUT_MS=${value}: expected a positive number of milliseconds`);
+  }
+  return Number(value);
+}
+
+// A failed attempt is retried a bounded number of times: three by default, SPROUTD_DOWNLOAD_ATTEMPTS
+// to change it. A transient network error, timeout, or HTTP 408/429/5xx is retried; other HTTP
+// answers (a missing archive, a bad mirror path) fail at once instead of waiting on the same answer.
+export function downloadAttempts(value: string | undefined = process.env.SPROUTD_DOWNLOAD_ATTEMPTS): number {
+  if (value === undefined) return 3;
+  if (!/^[0-9]+$/.test(value) || Number(value) < 1 || Number(value) > 10) {
+    throw new Error(`SPROUTD_DOWNLOAD_ATTEMPTS=${value}: expected a whole number from 1 to 10`);
   }
   return Number(value);
 }
@@ -137,27 +148,51 @@ export function zigDownloadUrl(name: string, mirror: string | undefined = proces
   return `${base || "https://ziglang.org/download"}/${ZIG_VERSION}/${name}.tar.xz`;
 }
 
-// One pinned-input download: it says what it is fetching, and gives up after timeoutMs
-// (downloadTimeoutMs() unless the caller says otherwise) instead of waiting with no output.
+// One pinned-input download: it says what it is fetching, gives each attempt timeoutMs
+// (downloadTimeoutMs() unless the caller says otherwise), and retries a transient failure up to
+// attempts times (downloadAttempts() unless the caller says otherwise) with a short backoff.
 export async function downloadPinnedArchive(
   name: string,
   url: string,
   timeoutMs: number = downloadTimeoutMs(),
+  attempts: number = downloadAttempts(),
+  retryDelayMs = 1000,
 ): Promise<Uint8Array> {
-  console.error(`downloading ${name} from ${url} (giving up after ${timeoutMs} ms; SPROUTD_DOWNLOAD_TIMEOUT_MS changes that)`);
-  try {
-    const response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
-    if (!response.ok) throw new Error(`${name}: HTTP ${response.status} from ${url}`);
-    return new Uint8Array(await response.arrayBuffer());
-  } catch (error) {
-    if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) {
-      throw new Error(
-        `${name}: downloading ${url} did not finish within ${timeoutMs} ms; check the connection, ` +
-          `raise SPROUTD_DOWNLOAD_TIMEOUT_MS, or seed the archive in ${join(CACHE, "archives")}`,
-      );
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    console.error(
+      `downloading ${name} from ${url} (attempt ${attempt} of ${attempts}, giving up after ${timeoutMs} ms per attempt; ` +
+        `SPROUTD_DOWNLOAD_TIMEOUT_MS and SPROUTD_DOWNLOAD_ATTEMPTS change that)`,
+    );
+    let retryable = true;
+    try {
+      const response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+      if (!response.ok) {
+        retryable = response.status === 408 || response.status === 429 || response.status >= 500;
+        throw new Error(`${name}: HTTP ${response.status} from ${url}`);
+      }
+      return new Uint8Array(await response.arrayBuffer());
+    } catch (error) {
+      let failure: Error;
+      if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) {
+        failure = new Error(
+          `${name}: downloading ${url} did not finish within ${timeoutMs} ms; check the connection, ` +
+            `raise SPROUTD_DOWNLOAD_TIMEOUT_MS, or seed the archive in ${join(CACHE, "archives")}`,
+        );
+      } else if (error instanceof Error) {
+        failure = error;
+      } else {
+        failure = new Error(String(error));
+      }
+      if (!retryable || attempt === attempts) {
+        if (attempts > 1 && retryable) throw new Error(`${failure.message} (gave up after ${attempts} attempts)`);
+        throw failure;
+      }
+      const delay = retryDelayMs * attempt;
+      console.error(`${failure.message}; retrying in ${delay} ms`);
+      await new Promise((resolve) => setTimeout(resolve, delay));
     }
-    throw error;
   }
+  throw new Error(`${name}: no download attempts`);
 }
 
 async function archive(name: string, pin: { url?: string; sha256: string; seeds: string[] }): Promise<string> {
@@ -215,7 +250,7 @@ export async function sqlite(): Promise<string> {
   return extract(await archive("sqlite-amalgamation-3500400.zip", SQLITE), join(CACHE, "sqlite-3.50.4"), "sqlite-amalgamation-3500400");
 }
 
-/** Zig 0.16.0 for this machine; SPROUTD_ZIG overrides, SPROUTD_ZIG_MIRROR moves the download. */
+/** Zig 0.16.0 for this machine; SPROUTD_ZIG overrides, SPROUTD_ZIG_ARCHIVE seeds its archive, SPROUTD_ZIG_MIRROR moves the download. */
 export async function zig(): Promise<string> {
   if (process.env.SPROUTD_ZIG) return process.env.SPROUTD_ZIG;
   const arch = process.arch === "arm64" ? "aarch64" : "x86_64";
@@ -225,7 +260,10 @@ export async function zig(): Promise<string> {
   const file = await archive(`${name}.tar.xz`, {
     url: zigDownloadUrl(name),
     sha256: ZIG_SHA256[key],
-    seeds: [join(CLI_CACHE, `zig-archive-${ZIG_VERSION}-${key}.tar.xz`)],
+    seeds: [
+      ...(process.env.SPROUTD_ZIG_ARCHIVE ? [process.env.SPROUTD_ZIG_ARCHIVE] : []),
+      join(CLI_CACHE, `zig-archive-${ZIG_VERSION}-${key}.tar.xz`),
+    ],
   });
   return join(extract(file, join(CACHE, name), name), "zig");
 }

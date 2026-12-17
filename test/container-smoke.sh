@@ -17,7 +17,8 @@
 #   5. slim: stopped and started again on the same state volume, the visit count goes on ("Visit 3."); `stop` ends it with exit status 0.
 # Any failure stops the script with a non-zero exit and the containers' logs on stderr.
 #
-# Environment: SMOKE_PORT (host port, default 18787), DOCKER (default docker), SMOKE_KEEP=1 (keep the scratch directory, containers and volumes).
+# Environment: SMOKE_PORT (host port, default 18787), DOCKER (default docker), SMOKE_KEEP=1 (keep the scratch directory, containers and volumes),
+# SPROUTD_ZIG_ARCHIVE (a verified Zig archive on the host to seed the first compile instead of downloading it).
 set -euo pipefail
 
 FULL=${1:-}
@@ -111,9 +112,16 @@ EOF
 chmod -R a+rX "$WORK/hello"
 for v in "${VOLS[@]}"; do "$DOCKER" volume create "$v" >/dev/null; done
 
+# A workflow may hand us the verified Zig archive so the first compile does not depend on ziglang.org;
+# the kit still checks it against its pinned SHA-256. The archive goes into the build container only.
+SEED_ARGS=()
+if [[ -n ${SPROUTD_ZIG_ARCHIVE:-} && -f $SPROUTD_ZIG_ARCHIVE ]]; then
+  SEED_ARGS=(-v "$SPROUTD_ZIG_ARCHIVE:/tmp/sproutd-zig-seed.tar.xz:ro" -e SPROUTD_ZIG_ARCHIVE=/tmp/sproutd-zig-seed.tar.xz)
+fi
+
 step "full: sproutd build compiles the app into the apps volume (the first compile downloads Zig into the cache volume)"
 "$DOCKER" run --rm --name "$ID-build" --memory 4g -v "$WORK/hello:/src:ro" -v "$ID-apps:/apps" -v "$ID-cache:/cache" \
-  "$FULL" build /src --out /apps/hello
+  ${SEED_ARGS[@]+"${SEED_ARGS[@]}"} "$FULL" build /src --out /apps/hello
 "$DOCKER" run --rm --entrypoint /bin/sh -v "$ID-apps:/apps:ro" "$FULL" -c 'ls -l /apps/hello && id -u' | tee "$WORK/ls.txt"
 grep -q module.so "$WORK/ls.txt" || die "the build left no module.so in /apps/hello"
 [[ $(tail -n 1 "$WORK/ls.txt") = 65532 ]] || die "the full image does not run as uid 65532"

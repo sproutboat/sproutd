@@ -194,9 +194,12 @@ hosts `hostTargets` names are `linux-x64`, `linux-arm64`, `macos-arm64` and
 `ziglang.org/download` does (the pinned SHA-256 is checked either way; a base
 with credentials, a query or a fragment in it is refused, since the download
 URL is printed), or
-`SPROUTD_ZIG` to a Zig 0.16.0 binary and skips the download. Every
-pinned-input download gives up after five minutes with a message naming the
-URL; `SPROUTD_DOWNLOAD_TIMEOUT_MS` changes that.
+`SPROUTD_ZIG` to a Zig 0.16.0 binary and skips the download, or
+`SPROUTD_ZIG_ARCHIVE` to a verified Zig archive on disk. Every pinned-input
+download gives up after five minutes per attempt with a message naming the
+URL (three attempts by default, retrying a timeout, a network error or an HTTP
+408/429/5xx); `SPROUTD_DOWNLOAD_TIMEOUT_MS` and `SPROUTD_DOWNLOAD_ATTEMPTS`
+change that.
 
 A macOS-hosted compile produces the same Linux module (x86-64 with the x86-64 kit, aarch64 with the arm64 kit) as a Linux-hosted
 one (same compiler, same target, same flags); whether the bytes are identical

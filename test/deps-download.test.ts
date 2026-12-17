@@ -2,7 +2,7 @@
 // take before it gives up with a message. Cheap: no outside network, and the timeout case talks
 // only to a loopback server that never answers.
 import { expect, test } from "bun:test";
-import { downloadPinnedArchive, downloadTimeoutMs, zigDownloadUrl } from "../build/deps";
+import { downloadAttempts, downloadPinnedArchive, downloadTimeoutMs, zigDownloadUrl } from "../build/deps";
 
 test("Zig downloads from ziglang.org by default", () => {
   expect(zigDownloadUrl("zig-x86_64-linux-0.16.0", undefined)).toBe(
@@ -66,13 +66,84 @@ test("a timeout that is not a positive number of milliseconds is refused by name
   }
 });
 
+test("a download is tried three times unless SPROUTD_DOWNLOAD_ATTEMPTS says otherwise", () => {
+  expect(downloadAttempts(undefined)).toBe(3);
+  expect(downloadAttempts("1")).toBe(1);
+  expect(downloadAttempts("10")).toBe(10);
+});
+
+test("an attempt count that is not a whole number from 1 to 10 is refused by name", () => {
+  for (const bad of ["", "0", "-1", "1.5", "soon", "11"]) {
+    expect(() => downloadAttempts(bad)).toThrow("SPROUTD_DOWNLOAD_ATTEMPTS");
+  }
+});
+
 test("a download from a server that never answers gives up at the timeout", async () => {
   const server = Bun.serve({ port: 0, fetch: () => new Promise<Response>(() => {}) });
   try {
     await expect(
-      downloadPinnedArchive("zig-x86_64-linux-0.16.0.tar.xz", `http://127.0.0.1:${server.port}/zig.tar.xz`, 50),
+      downloadPinnedArchive("zig-x86_64-linux-0.16.0.tar.xz", `http://127.0.0.1:${server.port}/zig.tar.xz`, 50, 1),
     ).rejects.toThrow("did not finish within 50 ms");
   } finally {
     server.stop(true);
+  }
+});
+
+test("a transient server error is retried, then the archive is returned", async () => {
+  let requests = 0;
+  const server = Bun.serve({
+    port: 0,
+    fetch() {
+      requests++;
+      if (requests === 1) return new Response("not yet", { status: 503 });
+      return new Response("zig bytes", { status: 200 });
+    },
+  });
+  try {
+    const bytes = await downloadPinnedArchive(
+      "zig-x86_64-linux-0.16.0.tar.xz",
+      `http://127.0.0.1:${server.port}/zig.tar.xz`,
+      1000,
+      3,
+      1,
+    );
+    expect(new TextDecoder().decode(bytes)).toBe("zig bytes");
+    expect(requests).toBe(2);
+  } finally {
+    server.stop(true);
+  }
+});
+
+test("a permanent HTTP answer is not retried, and exhausted retries say how many ran", async () => {
+  let requests = 0;
+  const server = Bun.serve({
+    port: 0,
+    fetch() {
+      requests++;
+      return new Response("missing", { status: 404 });
+    },
+  });
+  try {
+    const url = `http://127.0.0.1:${server.port}/zig.tar.xz`;
+    await expect(downloadPinnedArchive("zig-x86_64-linux-0.16.0.tar.xz", url, 50, 3, 1)).rejects.toThrow("HTTP 404");
+    expect(requests).toBe(1);
+  } finally {
+    server.stop(true);
+  }
+  let failures = 0;
+  const failing = Bun.serve({
+    port: 0,
+    fetch() {
+      failures++;
+      return new Response("unavailable", { status: 502 });
+    },
+  });
+  try {
+    await expect(
+      downloadPinnedArchive("zig-x86_64-linux-0.16.0.tar.xz", `http://127.0.0.1:${failing.port}/zig.tar.xz`, 50, 2, 1),
+    ).rejects.toThrow("gave up after 2 attempts");
+    expect(failures).toBe(2);
+  } finally {
+    failing.stop(true);
   }
 });

@@ -156,9 +156,11 @@ try {
   check("a port is opened by the verb, then answers", (await admin(sock, `app-port c ${P3}`)) === "ok" && (await get(P3, "a.test")).body === "app c");
   check("an app can move: the new port first, then the old is closed", (await admin(sock, `app-port c ${P4}`)) === "ok" && (await get(P4)).body === "app c" && (await until(async () => (await get(P3)).status === 0, 5000)));
   check("`app-port ID -` closes the port; the others and the main listener stay", (await admin(sock, "app-port c -")) === "ok" && (await until(async () => (await get(P4)).status === 0, 5000)) && (await get(P1)).body === "app a" && (await get(main, "c.test")).body === "app c");
-  const portsFile = join(state, "data/.sproutd/ports"), appsFile = join(state, "data/.sproutd/apps");
+  const portsFile = join(state, "data/.sproutd/ports"), appsFile = join(state, "data/.sproutd/apps"), configFile = join(state, "data/.sproutd/config");
+  // The daemon saves its state on its 100 ms tick, after the admin reply: wait for the saved bytes, not just the files.
+  const savedWithoutC = `a ${P1}\nb ${P2}\n`;
   check("the open ports are kept for a restart in a file of its own; the saved apps and config files have no port word (an older generation refuses one)",
-    await until(() => existsSync(portsFile) && existsSync(appsFile), 5000) && readFileSync(portsFile, "utf8") === `a ${P1}\nb ${P2}\n` && !/^(app-port|port) /m.test(readFileSync(appsFile, "utf8")) && !/^(app-port|port) /m.test(readFileSync(join(state, "data/.sproutd/config"), "utf8")),
+    await until(() => existsSync(portsFile) && existsSync(appsFile) && readFileSync(portsFile, "utf8") === savedWithoutC && !/^(app-port|port) /m.test(readFileSync(appsFile, "utf8")) && !/^(app-port|port) /m.test(readFileSync(configFile, "utf8")), 10000),
     existsSync(portsFile) ? readFileSync(portsFile, "utf8") : "no ports file");
 
   // SIGHUP: the config swaps the two ports and gives c one; apps the config names follow it when their line changes.

@@ -121,6 +121,16 @@ jobs:
       - name: Pack compile kit
         run: bun build/kit.ts out/ci "${GITHUB_REF_NAME#v}"
 
+      # The gate and image smoke jobs seed this verified archive into the first compile, so a slow
+      # ziglang.org download cannot fail a release; build/deps.ts checks it against its pinned SHA-256.
+      - name: Upload verified Zig archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: zig-archive-${{ matrix.arch }}
+          path: .sproutd-cache/archives/zig-*-linux-0.16.0.tar.xz
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Upload release artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -371,12 +381,22 @@ jobs:
         with:
           node-version: 22
 
+      - name: Download verified Zig archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: zig-archive-${{ matrix.arch }}
+          path: zig-seed
+
       - name: "Gate: install published release and serve real apps"
         env:
           TAG: ${{ github.ref_name }}
           # The installer is fetched from the tagged commit, not from main or from the site.
           GATE_REF: ${{ github.sha }}
-        run: bash test/release-gate.sh "${TAG#v}"
+        run: |
+          set -eu
+          seed=$(find zig-seed -maxdepth 1 -name 'zig-*-linux-0.16.0.tar.xz' -print -quit)
+          test -n "$seed" || { echo "::error::the verified Zig archive is missing"; exit 1; }
+          SPROUTD_ZIG_ARCHIVE="$PWD/$seed" bash test/release-gate.sh "${TAG#v}"
 
   # The container images, per architecture on a runner of that architecture (no emulation), built from the release's own tarball and kit.
   # Each image is built and tested (test/container-smoke.sh: compile with the full image, serve with the slim one, a read-only root file system,
@@ -414,6 +434,12 @@ jobs:
           name: sproutd-linux-${{ matrix.arch }}
           path: dist
 
+      - name: Download verified Zig archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: zig-archive-${{ matrix.arch }}
+          path: zig-seed
+
       # A builder that can push by digest. BuildKit is pinned by the digest of its image index (moby/buildkit v0.26.0).
       - name: Set up the builder
         run: docker buildx create --name sproutd --driver docker-container --driver-opt image=moby/buildkit:v0.26.0@sha256:93da6a53287490dd3b35952f73a109654ed9f260f2e6434db925125fa3ac6b2a --use
@@ -427,7 +453,11 @@ jobs:
           docker image ls sproutd-release
 
       - name: Smoke test full and slim images
-        run: bash test/container-smoke.sh sproutd-release:full sproutd-release:slim
+        run: |
+          set -eu
+          seed=$(find zig-seed -maxdepth 1 -name 'zig-*-linux-0.16.0.tar.xz' -print -quit)
+          test -n "$seed" || { echo "::error::the verified Zig archive is missing"; exit 1; }
+          SPROUTD_ZIG_ARCHIVE="$PWD/$seed" bash test/container-smoke.sh sproutd-release:full sproutd-release:slim
 
       - name: Push full and slim images by digest
         run: |
@@ -512,15 +542,23 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
+      - name: Download verified Zig archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: zig-archive-${{ matrix.arch }}
+          path: zig-seed
+
       - name: "Gate: pull the published images and run the smoke test"
         run: |
           set -eu
           VERSION="${TAG#v}"
+          seed=$(find zig-seed -maxdepth 1 -name 'zig-*-linux-0.16.0.tar.xz' -print -quit)
+          test -n "$seed" || { echo "::error::the verified Zig archive is missing"; exit 1; }
           printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$REGISTRY_USER" --password-stdin
           docker pull "${IMAGE}:${VERSION}"
           docker pull "${IMAGE}:${VERSION}-slim"
           docker image ls "${IMAGE}"
-          bash test/container-smoke.sh "${IMAGE}:${VERSION}" "${IMAGE}:${VERSION}-slim"
+          SPROUTD_ZIG_ARCHIVE="$PWD/$seed" bash test/container-smoke.sh "${IMAGE}:${VERSION}" "${IMAGE}:${VERSION}-slim"
 
   # A final release whose gates passed becomes GitHub's "latest", which is what `install.sh` installs when it is not told a version. It was
   # published with --latest=false, so users never get a final before its gates have passed. A candidate never reaches this job.

@@ -136,8 +136,11 @@ Each release publishes two images to `ghcr.io/sproutboat/sproutd` (docs/containe
   `docker stop`, state kept across a restart), and only then pushed, by digest. `images-manifest` joins the two digests under the version tags.
 - The image gate pulls the published tags on a runner of each architecture and runs the same smoke test against them.
 - `:latest` and `:slim` move in `mark-latest-images`, only for a final release and only after both gates passed. A release candidate has its version tags only.
-- A package GitHub creates is private until it is made public: after the first release that publishes it, set `sproutd` public in the package settings
-  (Package settings, Danger zone, Change visibility). Nothing in the workflow can do that.
+- A package GitHub creates is private until it is made public: after the first release that publishes it, set `sproutd` public as an org owner
+  with `gh api --method PATCH /orgs/sproutboat/packages/container/sproutd -f visibility=public` (or open
+  `https://github.com/orgs/sproutboat/packages/container/sproutd/settings`, Danger zone, Change visibility, Public). Check
+  `gh api /orgs/sproutboat/packages/container/sproutd --jq .visibility` prints `public` and that an anonymous GHCR token can read the tag.
+  Nothing in the workflow can change the visibility; the release and image gates use `GITHUB_TOKEN`, so they pass while it is still private.
 - On pull requests `ci.yml` builds both images for both architectures from the packed release files and runs the same smoke test, with nothing pushed.
 - The Dockerfiles pin their base images (`debian:bookworm-slim`, `gcr.io/distroless/base-debian12:nonroot`) by the digest of the multi-arch index, and Bun by the version and SHA-256 in
   `scripts/install.sh`. To move a base, change the digest in both Dockerfiles; `docker buildx imagetools inspect IMAGE:TAG` prints it.

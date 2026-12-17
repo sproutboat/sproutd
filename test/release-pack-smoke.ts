@@ -103,9 +103,12 @@ try {
   const port = 20000 + Math.floor(Math.random() * 20000);
   const logFile = join(work, "serve.log");
   const logFd = Bun.file(logFile).writer();
+  // The workflow may seed the verified Zig archive (SPROUTD_ZIG_ARCHIVE) so a slow ziglang.org download
+  // cannot fail this smoke; build/deps.ts still checks the archive against its pinned SHA-256.
+  const zigSeed = process.env.SPROUTD_ZIG_ARCHIVE ? { SPROUTD_ZIG_ARCHIVE: process.env.SPROUTD_ZIG_ARCHIVE } : {};
   server = spawn(sproutd, ["serve", "--state", join(work, "state"), "--listen", `127.0.0.1:${port}`, app], {
     stdio: ["ignore", "pipe", "pipe"],
-    env: { PATH: process.env.PATH ?? "", HOME: home },
+    env: { PATH: process.env.PATH ?? "", HOME: home, ...zigSeed },
   });
   let log = "";
   const onData = (d: Buffer) => {
