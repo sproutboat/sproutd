@@ -12,6 +12,7 @@
 //   soak         once, last: status, totals, and per metric the start, end, delta, maximum and least-squares slope per hour
 // A run shorter than half an hour is a harness check: its slopes are noise and the summary says so.
 import { appendJsonl, round, sample, sleep } from "./lib.ts";
+import { SCHEMA_VERSION } from "./schema.ts";
 import { type Ctx, PATH_HOT, errorPct, fdsAndThreads, growth, optNum, runLoadgen, slopePerHour } from "./stage-lib.ts";
 
 export const SHORT_SOAK_SECS = 1800;
@@ -22,7 +23,7 @@ export async function soak(ctx: Ctx, args: string[]) {
   const sampleSecs = optNum(args, "--sample-secs", 10), windowSecs = optNum(args, "--window-secs", 60);
   const skip = optNum(args, "--skip-secs", Math.max(windowSecs, Math.round(secs * 0.1)));
   const maxErr = optNum(args, "--max-error-pct", 50), badLimit = optNum(args, "--bad-windows", 3);
-  const base = { engine: ctx.engine, route: ctx.route, trial: ctx.trial };
+  const base = { schema: SCHEMA_VERSION, engine: ctx.engine, route: ctx.route, trial: ctx.trial };
   const s = await ctx.startApp(ctx.route);
   const samples: Record<string, number>[] = [], windows: any[] = [];
   let status = "passed", error: string | undefined, badRun = 0, summary: any, t0 = 0;
@@ -45,7 +46,7 @@ export async function soak(ctx: Ctx, args: string[]) {
     const lg = runLoadgen(ctx, s, "app", PATH_HOT, { conns, secs, warm: 2, rate: rate || undefined, interval: windowSecs }, (w) => {
       const row = {
         kind: "soak-window", ...base, window: w.interval, t: round(w.t, 1), ok: w.ok, bad: w.badStatus, errors: w.errors, dropped: w.dropped ?? 0,
-        rps: round(w.rps, 0), p50: w.p50ms, p99: w.p99ms, p999: w.p999ms, max: w.maxms, errorPct: errorPct({ ok: w.ok, bad: w.badStatus, errors: w.errors, dropped: w.dropped ?? 0 }),
+        rps: round(w.rps, 0), p50: w.p50ms, p95: w.p95ms ?? null, p99: w.p99ms, p999: w.p999ms, max: w.maxms, errorPct: errorPct({ ok: w.ok, bad: w.badStatus, errors: w.errors, dropped: w.dropped ?? 0 }),
       };
       appendJsonl(ctx.out, row);
       windows.push(row);

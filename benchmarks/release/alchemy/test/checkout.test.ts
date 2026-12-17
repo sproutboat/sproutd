@@ -3,7 +3,7 @@
 // the archive up.ts writes holds the committed files and none of the other ones, an untracked path stops the run before
 // anything is packed or deployed, and the summary line is the packer's own.
 //
-// Offline and cheap: every test builds a throwaway git repository in a temp directory and copies the five scripts `up.ts`
+// Offline and cheap: every test builds a throwaway git repository in a temp directory and copies the scripts `up.ts`
 // imports into it, so the real checkout is never packed, no token is used and nothing reaches Hetzner (the deploy the stub
 // CLI answers and the sweep run against `offline-hetzner.ts`, the same preload the plan test uses).
 import { describe, expect, test } from "bun:test";
@@ -79,7 +79,7 @@ function upTree(): string {
   const dir = mkdtempSync(join(tmpdir(), "ds-bench-uptree-"));
   const out = join(dir, "benchmarks/release");
   mkdirSync(join(out, "alchemy"), { recursive: true });
-  for (const file of ["up.ts", "tarball.ts", "versions.ts"]) copyFileSync(join(releaseDir, file), join(out, file));
+  for (const file of ["up.ts", "tarball.ts", "versions.ts", "schema.ts"]) copyFileSync(join(releaseDir, file), join(out, file));
   for (const file of ["hetzner.ts", "labels.ts", "teardown.ts"]) copyFileSync(join(releaseDir, "alchemy", file), join(out, "alchemy", file));
   // Exists, so up.ts's install check passes; exits 0 for deploy and destroy, so the run reaches its teardown.
   write(join(out, "alchemy/node_modules/alchemy/bin/alchemy.js"), "process.exit(0);\n");

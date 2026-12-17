@@ -4,6 +4,7 @@
 import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { median, readJsonl, round } from "./lib.ts";
+import { SCHEMA_VERSION } from "./schema.ts";
 import { CPU_WORKLOADS } from "./versions.ts";
 
 const dir = resolve(process.argv[2] ?? "results");
@@ -18,7 +19,7 @@ const table = (head: string[], body: (string | number)[][]) => [`| ${head.join("
 const E = ["sproutd", "workerd", "rivet"];
 const run = existsSync(join(dir, "run.json")) ? JSON.parse(readFileSync(join(dir, "run.json"), "utf8")) : undefined;
 const out: string[] = [];
-const summary: Record<string, unknown> = { run, generatedAt: new Date().toISOString(), sections: {} };
+const summary: Record<string, unknown> = { schemaVersion: SCHEMA_VERSION, run, generatedAt: new Date().toISOString(), sections: {} };
 const section = (name: string, data: unknown) => ((summary.sections as Record<string, unknown>)[name] = data);
 if (run) {
   out.push(`# Release benchmark results`, "", `Run ${run.startedAt} · profile \`${run.profile}\` · commit \`${String(run.source?.commit ?? "").slice(0, 12)}\`${run.source?.dirty ? " (dirty tree)" : ""}`, "");

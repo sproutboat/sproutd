@@ -3,6 +3,7 @@
 //
 //   bun benchmarks/release/up.ts                       # full run, ccx33 in fsn1 (about 2.5 h, about EUR 0.25)
 //   bun benchmarks/release/up.ts --profile smoke       # every stage at small sizes, about 20 min
+//   bun benchmarks/release/up.ts --trials 5            # more repeats for the variance columns (default: full 3, smoke 1)
 //   bun benchmarks/release/up.ts --engine rivet        # the separate single-box Rivet stack (alchemy/rivet-stack.ts)
 //   bun benchmarks/release/up.ts --plan                # print what would be created; no box, no SSH, read-only token enough
 //   HCLOUD_TOKEN=... bun benchmarks/release/up.ts --type ccx43 --location hel1
@@ -17,6 +18,7 @@
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { PINS, PRICE_EUR_PER_HOUR } from "./versions.ts";
+import { parseTrials, sha256File } from "./schema.ts";
 import { packCheckout } from "./tarball.ts";
 import { KINDS, sweepByLabel, type SweepReport } from "./alchemy/hetzner.ts";
 import { expiresAt, runSelector } from "./alchemy/labels.ts";
@@ -47,6 +49,14 @@ if (!["full", "smoke"].includes(profile)) {
 }
 const limit = arg("--limit", profile === "smoke" ? "120" : "0");
 const extra = arg("--extra", profile === "smoke" ? "0" : String(2));
+const trialsArg = arg("--trials", process.env.BENCH_TRIALS || "");
+try {
+  if (trialsArg !== "") parseTrials(profile, trialsArg);
+} catch (error) {
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exit(2);
+}
+const trials = trialsArg;
 const stages = arg("--stages", "");
 const appSet = arg("--app-set", process.env.BENCH_APP_SET || "synthetic");
 if (!["synthetic", "survey"].includes(appSet)) {
@@ -83,12 +93,14 @@ if (!process.env.HCLOUD_TOKEN) {
 // reproducible from the commit it records. A dirty tree is refused rather than packed: an untracked `.env` or key file is
 // exactly what must never ship. A plan packs nothing: it is read-only, ships no tarball and must work from any checkout state.
 const tarball = join(results, "checkout.tgz");
+let tarballSha256 = "";
 mkdirSync(results, { recursive: true });
 if (!plan) {
   try {
     const packed = packCheckout({ root, out: tarball });
+    tarballSha256 = sha256File(packed.tarball);
     console.log(
-      `checkout: ${packed.files} committed files, ${(packed.bytes / 1e6).toFixed(1)} MB -> ${packed.tarball} (commit ${packed.commit.slice(0, 12)})`,
+      `checkout: ${packed.files} committed files, ${(packed.bytes / 1e6).toFixed(1)} MB -> ${packed.tarball} (commit ${packed.commit.slice(0, 12)}, sha256 ${tarballSha256.slice(0, 16)}…)`,
     );
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
@@ -109,11 +121,13 @@ const env = {
   BENCH_PROFILE: profile,
   BENCH_LIMIT: limit,
   BENCH_EXTRA: extra,
+  BENCH_TRIALS: trials,
   BENCH_STAGES: stages,
   BENCH_RIVET_STAGES: stages || "routes,ramp",
   BENCH_ENGINE: engine,
   BENCH_APP_SET: appSet,
   BENCH_TARBALL: tarball,
+  BENCH_TARBALL_SHA256: tarballSha256,
   BENCH_RESULTS_DIR: results,
   BENCH_TIMEOUT_MINUTES: String(timeoutMinutes),
   BENCH_EXPIRES: expires,

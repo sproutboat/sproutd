@@ -44,6 +44,9 @@ func main() {
 	warm := flag.Duration("warm", 2*time.Second, "warm-up duration, not counted")
 	path := flag.String("path", "/", "request path")
 	expect := flag.Int("expect", 200, "expected status")
+	rate := flag.Int("rate", 0, "open-loop arrivals per second (0 = closed loop)")
+	queue := flag.Int("queue", 100000, "open-loop queue depth; arrivals with no slot are dropped")
+	intervalStart := flag.Duration("interval", 0, "open-loop window line interval (0 = summary only)")
 	flag.Var(&headers, "H", "extra request header")
 	flag.Var(&targets, "target", "host:port or host:port|HostHeader")
 	flag.Parse()
@@ -64,6 +67,15 @@ func main() {
 	if len(ts) == 0 {
 		fmt.Fprintln(os.Stderr, "no target")
 		os.Exit(2)
+	}
+	if *rate > 0 {
+		if *intervalStart < 0 {
+			fmt.Fprintln(os.Stderr, "-interval must not be negative")
+			os.Exit(2)
+		}
+		res := runOpen(ts, *c, *rate, *queue, *d, *warm, *intervalStart, *expect)
+		json.NewEncoder(os.Stdout).Encode(res)
+		return
 	}
 	var phase atomic.Int32 // 0 warm, 1 measure, 2 stop
 	var okc, bad, errc, all atomic.Int64
@@ -143,8 +155,12 @@ func main() {
 		}
 		return float64(lats[int(float64(len(lats)-1)*p)].Microseconds()) / 1000
 	}
+	maxms := 0.0
+	if len(lats) > 0 {
+		maxms = float64(lats[len(lats)-1].Microseconds()) / 1000
+	}
 	out := map[string]any{"ok": okc.Load(), "all": all.Load(), "badStatus": bad.Load(), "errors": errc.Load(), "secs": el, "rps": float64(okc.Load()) / el,
-		"p50ms": pct(.5), "p99ms": pct(.99), "c": *c, "targets": len(ts)}
+		"p50ms": pct(.5), "p95ms": pct(.95), "p99ms": pct(.99), "p999ms": pct(.999), "maxms": maxms, "c": *c, "targets": len(ts)}
 	json.NewEncoder(os.Stdout).Encode(out)
 }
 

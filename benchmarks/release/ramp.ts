@@ -13,6 +13,7 @@
 // row that trips the stop rule is kept and carries `stop`. The server is one core (the hot-app stage's pinning) and the client
 // runs on its own CPUs, as in the `load` stage; `clientBusyPct` near the top means the step measured the client.
 import { appendJsonl, cpuUsec, round, sample } from "./lib.ts";
+import { SCHEMA_VERSION } from "./schema.ts";
 import { type Ctx, PATH_HOT, busyPct, errorPct, fdsAndThreads, nofile, optNum, parseLadder, portRange, runLoadgen, statCpu, stopReason } from "./stage-lib.ts";
 
 /** A client core average above this means the step is probably limited by the load generator, not the server. */
@@ -31,7 +32,7 @@ export async function ramp(ctx: Ctx, args: string[]) {
   const ladder = mode === "closed" ? parseLadder(opt("--ladder", "32,64,128,256,512,1024")) : [];
   const fracs = opt("--fracs", "0.25,0.5,0.75,0.9,1,1.1,1.25").split(",").map(Number);
   const ratesArg = opt("--rates", "auto");
-  const base = { kind: "ramp", engine: ctx.engine, route: ctx.route, trial: ctx.trial, mode, stepSecs };
+  const base = { schema: SCHEMA_VERSION, kind: "ramp", engine: ctx.engine, route: ctx.route, trial: ctx.trial, mode, stepSecs };
   const s = await ctx.startApp(ctx.route);
   let stop: string | undefined, steps = 0;
   try {
@@ -60,6 +61,7 @@ export async function ramp(ctx: Ctx, args: string[]) {
         offeredRps: rate ? round((j.offered ?? 0) / j.secs, 0) : null,
         rps: round(j.rps, 0),
         p50: j.p50ms,
+        p95: j.p95ms ?? null,
         p99: j.p99ms,
         p999: j.p999ms ?? null,
         max: j.maxms ?? null,

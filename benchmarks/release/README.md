@@ -13,6 +13,9 @@ bun install --frozen-lockfile
 # the one command (a full run: about 2 to 2.5 hours, about EUR 0.25 at list price)
 HCLOUD_TOKEN=... bun benchmarks/release/up.ts
 
+# more repeats for variance: --trials N (full default 3, smoke default 1; ramp uses the same count)
+HCLOUD_TOKEN=... bun benchmarks/release/up.ts --trials 5
+
 # smaller sizes, every stage, about 15 minutes: what the harness itself is verified with
 HCLOUD_TOKEN=... bun benchmarks/release/up.ts --profile smoke
 
@@ -33,11 +36,11 @@ keeps `.env*` and `.dev.vars*` out of git in the first place.
 | --- | --- | --- |
 | `sizes` | engine binary, runtime libraries, one app module, workerd binary, one Worker source | once |
 | `mem` | memory of 1, 100 and 1,000 apps awake under a 4 GiB cap (no pressure) | 3 trials |
-| `ladder-*` | apps awake in 1,536 MiB and 3,072 MiB; the pre-registered rule is 3 of 3 trials pass | steps of 50 / 100 |
-| `cold` | spawn the server to the first correct answer, one app | 100 spawns x 3 |
-| `wake` | a reaped sproutd app woken by a request; workerd's nearest is a Dynamic Worker loaded per request | 1,000 apps x 3 |
-| `load` | one hot app, 32 keep-alive connections: a trivial route and a heavier route | 3 x 10 s x 3 |
-| `noisy` | hello timed while four clients run `fib(30)` on another app on the same core | 10 s x 3 |
+| `ladder-*` | apps awake in 1,536 MiB and 3,072 MiB; the pre-registered rule is every trial passes (3 of 3 by default) | steps of 50 / 100 |
+| `cold` | spawn the server to the first correct answer, one app; p50/p95/p99 | 100 spawns x 3 |
+| `wake` | a reaped sproutd app woken by a request; workerd's nearest is a Dynamic Worker loaded per request; p50/p95/p99 | 1,000 apps x 3 |
+| `load` | one hot app, 32 keep-alive connections: a trivial route and a heavier route; p50/p95/p99 and error rate | 3 x 10 s x 3 |
+| `noisy` | hello timed while four clients run `fib(30)` on another app on the same core; p50/p95/p99 | 10 s x 3 |
 | `noisy-wide` | hello timed while N apps run `fib(30)` on the same core (N = 1, 4, 8), or while one app holds its memory limit | 10 s x 3 |
 | `cpu` | 18 CPU-heavy workloads from study 117, one request at a time, every answer checked | 5 warm-up + 40 x 3 |
 | `idle` | 100 awake but idle apps for 60 s; sproutd also with 1,000 asleep apps | 3 trials |
@@ -64,13 +67,23 @@ The smoke profile compiles 120 programs and cuts every stage to small sizes (1 t
 
 `benchmarks/release/results/<run-id>/` contains:
 
-- `results/run.json` — host (CPU model, kernel, memory, Hetzner server id), pins, Bun/workerd/go versions, git commit and dirty
-  flag, and the generation's four digests with `matchesExpected`.
-- `results/<stage>.jsonl` — one JSON row per trial, the raw data. `status: passed` means every answer was correct and the scope
-  saw no OOM kill; `server-killed`, `incorrect`, `oom-killed` and `error` are all failures with their evidence attached.
-- `results/summary.json` — the same numbers as structured data, section by section.
-- `results/summary.md` — the tables. Every cell is the median of the trials, with the lowest and highest in brackets.
+- `results/run.json` — `schemaVersion`, `runId`, `trials`, host (CPU model, kernel, memory, Hetzner server id), pins,
+  observed Bun/workerd/go versions, git commit and dirty flag, checkout tarball SHA-256, the generation's digests with
+  `matchesExpected`, and the `repro` commands.
+- `results/<stage>.jsonl` — one JSON row per trial/round/step, the raw data. Every row has `schema`, timing
+  (`startedAt`, `finishedAt`, `durationMs`), p95 where it is computed, and explicit error fields. `status: passed` means
+  every answer was correct and the scope saw no OOM kill; `server-killed`, `incorrect`, `oom-killed` and `error` are all
+  failures with their evidence attached.
+- `results/timings.jsonl` — wall-clock rows for each remote step (setup, build, compile/deploy, payload, run, summary) and
+  each stage.
+- `results/summary.json` / `results/summary.md` — structured and tabular summaries. Every cell is the median of the trials,
+  with the lowest and highest in brackets.
+- `results/SHA256SUMS` — hashes of `run.json`, `finished.json` and every `*.jsonl`.
 - `run.log` — the harness log (setup, build, compile, every stage line), `build.json` / `scan.log` — build and compile evidence.
+
+The full field list is in `SCHEMA.md`; the methodology, variance definitions, labels and per-release regression check are in
+`METHODOLOGY.md`. `bun benchmarks/release/compare.ts BASE RESULTS [--threshold 5] [--json]` compares two runs per metric
+and engine and flags regressions outside the threshold while keeping noisy cells visible.
 
 The unit that survives scrutiny is **apps awake per box**, not memory per app: workerd's large fixed cost matters less on a
 bigger box, and sproutd's saved module copies are page cache. The page should lead with the density rows, put the losses
@@ -108,8 +121,8 @@ Fairness rules, fixed before the run:
   `appsets/survey/README.md` for the contract, the pins and what that mode does and does not check.
 - **Same client.** Density, cold, wake, CPU and idle use the Bun driver; routes and the noisy neighbour use the Go closed-loop
   load generator in `test/wonder-bench/loadgen`. The client is pinned off the server's core.
-- **The rule is fixed before the run.** An engine keeps N apps awake in a cap when 3 of 3 trials pass. The step above is reported
-  with its own score.
+- **The rule is fixed before the run.** An engine keeps N apps awake in a cap when every trial at that count passes (3 of 3 in
+  the default full profile; `--trials N` uses N of N). The step above is reported with its own score.
 - **What is not comparable is labelled.** The wake row compares a reaped process with a Dynamic Worker loader that keeps what it
   loads. workerd's bare one-line Worker has no sproutd counterpart. Nothing here measures TLS, storage, cost, or many busy apps.
 
@@ -122,7 +135,7 @@ B=/srv/sproutd-bench SRC=$PWD bash benchmarks/release/remote.sh all
 ```
 
 or step by step (`setup`, `build`, `compile`, `payload`, `run`, `summary`). `PROFILE=smoke LIMIT=120 EXTRA=0` gives the small
-run. `APP_SET=survey SURVEY_APPS=/srv/sproutd-bench/memsurvey-apps` runs the memory, apps-per-box and cold-start stages on the
+run; `TRIALS=5` overrides repeats. `APP_SET=survey SURVEY_APPS=/srv/sproutd-bench/memsurvey-apps` runs the memory, apps-per-box and cold-start stages on the
 survey's real apps instead (the tree has to be prepared first, per `appsets/survey/README.md`); its density stage is one ladder
 per cap (768M, 1536M, 3072M, `--survey-caps` to change them) starting at the whole set and stepping down by five
 (`--survey-step`), so "apps per box" is a row for the real apps at each cap. The steps keep an existing

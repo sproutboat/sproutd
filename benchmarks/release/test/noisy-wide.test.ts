@@ -38,9 +38,9 @@ test("the memory configuration starts hello and the ballast, and asks the ballas
   expect(ballastPath(96)).toBe("/proof?x=96");
 });
 
-test("the row's latency stats are n, p50, p99 and max", () => {
-  expect(stats([1, 2, 3, 4])).toEqual({ n: 4, p50: 2, p99: 4, max: 4 });
-  expect(stats([5])).toEqual({ n: 1, p50: 5, p99: 5, max: 5 });
+test("the row's latency stats are n, p50, p95, p99 and max", () => {
+  expect(stats([1, 2, 3, 4])).toEqual({ n: 4, p50: 2, p95: 4, p99: 4, max: 4 });
+  expect(stats([5])).toEqual({ n: 1, p50: 5, p95: 5, p99: 5, max: 5 });
   const empty = stats([]);
   expect(empty.n).toBe(0);
   expect(Number.isNaN(empty.p50)).toBe(true);

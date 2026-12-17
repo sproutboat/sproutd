@@ -1,0 +1,115 @@
+# Release benchmark methodology
+
+This is the methodology behind `benchmarks/release/` and the public `/docs/benchmarks` page. It describes what the
+harness measures, how repeats are summarized, which labels every published number must carry, and how a release's run
+is checked against the previous one. The harness code and `SCHEMA.md` are the source for the field names.
+
+## Question and scope
+
+The primary question is how many small Worker-style apps one Linux box can keep awake and how much memory and idle CPU
+they cost, comparing sproutd (open mode, `sandbox open`, rlimits only, `boot lazy`, default `versions-keep 10`) with a
+pinned workerd on the same box. Secondary rows measure cold start, wake from sleep, throughput on one hot app, noisy
+neighbours, 18 CPU-heavy workloads, idle cost, artifact sizes, ramp and soak.
+
+Not measured on this page: TLS, storage, cost per request, many busy apps, managed-platform behaviour. Ratios of
+measured numbers to allocated caps are never published. workerd's Dynamic Worker loader is labelled as its nearest
+equivalent to a reaped sproutd app, not as the same mechanism.
+
+## Hardware, versions and pinning
+
+One rented Hetzner `ccx33` in `fsn1` (8 dedicated vCPUs, 32 GiB) per run, created and deleted by one command. `versions.ts`
+is the single pin file: Bun 1.4.4, workerd `1.20261203.1` (compatibility date 2026-11-01), Go 1.22.2, Ubuntu 24.04 and
+the CPU layout. Go, Bun and workerd are downloaded from their publishers and checked against SHA-256, and `check-pins.ts`
+refuses a box with a different Bun, workerd or Go. `up.ts` packs `git archive HEAD`, refuses a dirty tree, and records the
+tarball SHA-256 in `run.json`.
+
+Every server runs in its own `systemd-run --user --scope` with `MemoryMax`, `MemorySwapMax=0` and `CPUQuota`, pinned with
+`taskset` to CPU 2 (sibling left idle); clients run on CPUs 4 to 7 and the driver on 0 to 1. The harness reads back
+`memory.max` and `memory.swap.max` and refuses a run whose cap was not applied. Both engines run on the same box, one at a
+time, with the same apps (the density corpus handlers, or the survey set; workerd receives the same body as a plain module
+Worker), the same memory caps and the same client. The expected answer for every synthetic program is computed by Bun in
+`prepare`, never trusted from either engine.
+
+Changing any pin is a benchmark change: bump workerd and say the date in the result, do not silently update it between
+engines. Docker/container packages, cloud provider pricing and kernel drift are recorded in the manifest, not assumed.
+
+## Stages and timing
+
+`run.ts` runs stages in order with engines interleaved A B A B and one fresh `bench.ts` process per trial. The one-command
+entry is `up.ts`; `remote.sh` runs the same steps by hand. Each remote step and each stage writes a wall-clock row to
+`results/timings.jsonl` (`startedAt`, `finishedAt`, `durationMs`, exit code). The `compile` step is the deploy/compile cost
+(specs, scan, pack, dynamic apps); `build` is the generation build. Density rows split `serverReadyMs` (spawn to server
+ready) from `warmAppsMs` and keep `readyMs` for the whole warm-up. Cold rows are spawn to the first correct answer, one
+app, no scope.
+
+`--trials N` overrides the repeat count (full default 3, smoke default 1; ramp uses the same count, soak stays at its
+explicit 1 hour per engine). Each trial is a separate process; a stage that already has rows is skipped, and `--force`
+re-runs. The full stage list and profile sizes are in `README.md` and `run.ts`.
+
+## Aggregation and variance
+
+For every metric `page.ts` computes one number per trial (the median of that trial's rounds when a trial has rounds), then
+`stat()` over trials:
+
+- `median` is the reported cell number; `min` and `max` are printed in brackets; `n` is the trial count.
+- `mean`, sample `sd` (n-1), coefficient of variation `cv = sd / |median|`, `q1`, `q3`, `iqr` and `spread =
+  (max - min) / |median|` are recorded in the structured stat and exposed by `compare.ts --json`.
+- A cell is marked `noisy` when `spread > 25%` (strictly above); one trial is never noisy; a median of 0 is noisy when the
+  repeats differ. The rule lives in `stats.ts` and `noisyRuleText()` prints the same words on the page.
+- A failed trial is not folded into the median. Its count and status are shown beside the cell; for `load` rounds, the
+  page states how many rounds per engine were excluded and how many errors, bad statuses or wrong bodies they carried.
+- Density ladders keep the fixed rule: an engine keeps N apps awake in a cap when every trial at that count passed
+  (3 of 3 in the default full profile); the step above is reported with its own score. With `--trials 5` the rule is 5 of
+  5 consistently, and the page prints `n`.
+- Wake and cold rows report `p50`, `p95` and `p99` (with `max` for wake); wake-from-sleep p50/p95 are first-class page
+  metrics. CPU rows add `p95` beside `p50`, min and max. Latency error rates are explicit (`errorPct`, `wrongCount`,
+  `neighbourErrorPct`, `load.errorPct`).
+
+Longer runs than 3 trials are for variance estimates on the summary page or a release comparison, not a way to change
+the rule mid-run.
+
+## Every hero number carries its label
+
+A number shown on the site or docs page must carry the run date (UTC), the engine versions (sproutd generation or commit
+and workerd release), the box/profile and app set, `versions-keep` where relevant, the sample size `n` and the spread
+(`min-max` plus `noisy` when marked). The page generator reads all of these from `run.json`, the rows and the metric
+stat; hand-typed versions or figures are avoided. The site's runtime comparison JSON is a separate schema 1 artifact
+from the CLI v0.60.0 comparison and must not be mixed with a sproutd release run.
+
+## Reproducibility and raw evidence
+
+- `run.json` records pins, observed toolchain versions, host identity, source commit, checkout tarball SHA-256, generation
+  digests and the exact commands.
+- Raw rows are JSONL, one row per trial/round/step, with row timing and error evidence.
+- `sizes` hashes the pinned binaries and built app module; `SHA256SUMS` covers `run.json`, `finished.json` and every
+  `*.jsonl` in the results directory. `checkout.tgz` sits beside `results/`.
+- Results are only published from a clean committed tree. A developer rerun on newer workerd is a new snapshot, not a
+  correction of an older one.
+
+## Regression tracking per release
+
+`bun benchmarks/release/compare.ts BASE_RESULTS CANDIDATE_RESULTS [--threshold 5] [--json]` reads both directories with
+the page's own metric builders and emits per-metric, per-engine deltas with regression flags (worse beyond the threshold
+in the metric's direction) and noisy flags; the JSON carries each run's date, commit, workerd version, profile and trial
+count. Use it after each release or performance pass on the same pinned box and toolchain, and attach the comparison to
+the release notes rather than editing old published tables. A single shared cloud VM moves a few percent, so treat
+changes inside the noise band and flagged noisy cells as unresolved until a repeat confirms them.
+
+## Post-alpha28 / next-release run plan
+
+1. Land the harness schema/methodology changes on public `sproutboat/sproutd` and sync the alpha 28 generation (the
+   private archive requal already qualified generation `95408437`; the public tree must build the same expected digests
+   before a public benchmark run).
+2. After the release tag is cut, start from the tagged commit on a clean tree, confirm `bun install --frozen-lockfile`
+   and the Alchemy install, then run `up.ts --plan` to confirm box type/location and that nothing is created.
+3. Run `up.ts --profile full --trials 5` (or the owner-chosen count) on a quiet `ccx33`/`fsn1` box with `HCLOUD_TOKEN`
+   kept local. The stack packs the commit, builds the generation, compiles the corpus, runs every stage, copies results
+   and logs back, then deletes the box. Do not run on production hosts or during concurrent requalification.
+4. Verify the copied results: `matchesExpected: true`, clean `SHA256SUMS`, `timings.jsonl` has every remote step and stage,
+   raw `wake`/`cold` rows contain p95, error rates are zero or explained, and `bun benchmarks/release/page.ts RESULTS_DIR`
+   reproduces `BENCHMARKS.md`. Run `compare.ts` against the previous published run; record deltas and any noisy cells.
+5. Update the public docs benchmark page and the site data only once from the new results directory, keeping every
+   number's date/version/n/source label generated from `run.json` and the metrics. Do not update live numbers before a
+   post-alpha28 run exists; release posts keep the existing numbers rule.
+6. Archive the raw results directory (or its checksum and location) with the release record so the next release can run
+   `compare.ts` without re-deriving cells.

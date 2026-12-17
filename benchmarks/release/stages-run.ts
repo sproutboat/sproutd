@@ -14,15 +14,17 @@ type Row = Record<string, any>;
 export type RunCtx = {
   profile: "full" | "smoke";
   engines: readonly string[];
+  /** Trial count override from run.ts --trials; ramp uses it, soak keeps its explicit profile (1 hour per trial). */
+  trials?: number;
   fileOf: (stage: string) => string;
   bench: (cmd: string, out: string, ...extra: (string | number)[]) => void;
   log: (...a: unknown[]) => void;
 };
 
-export const rampProfile = (profile: "full" | "smoke") =>
+export const rampProfile = (profile: "full" | "smoke", trials?: number) =>
   profile === "full"
-    ? { ladder: "32,64,128,256,512,1024", stepSecs: 15, warm: 3, routes: ["hello", "heavy"], modes: ["closed", "open"], fracs: "0.25,0.5,0.75,0.9,1,1.1,1.25", trials: 3 }
-    : { ladder: "32,64,128", stepSecs: 3, warm: 1, routes: ["hello", "heavy"], modes: ["closed", "open"], fracs: "0.5,0.9,1.1", trials: 1 };
+    ? { ladder: "32,64,128,256,512,1024", stepSecs: 15, warm: 3, routes: ["hello", "heavy"], modes: ["closed", "open"], fracs: "0.25,0.5,0.75,0.9,1,1.1,1.25", trials: trials ?? 3 }
+    : { ladder: "32,64,128", stepSecs: 3, warm: 1, routes: ["hello", "heavy"], modes: ["closed", "open"], fracs: "0.5,0.9,1.1", trials: trials ?? 1 };
 export const soakProfile = (profile: "full" | "smoke") =>
   profile === "full"
     ? { secs: 3600, windowSecs: 60, sampleSecs: 10, conns: 32, route: "heavy", trials: 1 }
@@ -55,7 +57,7 @@ export function runRampSoak(stage: "ramp" | "soak", c: RunCtx) {
   const file = c.fileOf(stage);
   const alternate = (t: number) => (t % 2 ? [...c.engines].reverse() : [...c.engines]);
   if (stage === "ramp") {
-    const P = rampProfile(c.profile);
+    const P = rampProfile(c.profile, c.trials);
     const routes = (flag("--ramp-routes") ?? P.routes.join(",")).split(","), modes = (flag("--ramp-modes") ?? P.modes.join(",")).split(",");
     const stepSecs = flag("--ramp-step-secs") ?? String(P.stepSecs);
     const key = (r: Row) => `${r.engine}|${r.route}|${r.mode}|${r.trial}`;

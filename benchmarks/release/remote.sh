@@ -8,7 +8,7 @@
 #
 # Environment: B (working dir, default /srv/sproutd-bench), SRC (checkout, default /srv/sproutd), PROFILE (full|smoke),
 # EXTRA (extra corpus sets, default 2), LIMIT (first N corpus programs, 0 = all), JOBS (compile jobs), STAGES (run.ts stages),
-# APP_SET (synthetic, the default, or survey). With APP_SET=survey, SURVEY_APPS (default $B/memsurvey-apps) is the prepared
+# TRIALS (optional repeat count), APP_SET (synthetic, the default, or survey). With APP_SET=survey, SURVEY_APPS (default $B/memsurvey-apps) is the prepared
 # survey tree: `setup` builds it from the survey's pins (appsets/survey/prep.ts), and the compile step emits its specs and
 # request table instead of the synthetic programs. SURVEY_GROUPS (comma list) and SURVEY_INCLUDE_REFUSED narrow or widen that
 # selection.
@@ -32,6 +32,25 @@ mkdir -p "$B" "$B/payload/bin" "$B/results" "$B/work"
 # only on stderr. The stack launches this with `runuser` from root's SSH session, whose cwd is /root (mode 0700),
 # so the bench user saw an empty stdout and the pin check said Go was not installed.
 cd "$B"
+TIMINGS="$B/results/timings.jsonl"
+
+# Wall-clock row per remote step, so build, compile/pack/deploy, payload and the run stage have start/finish times next to
+# the raw measurements. A failure is recorded before the step's non-zero exit is returned.
+now_ms() { date +%s%3N; }
+now_iso() { date -u +%Y-%m-%dT%H:%M:%S.%3NZ; }
+timed() {
+  local step="$1"; shift
+  local start_ms start_iso end_ms end_iso dur code=0
+  start_ms=$(now_ms)
+  start_iso=$(now_iso)
+  "$@" || code=$?
+  end_ms=$(now_ms)
+  end_iso=$(now_iso)
+  dur=$((end_ms - start_ms))
+  printf '{"schemaVersion":2,"phase":"remote","step":"%s","startedAt":"%s","finishedAt":"%s","durationMs":%s,"exitCode":%s}\n' \
+    "$step" "$start_iso" "$end_iso" "$dur" "$code" >> "$TIMINGS"
+  return "$code"
+}
 
 setup() {
   command -v bun >/dev/null || die "bun is not installed (cloud-init installs the pinned version)"
@@ -97,7 +116,10 @@ payload() {
 
 run() {
   ulimit -n 65536 || true
-  bun "$HERE/run.ts" "$B/payload" "$B/results" --profile "$PROFILE" --app-set "$APP_SET" ${STAGES:+--stages "$STAGES"}
+  local args=(--profile "$PROFILE" --app-set "$APP_SET")
+  [ -n "${STAGES:-}" ] && args+=(--stages "$STAGES")
+  [ -n "${TRIALS:-}" ] && args+=(--trials "$TRIALS")
+  bun "$HERE/run.ts" "$B/payload" "$B/results" "${args[@]}"
 }
 
 summary() {
@@ -105,12 +127,12 @@ summary() {
 }
 
 case ${1:-all} in
-  setup) setup ;;
-  build) build ;;
-  compile) compile ;;
-  payload) payload ;;
-  run) run ;;
-  summary) summary ;;
-  all) setup && build && compile && payload && run && summary ;;
+  setup) timed setup ;;
+  build) timed build ;;
+  compile) timed compile ;;
+  payload) timed payload ;;
+  run) timed run ;;
+  summary) timed summary ;;
+  all) timed setup && timed build && timed compile && timed payload && timed run && timed summary ;;
   *) die "usage: $0 setup|build|compile|payload|run|summary|all" ;;
 esac

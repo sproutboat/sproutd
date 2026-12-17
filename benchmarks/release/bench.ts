@@ -28,6 +28,7 @@ import { join, resolve } from "node:path";
 import { PINS } from "./versions.ts";
 import { appendJsonl, cgroupOf, checkCap, cpuList, cpuUsec, get, option, pct, read, round, sample, scope, sleep, stopUnit, warmPageCache } from "./lib.ts";
 import { burnerCounts, neighbourConfigs, noisyWide } from "./noisy-wide.ts";
+import { SCHEMA_VERSION, sha256File, startClock, timed } from "./schema.ts";
 
 const args = process.argv.slice(2);
 const cmd = args[0]!;
@@ -415,15 +416,18 @@ const mainPid = (s: Server) => s.pid;
 async function density(p: Payload, engine: string, count: number, memoryMax: string, trial: number, outFile: string) {
   if (count > p.programs.length) throw new Error(`only ${p.programs.length} programs`);
   const survey = !!p.survey;
+  const clock = startClock();
   const warmed = warmPageCache([join(p.dir, "native"), join(p.dir, "workers"), join(p.dir, "bin")]);
   const apps: AppList = p.programs.slice(0, count).map((q) => [String(q.index), q]);
-  const row: any = { kind: "density", engine, count, memoryMax, trial, versionsKeep: VERSIONS_KEEP ? Number(VERSIONS_KEEP) : PINS.versionsKeep, at: new Date().toISOString(), pageCacheWarmed: warmed, verify: survey ? "answered" : "exact" };
+  const row: any = { schema: SCHEMA_VERSION, kind: "density", engine, count, memoryMax, trial, versionsKeep: VERSIONS_KEEP ? Number(VERSIONS_KEEP) : PINS.versionsKeep, at: clock.startedAt, pageCacheWarmed: warmed, verify: survey ? "answered" : "exact" };
   let s: Server | undefined;
   try {
     const t0 = performance.now();
     s = await start(p, engine, apps, { memoryMax });
     if (survey) await waitAnswered(p, s, apps[0]![1], apps[0]![0]);
     else await waitReady(s, apps[0]![0], "/runtime-app");
+    row.serverReadyMs = round(performance.now() - t0, 0);
+    const tWarm = performance.now();
     // Warm every app and prove it is the right, distinct program (survey: prove every app answers).
     for (const [name, q] of apps) {
       if (survey) {
@@ -434,6 +438,7 @@ async function density(p: Payload, engine: string, count: number, memoryMax: str
       const a = await ask(s, name, "/proof?x=11"), b = await ask(s, name, "/runtime-app");
       if (a.status !== 200 || a.body !== q.expected || b.body !== `proof-${q.id}`) throw new Error(`app ${name} wrong: ${a.status} ${a.body.slice(0, 80)} ${b.body.slice(0, 40)}`);
     }
+    row.warmAppsMs = round(performance.now() - tWarm, 0);
     row.readyMs = round(performance.now() - t0, 0);
     const idle = [];
     for (let i = 0; i < 3; i++) {
@@ -451,7 +456,7 @@ async function density(p: Payload, engine: string, count: number, memoryMax: str
     };
     const serial: number[] = [];
     for (let i = 0; i < count; i++) for (let k = 0; k < 2; k++) serial.push((await one(i, "serial")).ms);
-    row.serialMs = { p50: round(pct(serial, 0.5), 3), p99: round(pct(serial, 0.99), 3) };
+    row.serialMs = { p50: round(pct(serial, 0.5), 3), p95: round(pct(serial, 0.95), 3), p99: round(pct(serial, 0.99), 3) };
     // 5,000 requests to random apps, 32 at a time (the same plan for both engines).
     let seed = trial * 1000 + count;
     const rand = () => ((seed = (seed * 1103515245 + 12345) % 2147483648), seed / 2147483648);
@@ -470,7 +475,15 @@ async function density(p: Payload, engine: string, count: number, memoryMax: str
       }),
     );
     const el = (performance.now() - tl) / 1000;
-    row.load = { requests: plan.length, correct, reqPerSec: round(plan.length / el, 0), p50ms: round(pct(lat, 0.5), 2), p99ms: round(pct(lat, 0.99), 2) };
+    row.load = {
+      requests: plan.length,
+      correct,
+      errorPct: round((100 * (plan.length - correct)) / plan.length, 3),
+      reqPerSec: round(plan.length / el, 0),
+      p50ms: round(pct(lat, 0.5), 2),
+      p95ms: round(pct(lat, 0.95), 2),
+      p99ms: round(pct(lat, 0.99), 2),
+    };
     row.afterTraffic = sample(s.cg!, mainPid(s));
     await sleep(3000);
     row.afterIdle = sample(s.cg!, mainPid(s));
@@ -490,6 +503,7 @@ async function density(p: Payload, engine: string, count: number, memoryMax: str
       await s.stop();
     }
   }
+  Object.assign(row, timed(clock.startedAt, clock.startedAtMs));
   appendJsonl(outFile, row);
   console.log(engine, count, memoryMax, trial, row.status, row.idle?.pssMiB, row.idle?.cgroupCurrentMiB, row.afterIdle?.cgroupPeakMiB, row.load?.reqPerSec, row.error ?? "");
 }
@@ -497,6 +511,7 @@ async function density(p: Payload, engine: string, count: number, memoryMax: str
 // ---------- cold start: spawn the server to the first correct answer, one app, no scope (a scope's own start is not the engine's) ----------
 async function cold(p: Payload, engine: string, samples: number, trial: number, outFile: string) {
   const survey = !!p.survey;
+  const clock = startClock();
   const q = survey ? p.programs[0] : p.bench.hello;
   if (!q) throw new Error("cold: the payload has no app to start");
   const app = "hello";
@@ -517,15 +532,31 @@ async function cold(p: Payload, engine: string, samples: number, trial: number, 
     if (!survey && r.body !== "hello") throw new Error("cold: wrong body " + r.body);
     await s.stop();
   }
-  const row = { kind: "cold", engine, trial, samples, verify: survey ? "answered" : "exact", p50: round(pct(ms, 0.5)), p99: round(pct(ms, 0.99)), min: round(Math.min(...ms)), max: round(Math.max(...ms)), ms: ms.map((x) => round(x, 2)) };
+  const row = {
+    schema: SCHEMA_VERSION,
+    kind: "cold",
+    engine,
+    trial,
+    samples,
+    ...timed(clock.startedAt, clock.startedAtMs),
+    verify: survey ? "answered" : "exact",
+    p50: round(pct(ms, 0.5)),
+    p95: round(pct(ms, 0.95)),
+    p99: round(pct(ms, 0.99)),
+    min: round(Math.min(...ms)),
+    max: round(Math.max(...ms)),
+    ms: ms.map((x) => round(x, 2)),
+  };
   appendJsonl(outFile, row);
-  console.log("cold", engine, trial, row.p50, row.p99);
+  console.log("cold", engine, trial, row.p50, row.p95, row.p99);
 }
 
 // ---------- wake: sproutd apps asleep (reaped) woken by a request; workerd's nearest: a Dynamic Worker loaded per request ----------
 async function wake(p: Payload, engine: string, count: number, trial: number, outFile: string) {
+  const clock = startClock();
   const progs = p.programs.slice(0, count);
-  const row: any = { kind: "wake", engine, count, trial };
+  const row: any = { schema: SCHEMA_VERSION, kind: "wake", engine, count, trial, at: clock.startedAt };
+  const tStart = performance.now();
   const s =
     engine === "sproutd"
       ? await start(p, engine, progs.map((q) => [String(q.index), q]), { memoryMax: "4G", reapMs: 1000 })
@@ -533,9 +564,13 @@ async function wake(p: Payload, engine: string, count: number, trial: number, ou
   try {
     const path = (q: Program) => (engine === "sproutd" ? ["" + q.index, "/proof?x=11"] : ["loader", `/load/${q.index}/proof?x=11`]);
     if (engine === "sproutd") {
+      row.spawnMs = round(performance.now() - tStart, 0);
       await sleep(1500);
       row.deployedAsleep = sample(s.cg!, mainPid(s));
-    } else await waitReady(s, "loader", `/keep/${progs[0]!.index}/runtime-app`);
+    } else {
+      await waitReady(s, "loader", `/keep/${progs[0]!.index}/runtime-app`);
+      row.serverReadyMs = round(performance.now() - tStart, 0);
+    }
     const first: number[] = [], again: number[] = [];
     for (const q of progs) {
       const [a, pth] = path(q);
@@ -565,7 +600,7 @@ async function wake(p: Payload, engine: string, count: number, trial: number, ou
       const [a, pth] = path(q0);
       warm.push((await ask(s, a!, engine === "sproutd" ? pth! : `/keep/${q0.index}/proof?x=11`)).ms);
     }
-    const stat = (v: number[]) => ({ p50: round(pct(v, 0.5), 3), p99: round(pct(v, 0.99), 3), max: round(Math.max(...v), 2) });
+    const stat = (v: number[]) => ({ p50: round(pct(v, 0.5), 3), p95: round(pct(v, 0.95), 3), p99: round(pct(v, 0.99), 3), max: round(Math.max(...v), 2) });
     row.firstMs = stat(first);
     row.wakeMs = stat(again);
     row.warmMs = stat(warm);
@@ -577,6 +612,7 @@ async function wake(p: Payload, engine: string, count: number, trial: number, ou
   } finally {
     await s.stop();
   }
+  Object.assign(row, timed(clock.startedAt, clock.startedAtMs));
   appendJsonl(outFile, row);
   console.log("wake", engine, trial, row.status, JSON.stringify(row.wakeMs), JSON.stringify(row.firstMs), row.error ?? "");
 }
@@ -628,11 +664,14 @@ async function loadTest(p: Payload, engine: string, route: string, rounds: numbe
     const r = await waitReady(s, "app", "/proof?x=11");
     if (r.body !== prog.expected) throw new Error(`wrong body ${r.body.slice(0, 80)}`);
     for (let k = 0; k < rounds; k++) {
+      const roundClock = startClock();
       const a = statCpu(), c0 = cpuUsec(s.cg!);
       const j = await loadgen(s, "app", "/proof?x=11", conns, secs);
       const b = statCpu(), c1 = cpuUsec(s.cg!);
       const check = await ask(s, "app", "/proof?x=11");
+      const attempts = Number(j.ok ?? 0) + Number(j.badStatus ?? 0) + Number(j.errors ?? 0);
       const row = {
+        schema: SCHEMA_VERSION,
         kind: "load",
         engine,
         route,
@@ -640,13 +679,17 @@ async function loadTest(p: Payload, engine: string, route: string, rounds: numbe
         round: k,
         conns,
         secs,
+        ...timed(roundClock.startedAt, roundClock.startedAtMs),
         serverCpus: SERVER_CPUS,
         rps: round(j.rps, 0),
         p50: j.p50ms,
+        p95: j.p95ms ?? null,
         p99: j.p99ms,
         ok: j.ok,
         bad: j.badStatus,
         errors: j.errors,
+        attempts,
+        errorPct: attempts ? round((100 * ((j.badStatus ?? 0) + (j.errors ?? 0))) / attempts, 3) : 100,
         cpuUsPerReq: round((c1 - c0) / Math.max(1, j.all), 1),
         serverBusyPct: busyPct(a, b, cpuList(SERVER_CPUS)),
         clientBusyPct: busyPct(a, b, cpuList(CLIENT_CPUS)),
@@ -654,7 +697,7 @@ async function loadTest(p: Payload, engine: string, route: string, rounds: numbe
         mem: sample(s.cg!, mainPid(s)).pssMiB,
       };
       appendJsonl(outFile, row);
-      console.log("load", engine, route, trial, k, row.rps, row.p50, row.p99, row.serverBusyPct, row.clientBusyPct);
+      console.log("load", engine, route, trial, k, row.rps, row.p50, row.p95, row.p99, row.serverBusyPct, row.clientBusyPct);
     }
   } finally {
     await s.stop();
@@ -663,6 +706,7 @@ async function loadTest(p: Payload, engine: string, route: string, rounds: numbe
 
 // ---------- noisy neighbour: hello timed while a CPU-heavy app on the same core is busy ----------
 async function noisy(p: Payload, engine: string, secs: number, trial: number, outFile: string) {
+  const clock = startClock();
   const s = await start(p, engine, [["hello", p.bench.hello!], ["fib", p.bench.fib27!]], { memoryMax: "4G" });
   const timeHello = async (forSecs: number) => {
     const v: number[] = [];
@@ -683,8 +727,8 @@ async function noisy(p: Payload, engine: string, secs: number, trial: number, ou
     await sleep(1000);
     const busy = await timeHello(secs);
     const j = await burn;
-    const st = (v: number[]) => ({ n: v.length, p50: round(pct(v, 0.5), 3), p99: round(pct(v, 0.99), 3), max: round(Math.max(...v), 2) });
-    const row = { kind: "noisy", engine, trial, secs, idle: st(idle), busy: st(busy), fibDone: j.all, fibPerSec: round(j.rps, 1) };
+    const st = (v: number[]) => ({ n: v.length, p50: round(pct(v, 0.5), 3), p95: round(pct(v, 0.95), 3), p99: round(pct(v, 0.99), 3), max: round(Math.max(...v), 2) });
+    const row = { schema: SCHEMA_VERSION, kind: "noisy", engine, trial, secs, ...timed(clock.startedAt, clock.startedAtMs), idle: st(idle), busy: st(busy), fibDone: j.all, fibPerSec: round(j.rps, 1) };
     appendJsonl(outFile, row);
     console.log("noisy", engine, trial, JSON.stringify(row.idle), JSON.stringify(row.busy), row.fibDone);
   } finally {
@@ -737,12 +781,12 @@ async function cpu(p: Payload, engine: string, warmup: number, requests: number,
         if (r.status !== 200 || r.body !== q.expected) throw new Error(`${name}: changed answer`);
         v.push(r.ms);
       }
-      const row = { kind: "cpu", engine, trial, case: name, answer: q.expected.slice(0, 40), firstMs: round(first.ms, 2), p50: round(pct(v, 0.5), 2), min: round(Math.min(...v), 2), max: round(Math.max(...v), 2), requests, warmup };
+      const row = { schema: SCHEMA_VERSION, kind: "cpu", engine, trial, case: name, at: new Date().toISOString(), answer: q.expected.slice(0, 40), firstMs: round(first.ms, 2), p50: round(pct(v, 0.5), 2), p95: round(pct(v, 0.95), 2), min: round(Math.min(...v), 2), max: round(Math.max(...v), 2), requests, warmup };
       appendJsonl(outFile, row);
       console.log("cpu", engine, trial, name, row.p50, row.min, row.max);
     }
     const mem = sample(s.cg!, mainPid(s));
-    appendJsonl(outFile.replace(/\.jsonl$/, "-memory.jsonl"), { kind: "cpu-memory", engine, trial, pssMiB: mem.pssMiB, cgroupCurrentMiB: mem.cgroupCurrentMiB, processes: mem.processes });
+    appendJsonl(outFile.replace(/\.jsonl$/, "-memory.jsonl"), { schema: SCHEMA_VERSION, kind: "cpu-memory", engine, trial, pssMiB: mem.pssMiB, cgroupCurrentMiB: mem.cgroupCurrentMiB, processes: mem.processes });
   } finally {
     await s.stop();
   }
@@ -750,6 +794,7 @@ async function cpu(p: Payload, engine: string, warmup: number, requests: number,
 
 // ---------- idle cost: N apps used once, then left alone; memory and CPU over a window ----------
 async function idleCost(p: Payload, engine: string, count: number, reapMs: number | undefined, secs: number, trial: number, outFile: string) {
+  const clock = startClock();
   const apps: AppList = p.programs.slice(0, count).map((q) => [String(q.index), q]);
   const s = await start(p, engine, apps, { memoryMax: "8G", reapMs });
   try {
@@ -762,7 +807,7 @@ async function idleCost(p: Payload, engine: string, count: number, reapMs: numbe
     const c0 = cpuUsec(s.cg!), m0 = sample(s.cg!, mainPid(s));
     await sleep(secs * 1000);
     const c1 = cpuUsec(s.cg!), m1 = sample(s.cg!, mainPid(s));
-    const row = { kind: "idle", engine, count, reapMs: reapMs ?? null, secs, trial, cpuMsPerMin: round(((c1 - c0) / 1000) * (60 / secs), 1), start: m0, end: m1 };
+    const row = { schema: SCHEMA_VERSION, kind: "idle", engine, count, reapMs: reapMs ?? null, secs, trial, ...timed(clock.startedAt, clock.startedAtMs), cpuMsPerMin: round(((c1 - c0) / 1000) * (60 / secs), 1), start: m0, end: m1 };
     appendJsonl(outFile, row);
     console.log("idle", engine, count, reapMs ?? "-", trial, row.cpuMsPerMin, m1.pssMiB, m1.cgroupCurrentMiB, m1.processes);
   } finally {
@@ -772,10 +817,13 @@ async function idleCost(p: Payload, engine: string, count: number, reapMs: numbe
 
 function sizes(p: Payload, outFile: string) {
   const sz = (f: string) => statSync(f).size;
+  const hash = (f: string) => (existsSync(f) ? sha256File(f) : null);
   const mods = p.programs.map((q) => sz(join(p.dir, "native", `app-${q.index}.so`))).sort((a, b) => a - b);
   const js = p.programs.map((q) => sz(join(p.dir, "workers", `worker-${q.index}.js`))).sort((a, b) => a - b);
   const row = {
+    schema: SCHEMA_VERSION,
     kind: "sizes",
+    at: new Date().toISOString(),
     sproutd: {
       nativeHost: sz(join(p.dir, "native/native-host")),
       moduleA: sz(join(p.dir, "native/module-a.so")),
@@ -784,6 +832,14 @@ function sizes(p: Payload, outFile: string) {
       appModule: { median: medianOf(mods), p90: pct(mods, 0.9), max: mods[mods.length - 1] },
     },
     workerd: { binary: sz(join(p.dir, "bin/workerd")), workerJs: { median: medianOf(js), max: js[js.length - 1] } },
+    hashes: {
+      "native-host": hash(join(p.dir, "native/native-host")),
+      "module-a.so": hash(join(p.dir, "native/module-a.so")),
+      "libsprout-native.so": hash(join(p.dir, "native/libsprout-native.so")),
+      "workerd": hash(join(p.dir, "bin/workerd")),
+      "loadgen": hash(join(p.dir, "bin/loadgen")),
+      helloModule: p.bench.hello ? hash(join(p.dir, "native", `app-${p.bench.hello.index}.so`)) : null,
+    },
   };
   appendJsonl(outFile, row);
   console.log(JSON.stringify(row));

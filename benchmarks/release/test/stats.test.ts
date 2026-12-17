@@ -1,6 +1,18 @@
 import { expect, test } from "bun:test";
 import { NOISY_SPREAD, formatStat, noisyRuleText, stat } from "../stats.ts";
 
+test("sample standard deviation and coefficient of variation beside the median", () => {
+  const s = stat([1, 2, 3, 4, 100]);
+  expect(s.mean).toBe(22);
+  // sample variance of [1,2,3,4,100]: sum of squared deviations / 4
+  expect(s.sd).toBeCloseTo(Math.sqrt((21 ** 2 + 20 ** 2 + 19 ** 2 + 18 ** 2 + 78 ** 2) / 4), 6);
+  expect(s.cv).toBeCloseTo(s.sd / 3, 6);
+  expect(stat([4]).mean).toBe(4);
+  expect(stat([4]).sd).toBeNaN();
+  expect(stat([4]).cv).toBeNaN();
+  expect(stat([]).mean).toBeNaN();
+});
+
 test("median, range and interquartile range across repeats", () => {
   const s = stat([1, 2, 3, 4, 100]);
   expect(s.n).toBe(5);

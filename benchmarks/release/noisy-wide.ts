@@ -19,6 +19,7 @@
 //   bun bench.ts noisy-wide PAYLOAD --engine E --trial T --out noisy-wide.jsonl [--secs 10] [--burners 1,4,8]
 //        [--ballast-mib 96] [--ballast-limit 128] [--memory-max 4G]
 import { appendJsonl, pct, round } from "./lib.ts";
+import { SCHEMA_VERSION } from "./schema.ts";
 import { parseLadder, runLoadgen } from "./stage-lib.ts";
 
 export const HELLO_PATH = "/proof?x=11";
@@ -70,6 +71,7 @@ export function stats(v: number[]) {
   return {
     n: v.length,
     p50: v.length ? round(pct(v, 0.5), 3) : NaN,
+    p95: v.length ? round(pct(v, 0.95), 3) : NaN,
     p99: v.length ? round(pct(v, 0.99), 3) : NaN,
     max: v.length ? round(Math.max(...v), 2) : NaN,
   };
@@ -109,7 +111,10 @@ export async function noisyWide(ctx: WideCtx) {
     const appLimits = ballast ? { [ballast]: { memoryMb: ctx.ballastLimitMb } } : undefined;
     const s = await ctx.start(apps, { memoryMax: ctx.memoryMax, appLimits });
     const path = cfg.kind === "cpu" ? BURN_PATH : ballastPath(cfg.ballastMib);
+    const started = new Date().toISOString();
+    const startedMs = performance.now();
     const row: Record<string, any> = {
+      schema: SCHEMA_VERSION,
       kind: "noisy-wide",
       engine,
       trial,
@@ -119,7 +124,7 @@ export async function noisyWide(ctx: WideCtx) {
       ballastMib: cfg.kind === "memory" ? cfg.ballastMib : null,
       ballastLimitMb: cfg.kind === "memory" ? ctx.ballastLimitMb : null,
       memoryMax: ctx.memoryMax,
-      at: new Date().toISOString(),
+      at: started,
     };
     try {
       await ctx.waitReady(s, HELLO_APP, HELLO_PATH);
@@ -151,6 +156,7 @@ export async function noisyWide(ctx: WideCtx) {
       row.helloWrongBusy = busy.wrong;
       row.neighbourDone = done;
       row.neighbourBad = bad;
+      row.neighbourErrorPct = done + bad > 0 ? round((100 * bad) / (done + bad), 3) : 100;
       row.neighbourPerSec = round(sums.reduce((a, x) => a + Number(x.summary.rps ?? 0), 0), 1);
       row.mem = { before: before.cgroupCurrentMiB, after: after.cgroupCurrentMiB, peak: after.cgroupPeakMiB };
       row.oomKills = Number(after.memoryEvents?.oom_kill ?? 0);
@@ -171,6 +177,8 @@ export async function noisyWide(ctx: WideCtx) {
     } finally {
       await s.stop();
     }
+    row.finishedAt = new Date().toISOString();
+    row.durationMs = Math.max(0, Math.round(performance.now() - startedMs));
     appendJsonl(out, row);
     console.log("noisy-wide", engine, trial, cfg.label, row.status, JSON.stringify(row.idle), JSON.stringify(row.busy), row.neighbourDone, row.neighbourBad, row.ballastStatus ?? "", row.error ?? "");
   }

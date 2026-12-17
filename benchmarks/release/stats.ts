@@ -21,6 +21,11 @@ export const NOISY_SPREAD = 0.25;
 export type Stat = {
   n: number;
   median: number;
+  mean: number;
+  /** Sample standard deviation (n − 1 denominator). NaN with fewer than two repeats. */
+  sd: number;
+  /** sd / |median|; the same denominator as `spread`, so a noisy cell has a matching CV. NaN when undefined. */
+  cv: number;
   min: number;
   max: number;
   q1: number;
@@ -36,16 +41,34 @@ export const finite = (values: readonly number[]) => values.filter((v) => typeof
 export function stat(values: readonly number[], noisySpread = NOISY_SPREAD): Stat {
   const s = finite(values);
   const n = s.length;
-  if (!n) return { n: 0, median: NaN, min: NaN, max: NaN, q1: NaN, q3: NaN, iqr: NaN, spread: NaN, noisy: false };
+  if (!n)
+    return {
+      n: 0,
+      median: NaN,
+      mean: NaN,
+      sd: NaN,
+      cv: NaN,
+      min: NaN,
+      max: NaN,
+      q1: NaN,
+      q3: NaN,
+      iqr: NaN,
+      spread: NaN,
+      noisy: false,
+    };
   const med = median(s);
+  const mean = s.reduce((a, b) => a + b, 0) / n;
   const min = Math.min(...s);
   const max = Math.max(...s);
   const q1 = pct(s, 0.25);
   const q3 = pct(s, 0.75);
   const range = max - min;
+  const variance = n > 1 ? s.reduce((a, x) => a + (x - mean) ** 2, 0) / (n - 1) : NaN;
+  const sd = Math.sqrt(variance);
   const spread = n < 2 || med === 0 ? NaN : range / Math.abs(med);
+  const cv = n < 2 || med === 0 ? NaN : sd / Math.abs(med);
   const noisy = n >= 2 && (med === 0 ? range !== 0 : spread > noisySpread);
-  return { n, median: med, min, max, q1, q3, iqr: q3 - q1, spread, noisy };
+  return { n, median: med, mean, sd, cv, min, max, q1, q3, iqr: q3 - q1, spread, noisy };
 }
 
 /**
@@ -72,5 +95,5 @@ export function formatStat(s: Stat, digits = 1): string {
 /** The rule, in the words the page prints, so the threshold cannot drift from NOISY_SPREAD. */
 export function noisyRuleText(): string {
   const pctLabel = `${NOISY_SPREAD * 100}%`;
-  return `A repeated result is noisy when (max − min) / |median| is above ${pctLabel}. A shared cloud VM moves a few percent between trials; a spread above ${pctLabel} of the median is wide enough that the median should not be read as a tight number. One repeat is never noisy. A median of 0 is noisy when the repeats are not all equal. The cell prints the minimum and the maximum. The interquartile range is computed with the same nearest-rank percentile as the harness and printed when it is narrower than that range.`;
+  return `A repeated result is noisy when (max − min) / |median| is above ${pctLabel}. A shared cloud VM moves a few percent between trials; a spread above ${pctLabel} of the median is wide enough that the median should not be read as a tight number. One repeat is never noisy. A median of 0 is noisy when the repeats are not all equal. The cell prints the minimum and the maximum. The interquartile range is computed with the same nearest-rank percentile as the harness and printed when it is narrower than that range. The structured stat also records the mean, the sample standard deviation and the coefficient of variation (sd / |median|).`;
 }

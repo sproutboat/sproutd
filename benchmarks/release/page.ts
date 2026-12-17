@@ -201,9 +201,9 @@ function method(runs: { dir: string; run?: Row }[], rows: Row[]): string[] {
     const lines = [
       `Run ${run.startedAt ?? "time not recorded"}${where}.`,
       `Box: ${pins.serverType ?? "type not recorded"} in ${pins.location ?? "location not recorded"}, ${host.model ?? "CPU model not recorded"}, ${host.cpus ?? "?"} vCPUs, ${host.memoryGiB ?? "?"} GiB, kernel ${host.kernel ?? "not recorded"}${host.serverId ? `, server id ${host.serverId}` : ""}.`,
-      `Profile: ${run.profile ?? "not recorded"}. App set: ${appSetLine(run.appSet)}.`,
+      `Profile: ${run.profile ?? "not recorded"}. App set: ${appSetLine(run.appSet)}. Trials: ${run.trials ?? "not recorded in the manifest"}.`,
       `Versions, from this run's manifest: Bun ${tool.bun ?? pins.bun ?? "not recorded"}, workerd ${String(tool.workerd ?? pins.workerd ?? "not recorded").replace(/^workerd\s+/, "")}, compatibility date ${pins.workerdCompatDate ?? "not recorded"}, Go ${go}, image ${pins.image ?? "not recorded"}.`,
-      `Commit \`${run.source?.commit ?? "not recorded"}\`${run.source?.dirty ? " (dirty tree: the commit may not be the bytes that ran)" : ""}.`,
+      `Commit \`${run.source?.commit ?? "not recorded"}\`${run.source?.dirty ? " (dirty tree: the commit may not be the bytes that ran)" : ""}${run.source?.archiveSha256 ? `; checkout tarball sha256 \`${String(run.source.archiveSha256).slice(0, 16)}…\`` : ""}.`,
     ];
     if (pins.serverCpus || pins.clientCpus) lines.push(`Pinning, from the manifest: server CPUs ${pins.serverCpus ?? "not recorded"}, client CPUs ${pins.clientCpus ?? "not recorded"}.`);
     if (pins.versionsKeep !== undefined) lines.push(`versions-keep in the manifest: ${pins.versionsKeep}. ${LABELS.versionsKeep}`);
@@ -414,7 +414,7 @@ function coldSection(rows: Row[]): { md: string; metrics: Metric[] } | undefined
   if (!cold.length) return undefined;
   const engines = enginesOf(cold);
   const metrics: Metric[] = [];
-  for (const [path, name, id] of [["p50", "cold start p50 ms", "cold:p50"], ["p99", "cold start p99 ms", "cold:p99"]] as const) {
+  for (const [path, name, id] of [["p50", "cold start p50 ms", "cold:p50"], ["p95", "cold start p95 ms", "cold:p95"], ["p99", "cold start p99 ms", "cold:p99"]] as const) {
     addMetric(metrics, {
       id,
       name,
@@ -438,8 +438,10 @@ function wakeSection(rows: Row[]): { md: string; metrics: Metric[] } | undefined
   const metrics: Metric[] = [];
   const specs: [string, string, string][] = [
     ["firstMs.p50", "wake, first request p50 ms", "wake:first-p50"],
+    ["firstMs.p95", "wake, first request p95 ms", "wake:first-p95"],
     ["firstMs.p99", "wake, first request p99 ms", "wake:first-p99"],
     ["wakeMs.p50", "wake p50 ms", "wake:p50"],
+    ["wakeMs.p95", "wake p95 ms", "wake:p95"],
     ["wakeMs.p99", "wake p99 ms", "wake:p99"],
   ];
   for (const [path, name, id] of specs) {
@@ -449,9 +451,10 @@ function wakeSection(rows: Row[]): { md: string; metrics: Metric[] } | undefined
 }
 
 function loadSection(rows: Row[], file: string, title: string, caveat?: string): { md: string; metrics: Metric[] } | undefined {
-  const load = rows.filter((r) => r.kind === "load" && r._file === file && r.route !== "bare" && r.bad === 0 && r.errors === 0 && r.bodyAfter !== false);
+  const all = rows.filter((r) => r.kind === "load" && r._file === file && r.route !== "bare");
+  const load = all.filter((r) => r.bad === 0 && r.errors === 0 && r.bodyAfter !== false);
   if (!load.length) return undefined;
-  const engines = enginesOf(rows.filter((r) => r.kind === "load" && r._file === file && r.route !== "bare"));
+  const engines = enginesOf(all);
   const metrics: Metric[] = [];
   for (const route of uniq(load.map((r) => String(r.route)))) {
     const rs = load.filter((r) => r.route === route);
@@ -469,6 +472,7 @@ function loadSection(rows: Row[], file: string, title: string, caveat?: string):
     for (const [path, metric, unit, digits, lower, id] of [
       ["rps", "req/s", "req/s", 0, false, "rps"],
       ["p50", "p50 ms", "ms", 3, true, "p50"],
+      ["p95", "p95 ms", "ms", 3, true, "p95"],
       ["p99", "p99 ms", "ms", 3, true, "p99"],
     ] as const) {
       addMetric(metrics, {
@@ -485,6 +489,18 @@ function loadSection(rows: Row[], file: string, title: string, caveat?: string):
   }
   const intro = [`## ${title}`, ""];
   if (caveat) intro.push(caveat, "");
+  const failed = all.filter((r) => !(r.bad === 0 && r.errors === 0 && r.bodyAfter !== false));
+  if (failed.length) {
+    const by = engines.map((e) => {
+      const rs = byEngine(failed, e);
+      if (!rs.length) return "";
+      const errors = rs.reduce((a, r) => a + Number(r.errors ?? 0), 0);
+      const bad = rs.reduce((a, r) => a + Number(r.bad ?? 0), 0);
+      const wrong = rs.filter((r) => r.bodyAfter === false).length;
+      return `${e} ${rs.length}/${byEngine(all, e).length} rounds failed (${errors} errors, ${bad} bad status, ${wrong} wrong body)`;
+    }).filter(Boolean);
+    intro.push(`Failed rounds are left out of the table: ${by.join("; ")}.`, "");
+  }
   if (engines.includes("rivet")) intro.push(LABELS.rivetClient, "");
   return { md: [...intro, metricTable(metrics, engines), ""].join("\n"), metrics };
 }

@@ -30,10 +30,12 @@ const location = env("BENCH_LOCATION", PINS.location);
 const profile = env("BENCH_PROFILE", "full");
 const limit = env("BENCH_LIMIT", "0");
 const extra = env("BENCH_EXTRA", "2");
+const trials = env("BENCH_TRIALS");
 const stages = env("BENCH_STAGES");
 const appSet = env("BENCH_APP_SET", "synthetic");
 const dryRun = env("BENCH_DRY_RUN") === "1";
 const tarball = env("BENCH_TARBALL");
+const tarballSha256 = env("BENCH_TARBALL_SHA256");
 const resultsDir = resolve(env("BENCH_RESULTS_DIR", join(import.meta.dir, "..", "results", runId)));
 const timeoutMinutes = Number(env("BENCH_TIMEOUT_MINUTES", "240"));
 const sshRetries = Number(env("BENCH_SSH_RETRIES", "6"));
@@ -88,9 +90,11 @@ interface RunInput {
   readonly profile: string;
   readonly limit: string;
   readonly extra: string;
+  readonly trials: string;
   readonly stages: string;
   readonly appSet: string;
   readonly tarball: string;
+  readonly tarballSha256: string;
   readonly timeoutMinutes: number;
   readonly resultsDir: string;
   readonly sourceCommit: string;
@@ -136,7 +140,7 @@ const runBench = (
       yield* sh(ssh, "tar -xzf /srv/sproutd-bench/src.tgz -C /srv/sproutd && chown -R bench:bench /srv/sproutd && echo extracted");
 
       // Detached, so a dropped SSH connection does not kill a two-hour run. `run.exit` is the only success signal.
-      const inner = `runuser -u bench -- env HOME=/home/bench XDG_RUNTIME_DIR=/run/user/$(id -u bench) B=/srv/sproutd-bench SRC=/srv/sproutd PROFILE=${input.profile} LIMIT=${input.limit} EXTRA=${input.extra} APP_SET=${input.appSet}${input.stages ? ` STAGES=${input.stages}` : ""} BENCH_SOURCE_COMMIT=${input.sourceCommit} BENCH_SOURCE_DIRTY=${input.sourceDirty} BENCH_SERVER_ID=${serverId} bash /srv/sproutd/benchmarks/release/remote.sh all > /srv/sproutd-bench/run.log 2>&1; echo $? > /srv/sproutd-bench/run.exit`;
+      const inner = `runuser -u bench -- env HOME=/home/bench XDG_RUNTIME_DIR=/run/user/$(id -u bench) B=/srv/sproutd-bench SRC=/srv/sproutd PROFILE=${input.profile} LIMIT=${input.limit} EXTRA=${input.extra} APP_SET=${input.appSet}${input.trials ? ` TRIALS=${input.trials}` : ""}${input.stages ? ` STAGES=${input.stages}` : ""} BENCH_SOURCE_COMMIT=${input.sourceCommit} BENCH_SOURCE_DIRTY=${input.sourceDirty} BENCH_SERVER_ID=${serverId} BENCH_TARBALL_SHA256=${input.tarballSha256} bash /srv/sproutd/benchmarks/release/remote.sh all > /srv/sproutd-bench/run.log 2>&1; echo $? > /srv/sproutd-bench/run.exit`;
       // Written before the launch, not after: if this process dies between the `nohup` and the next line, a marker that is
       // already on disk keeps the box (the conservative side — a spurious keep costs a manual sweep, a missing one loses
       // the run). `up.ts` reads it after deploy.
@@ -214,6 +218,7 @@ export default Alchemy.Stack(
         profile,
         limit,
         extra,
+        trials: trials || "default",
         stages: stages || "all",
         appSet,
         labels: labelsFor({ runId, profile, expires }),
@@ -243,9 +248,11 @@ export default Alchemy.Stack(
       profile,
       limit,
       extra,
+      trials,
       stages,
       appSet,
       tarball,
+      tarballSha256,
       timeoutMinutes,
       resultsDir,
       sourceCommit: env("BENCH_SOURCE_COMMIT", "unknown"),
