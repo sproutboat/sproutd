@@ -73,3 +73,47 @@ row's `run.host`, `run.toolchain`, `run.source.commit`, `run.startedAt`, `run.tr
 (`median`, `min`, `max`, `sd`, `cv`, `n`, `noisy`) and `cells[].text`, and the per-row `errorPct`. Every hero number then
 carries its version/date label from the same manifest. The current site JSON is schema 1 (v0.60.0 CLI comparison) and
 stays unchanged until a new run exists.
+
+## Release-over-release scorecard (`scorecard.ts`)
+
+`bun benchmarks/release/scorecard.ts --base OLD_RESULTS --candidate NEW_RESULTS --inputs scorecard-inputs.json [--out sproutd-scorecard.json]`
+turns two complete result directories from the same box (schema 2) plus a measured inputs JSON into the schema 1 JSON
+consumed by `sproutboat-site` `web/src/data/sproutd-scorecard.json` and `social/make-scorecard.ts`. It never writes a
+pending or partial file: every row needs finite `old`, `new`, `deltaPct` and complete metadata, or the command exits 2.
+
+Runtime rows are read from the two directories through `page.ts`'s metric builders, sproutd cells only:
+`load:hello:rps/p50/p95/p99`, error rate from the raw `load` rows, CPU geomean from `cpu:*:p50`, `mem:1000:vk10:pss`,
+`cold:p50`, `wake:p50`, `wake:p95`, and `apps:1536M:vk10` (kept count). `inputs.noise` maps a row id such as `rps` to a
+percentage band; a delta inside the band sets `withinNoise: true`, which the page and images show as `no change`.
+
+Inputs shape:
+
+```json
+{
+  "meta": {
+    "date": "ISO-8601 UTC string",
+    "hardware": "box type, CPU, RAM, location",
+    "trials": 5,
+    "old": { "label": "v...", "commit": "...", "generation": "alpha-26", "abi": "..." },
+    "new": { "label": "v...", "commit": "...", "generation": "alpha-28", "abi": "..." },
+    "reference": { "workerd": "...", "bun": "..." },
+    "methodologyUrl": "/docs/benchmarks#method",
+    "rawDataUrl": "https://.../scorecard-raw.json"
+  },
+  "noise": { "rps": 5 },
+  "sections": {
+    "compiler": { "rows": [{ "id": "binary", "label": "Binary", "unit": "MB", "digits": 2, "better": "lower", "old": 0, "new": 0 }] },
+    "platform": { "rows": [] },
+    "compatibility": { "rows": [{ "id": "examples-41", "label": "Workers examples, identical", "unit": "of 41", "digits": 0, "better": "higher", "old": 0, "new": 0, "scaleMax": 41 }] }
+  }
+}
+```
+
+The numbers above are schema placeholders only; the command refuses a 0 delta or missing row. Compiler and toolchain,
+Platform and Compatibility values come from their measured sources after the release. `sections.runtime.rows` can
+override the generated runtime rows when a measured row needs a label or `withinNoise` change; the site's pending
+template has null values and is filled only by this command. Output fields: top-level `schemaVersion`, `status:
+"published"`, `meta`, `sections` in order `compiler`, `runtime`, `platform`, `compatibility`; each section has `id`,
+`title`, `summary`, `oldLabel`, `newLabel`, `rows`; each row has `id`, `label`, `unit`, `digits`, `better`, `old`, `new`,
+`deltaPct`, `withinNoise`, optional `scaleMax` and `note`. Site validation rejects a published file with a missing
+value or metadata field.

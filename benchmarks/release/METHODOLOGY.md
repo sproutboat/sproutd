@@ -102,14 +102,24 @@ changes inside the noise band and flagged noisy cells as unresolved until a repe
    before a public benchmark run).
 2. After the release tag is cut, start from the tagged commit on a clean tree, confirm `bun install --frozen-lockfile`
    and the Alchemy install, then run `up.ts --plan` to confirm box type/location and that nothing is created.
-3. Run `up.ts --profile full --trials 5` (or the owner-chosen count) on a quiet `ccx33`/`fsn1` box with `HCLOUD_TOKEN`
-   kept local. The stack packs the commit, builds the generation, compiles the corpus, runs every stage, copies results
-   and logs back, then deletes the box. Do not run on production hosts or during concurrent requalification.
+3. Run the same-box previous-release against new-release benchmark on a quiet `ccx33`/`fsn1` box with `HCLOUD_TOKEN`
+   kept local: two complete schema 2 result directories (`run.json`, raw rows, `SHA256SUMS`) from the same host and
+   toolchain, previous release and new release, with `--profile full --trials N` (owner-chosen count, at least 5 where
+   practical). The harness packs a committed tree and refuses a dirty tree; keep both releases, results and logs paired,
+   then delete the box. Do not run on production hosts or during concurrent requalification. Run the compatibility corpus
+   rerun on the new release on disposable Boat VMs or the same helper path, keeping the 077 differential harness and its
+   pins.
 4. Verify the copied results: `matchesExpected: true`, clean `SHA256SUMS`, `timings.jsonl` has every remote step and stage,
    raw `wake`/`cold` rows contain p95, error rates are zero or explained, and `bun benchmarks/release/page.ts RESULTS_DIR`
-   reproduces `BENCHMARKS.md`. Run `compare.ts` against the previous published run; record deltas and any noisy cells.
-5. Update the public docs benchmark page and the site data only once from the new results directory, keeping every
-   number's date/version/n/source label generated from `run.json` and the metrics. Do not update live numbers before a
-   post-alpha28 run exists; release posts keep the existing numbers rule.
-6. Archive the raw results directory (or its checksum and location) with the release record so the next release can run
-   `compare.ts` without re-deriving cells.
+   reproduces `BENCHMARKS.md`. Run `compare.ts` against the previous published run; record deltas and noisy cells.
+5. Build the release scorecard data with `bun benchmarks/release/scorecard.ts --base PREVIOUS_RESULTS --candidate NEW_RESULTS
+   --inputs scorecard-inputs.json --out sproutd-scorecard.json` (`SCHEMA.md`). The inputs carry the measured Compiler and
+   toolchain, Platform and Compatibility rows and the metadata (date, hardware, trials, both commits, generations and
+   ABIs, reference toolchain, methodology and raw data URLs). Use the same-box noise band for `inputs.noise.rps`; a
+   throughput delta inside the band is marked `withinNoise` and shown as `no change`. The command writes only a complete
+   published file. Copy it to `sproutboat-site` `web/src/data/sproutd-scorecard.json`, run the site build/checks, then
+   render the four section images with `bun social/make-scorecard.ts` (refuses pending data). Update the public docs
+   benchmark page and site data only once from the new results, keeping every number's date/version/n/source label
+   generated from the manifests; do not use old or placeholder figures. Release posts keep the existing numbers rule.
+6. Archive the raw results directories (or their checksums and locations) with the release record, plus the scorecard
+   inputs JSON and generated scorecard, so the next release can rerun `compare.ts` without re-deriving cells.

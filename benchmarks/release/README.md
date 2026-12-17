@@ -143,8 +143,25 @@ generation, pack or payload, so a rerun resumes instead of rebuilding.
 
 The harness's own tests need no token and no box: `cd benchmarks/release/alchemy && bun test` covers the argument handling
 (bad `--profile`, `--timeout`, no token), the Alchemy plan through the offline Hetzner stub, the summary over fixture rows, and
-process sampling against a fake `/proc`. `bun test benchmarks/release/test` covers the stage helpers, the repeat stats and the
-page generator, on synthetic fixtures.
+process sampling against a fake `/proc`. `bun test benchmarks/release/test` covers the stage helpers, the repeat stats, the
+page generator and the release scorecard builder, on synthetic fixtures.
+
+## Release-over-release scorecard
+
+After a release is published, run the same-box previous-release against new-release benchmark and compatibility rerun,
+then build the public scorecard from the two result directories and a measured inputs JSON:
+
+```sh
+bun benchmarks/release/scorecard.ts --base PREVIOUS_RESULTS --candidate NEW_RESULTS \
+  --inputs scorecard-inputs.json --out sproutd-scorecard.json
+```
+
+The inputs JSON carries the measured Compiler/toolchain, Platform and Compatibility rows plus the metadata described in
+`SCHEMA.md` (date, hardware, trials, both commits/generations/ABIs, reference toolchain, methodology and raw data URLs).
+Runtime rows come from the two result directories (throughput, p50/p95/p99, error rate, CPU geomean, idle PSS, cold
+start, wake and apps per box). The command fails closed on any missing value; it never emits a pending scorecard. Copy the
+output to `sproutboat-site` `web/src/data/sproutd-scorecard.json` (the site PR's pending template) and render the section
+images with `bun social/make-scorecard.ts` in the site repo. See `METHODOLOGY.md` for the release sequence.
 
 ## Rivet
 
