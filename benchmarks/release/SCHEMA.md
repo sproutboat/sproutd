@@ -81,10 +81,14 @@ turns two complete result directories from the same box (schema 2) plus a measur
 consumed by `sproutboat-site` `web/src/data/sproutd-scorecard.json` and `social/make-scorecard.ts`. It never writes a
 pending or partial file: every row needs finite `old`, `new`, `deltaPct` and complete metadata, or the command exits 2.
 
-Runtime rows are read from the two directories through `page.ts`'s metric builders, sproutd cells only:
-`load:hello:rps/p50/p95/p99`, error rate from the raw `load` rows, CPU geomean from `cpu:*:p50`, `mem:1000:vk10:pss`,
-`cold:p50`, `wake:p50`, `wake:p95`, and `apps:1536M:vk10` (kept count). `inputs.noise` maps a row id such as `rps` to a
-percentage band; a delta inside the band sets `withinNoise: true`, which the page and images show as `no change`.
+Runtime rows are read from the two directories through `page.ts`'s metric builders, taking sproutd cells for previous
+and new sproutd: `load:hello:rps/p50/p95/p99`, error rate from the raw `load` rows, CPU geomean from `cpu:*:p50`,
+`mem:1000:vk10:pss`, `cold:p50`, `wake:p50`, `wake:p95`, and `apps:1536M:vk10` (kept count). Owner direction for the
+next run adds the pinned current workerd reference alongside both sproutd arms on the same box; before publishing,
+extend this schema, the generator, the site data/components and section images with a workerd baseline/column per
+comparable row. `inputs.noise` maps a row id such as `rps` to a percentage band; a delta inside the band sets
+`withinNoise: true`, which the page and images show as `no change`. The stand-alone alpha 26 to alpha 28 compiler card
+and post stay separate from the sproutd vs workerd benchmark post.
 
 Inputs shape:
 

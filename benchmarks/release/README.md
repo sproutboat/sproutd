@@ -148,20 +148,25 @@ page generator and the release scorecard builder, on synthetic fixtures.
 
 ## Release-over-release scorecard
 
-After a release is published, run the same-box previous-release against new-release benchmark and compatibility rerun,
-then build the public scorecard from the two result directories and a measured inputs JSON:
+After a release is published, run the same-box sproutd vs workerd benchmark with the pinned current workerd/wrangler
+reference alongside the previous sproutd release and the new sproutd release, plus the compatibility rerun. The three
+arms share one box, workload, pins and versions. Then build the public scorecard from the fresh result directories and a
+measured inputs JSON:
 
 ```sh
 bun benchmarks/release/scorecard.ts --base PREVIOUS_RESULTS --candidate NEW_RESULTS \
   --inputs scorecard-inputs.json --out sproutd-scorecard.json
 ```
 
-The inputs JSON carries the measured Compiler/toolchain, Platform and Compatibility rows plus the metadata described in
-`SCHEMA.md` (date, hardware, trials, both commits/generations/ABIs, reference toolchain, methodology and raw data URLs).
-Runtime rows come from the two result directories (throughput, p50/p95/p99, error rate, CPU geomean, idle PSS, cold
-start, wake and apps per box). The command fails closed on any missing value; it never emits a pending scorecard. Copy the
-output to `sproutboat-site` `web/src/data/sproutd-scorecard.json` (the site PR's pending template) and render the section
-images with `bun social/make-scorecard.ts` in the site repo. See `METHODOLOGY.md` for the release sequence.
+Before publishing, extend the scorecard schema, generator, site data/components and section images with the workerd
+baseline/column; the pending site template has previous/new sproutd only. The inputs JSON carries the measured
+Compiler/toolchain, Platform and Compatibility rows plus the metadata described in `SCHEMA.md` (date, hardware, trials,
+both commits/generations/ABIs, reference toolchain, methodology and raw data URLs). Runtime rows come from the result
+directories (throughput, p50/p95/p99, error rate, CPU geomean, idle PSS, cold start, wake and apps per box). The command
+fails closed on any missing value; it never emits a pending scorecard. Keep the stand-alone alpha 26 to alpha 28
+compiler gains on their own card and separate post. Copy the output to `sproutboat-site`
+`web/src/data/sproutd-scorecard.json`, update the main site benchmark data/docs page from the same fresh run, and render
+the section images with `bun social/make-scorecard.ts` in the site repo. See `METHODOLOGY.md` for the release sequence.
 
 ## Rivet
 
