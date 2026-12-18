@@ -80,10 +80,12 @@ setup() {
   ulimit -n 65536 || true
   bun "$HERE/check-pins.ts" || die "pin check failed"
   if [ "$THREE_ARM" = 1 ]; then
-    # The load generator lives in the release trees; a schema 2 harness checkout based on an older commit may not carry it.
-    local loadsrc="$CANDIDATE_SRC"
+    # The schema 2 harness's ramp/soak stages need the loadgen from the harness checkout (open-loop flags). Fall back to a
+    # release tree only if a harness checkout carries no loadgen at all.
+    local loadsrc="$SRC"
+    if [ ! -d "$loadsrc/test/wonder-bench/loadgen" ]; then loadsrc="$CANDIDATE_SRC"; fi
     if [ ! -d "$loadsrc/test/wonder-bench/loadgen" ]; then loadsrc="$BASE_SRC"; fi
-    [ -d "$loadsrc/test/wonder-bench/loadgen" ] || die "no test/wonder-bench/loadgen in CANDIDATE_SRC or BASE_SRC"
+    [ -d "$loadsrc/test/wonder-bench/loadgen" ] || die "no test/wonder-bench/loadgen in SRC, CANDIDATE_SRC or BASE_SRC"
     (cd "$loadsrc/test/wonder-bench/loadgen" && CGO_ENABLED=0 go build -o "$B/bin/loadgen" .) || die "loadgen build failed"
     install -m 0755 "$(command -v workerd)" "$B/bin/workerd" || die "installing the pinned workerd failed"
     [ -x "$B/bin/workerd" ] && [ -x "$B/bin/loadgen" ] || die "setup did not install the shared pinned workerd/loadgen in $B/bin"
