@@ -197,6 +197,13 @@ payload_arm() {
 
 run3() {
   ulimit -n 65536 || true
+  # run.ts writes the provenance and three-arm block into both run.json manifests; export the stack's release metadata
+  # under the BENCH_* names it reads (the stack passes it to remote.sh, not directly to this child process).
+  export BENCH_BASE_COMMIT="${BASE_COMMIT:-}" BENCH_CANDIDATE_COMMIT="${CANDIDATE_COMMIT:-}"
+  export BENCH_BASE_ARCHIVE_SHA256="${BASE_ARCHIVE_SHA256:-}" BENCH_CANDIDATE_ARCHIVE_SHA256="${CANDIDATE_ARCHIVE_SHA256:-}"
+  export BENCH_BASE_LABEL="${BASE_LABEL:-}" BENCH_CANDIDATE_LABEL="${CANDIDATE_LABEL:-}"
+  export BENCH_BASE_REF="${BASE_REF:-}" BENCH_CANDIDATE_REF="${CANDIDATE_REF:-}"
+  export BENCH_HARNESS_COMMIT="${HARNESS_COMMIT:-}" BENCH_HARNESS_ARCHIVE_SHA256="${HARNESS_ARCHIVE_SHA256:-}"
   local args=(--profile "$PROFILE" --app-set "$APP_SET" --base-payload "$B/base/payload" --base-results "$B/results/base")
   [ -n "${STAGES:-}" ] && args+=(--stages "$STAGES")
   [ -n "${TRIALS:-}" ] && args+=(--trials "$TRIALS")
