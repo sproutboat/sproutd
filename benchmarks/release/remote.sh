@@ -57,10 +57,12 @@ now_ms() { date +%s%3N; }
 now_iso() { date -u +%Y-%m-%dT%H:%M:%S.%3NZ; }
 timed() {
   local step="$1"; shift
+  local -a cmd=("$@")
+  [ ${#cmd[@]} -eq 0 ] && cmd=("$step")
   local start_ms start_iso end_ms end_iso dur code=0
   start_ms=$(now_ms)
   start_iso=$(now_iso)
-  "$@" || code=$?
+  "${cmd[@]}" || code=$?
   end_ms=$(now_ms)
   end_iso=$(now_iso)
   dur=$((end_ms - start_ms))
