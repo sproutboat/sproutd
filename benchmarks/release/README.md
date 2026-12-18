@@ -158,11 +158,12 @@ bun benchmarks/release/scorecard.ts --base PREVIOUS_RESULTS --candidate NEW_RESU
   --inputs scorecard-inputs.json --out sproutd-scorecard.json
 ```
 
-Before publishing, extend the scorecard schema, generator, site data/components and section images with the workerd
-baseline/column; the pending site template has previous/new sproutd only. The inputs JSON carries the measured
-Compiler/toolchain, Platform and Compatibility rows plus the metadata described in `SCHEMA.md` (date, hardware, trials,
-both commits/generations/ABIs, reference toolchain, methodology and raw data URLs). Runtime rows come from the result
-directories (throughput, p50/p95/p99, error rate, CPU geomean, idle PSS, cold start, wake and apps per box). The command
+The scorecard schema, generator, site data/components and section images carry the workerd baseline/column beside the
+previous and new sproutd values; every runtime row requires a finite workerd baseline from the same-box new-release
+directory, while compiler/platform/compatibility rows carry `workerd` only when comparable. The inputs JSON carries the
+measured Compiler/toolchain, Platform and Compatibility rows plus the metadata described in `SCHEMA.md` (date, hardware,
+trials, both commits/generations/ABIs, reference toolchain, methodology and raw data URLs). Runtime rows come from the
+result directories (throughput, p50/p95/p99, error rate, CPU geomean, idle PSS, cold start, wake and apps per box). The command
 fails closed on any missing value; it never emits a pending scorecard. Keep the stand-alone alpha 26 to alpha 28
 compiler gains on their own card and separate post. Copy the output to `sproutboat-site`
 `web/src/data/sproutd-scorecard.json`, update the main site benchmark data/docs page from the same fresh run, and render

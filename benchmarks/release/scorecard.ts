@@ -26,6 +26,8 @@ export type ScorecardRow = {
   better: ScorecardBetter;
   old: number | null;
   new: number | null;
+  /** Pinned workerd baseline on the same box for comparable rows; null where no workerd comparison exists (compiler microbenchmark). */
+  workerd: number | null;
   deltaPct: number | null;
   withinNoise: boolean;
   scaleMax?: number;
@@ -40,6 +42,7 @@ export type ScorecardRowInput = {
   better: ScorecardBetter;
   old: number;
   new: number;
+  workerd?: number | null;
   withinNoise?: boolean;
   scaleMax?: number;
   note?: string;
@@ -104,7 +107,7 @@ const SECTION_DEFAULTS: Record<ScorecardSectionId, { title: string; summary: str
   },
   runtime: {
     title: "Runtime",
-    summary: "Same box, previous release against the new release.",
+    summary: "Same box, previous release, new release and the pinned workerd reference.",
   },
   platform: {
     title: "Platform",
@@ -143,6 +146,8 @@ export function normalizeScorecardRow(input: ScorecardRowInput, where: string): 
   if (input.better !== "lower" && input.better !== "higher") throw new Error(`scorecard: ${where}.better must be lower or higher`);
   const oldValue = finiteNumber(input.old, `${where}.old`);
   const newValue = finiteNumber(input.new, `${where}.new`);
+  const workerdValue =
+    input.workerd === undefined || input.workerd === null ? null : finiteNumber(input.workerd, `${where}.workerd`);
   if (input.scaleMax !== undefined && (!Number.isFinite(input.scaleMax) || input.scaleMax <= 0)) throw new Error(`scorecard: ${where}.scaleMax must be a positive number`);
   const row: ScorecardRow = {
     id,
@@ -152,6 +157,7 @@ export function normalizeScorecardRow(input: ScorecardRowInput, where: string): 
     better: input.better,
     old: oldValue,
     new: newValue,
+    workerd: workerdValue,
     deltaPct: deltaPct(oldValue, newValue),
     withinNoise: input.withinNoise === true,
   };
@@ -211,6 +217,10 @@ export function validateScorecard(scorecard: Scorecard): Scorecard {
       seen.add(key);
       if (typeof row.old !== "number" || !Number.isFinite(row.old) || typeof row.new !== "number" || !Number.isFinite(row.new) || typeof row.deltaPct !== "number" || !Number.isFinite(row.deltaPct))
         throw new Error(`scorecard: row ${key} needs finite old, new and deltaPct`);
+      if (row.workerd !== null && (typeof row.workerd !== "number" || !Number.isFinite(row.workerd)))
+        throw new Error(`scorecard: row ${key} workerd must be a finite number or null`);
+      if (section.id === "runtime" && (typeof row.workerd !== "number" || !Number.isFinite(row.workerd)))
+        throw new Error(`scorecard: row ${key} needs a finite workerd baseline on the same box`);
     }
   }
   return scorecard;
@@ -241,13 +251,20 @@ export function assembleScorecard(inputs: ScorecardInputs, runtimeRows?: Scoreca
 
 // ---------- runtime rows from two results directories ----------
 
-function cellFor(metrics: MetricLike[], id: string, field: "median" | "compared" = "median"): { value: number; noisy: boolean; n: number } {
+type ScorecardEngine = "sproutd" | "workerd";
+
+function cellFor(
+  metrics: MetricLike[],
+  id: string,
+  engine: ScorecardEngine = "sproutd",
+  field: "median" | "compared" = "median",
+): { value: number; noisy: boolean; n: number } {
   const metric = metrics.find((m) => m.id === id);
   if (!metric) throw new Error(`scorecard: metric ${JSON.stringify(id)} was not found in the results directory`);
-  const cell = metric.cells.find((c) => c.engine === "sproutd");
-  if (!cell) throw new Error(`scorecard: metric ${JSON.stringify(id)} has no sproutd cell`);
+  const cell = metric.cells.find((c) => c.engine === engine);
+  if (!cell) throw new Error(`scorecard: metric ${JSON.stringify(id)} has no ${engine} cell`);
   const value = field === "compared" ? cell.compared : cell.stat.median;
-  if (!Number.isFinite(value)) throw new Error(`scorecard: metric ${JSON.stringify(id)} has no finite sproutd ${field}`);
+  if (!Number.isFinite(value)) throw new Error(`scorecard: metric ${JSON.stringify(id)} has no finite ${engine} ${field}`);
   return { value, noisy: cell.stat.noisy, n: cell.stat.n };
 }
 
@@ -261,10 +278,10 @@ function rawRows(dir: string): Row[] {
   return rows;
 }
 
-/** Total errors plus bad-status answers over attempts, as a percentage, for the sproutd load rounds. */
-export function errorRateFromRows(rows: Row[]): number {
-  const load = rows.filter((r) => r.kind === "load" && r.engine === "sproutd" && r.route !== "bare");
-  if (!load.length) throw new Error("scorecard: no sproutd load rows for the error rate");
+/** Total errors plus bad-status answers over attempts, as a percentage, for one engine's load rounds. */
+export function errorRateFromRows(rows: Row[], engine: ScorecardEngine = "sproutd"): number {
+  const load = rows.filter((r) => r.kind === "load" && r.engine === engine && r.route !== "bare");
+  if (!load.length) throw new Error(`scorecard: no ${engine} load rows for the error rate`);
   let errors = 0;
   let total = 0;
   for (const r of load) {
@@ -277,22 +294,27 @@ export function errorRateFromRows(rows: Row[]): number {
   return round((100 * errors) / total, 4);
 }
 
-/** Geometric mean of the sproutd p50 medians across the CPU workloads present in the metrics. */
-export function cpuGeomeanFromMetrics(metrics: MetricLike[]): { value: number; workloads: number } {
+/** Geometric mean of one engine's p50 medians across the CPU workloads present in the metrics. */
+export function cpuGeomeanFromMetrics(
+  metrics: MetricLike[],
+  engine: ScorecardEngine = "sproutd",
+): { value: number; workloads: number } {
   const vals: number[] = [];
   for (const metric of metrics) {
     if (!/^cpu:.+:p50$/.test(metric.id)) continue;
-    const cell = metric.cells.find((c) => c.engine === "sproutd");
+    const cell = metric.cells.find((c) => c.engine === engine);
     if (!cell || !Number.isFinite(cell.stat.median) || cell.stat.median <= 0) continue;
     vals.push(cell.stat.median);
   }
-  if (!vals.length) throw new Error("scorecard: no sproutd cpu:*:p50 metrics for the CPU geomean");
+  if (!vals.length) throw new Error(`scorecard: no ${engine} cpu:*:p50 metrics for the CPU geomean`);
   return { value: round(Math.exp(vals.reduce((a, v) => a + Math.log(v), 0) / vals.length), 2), workloads: vals.length };
 }
 
 /**
  * Build the runtime rows from the two same-box result directories.
- * `noise` maps a row id (for example `rps`) to a percentage band; the row is marked withinNoise when |deltaPct| fits.
+ * The workerd baseline column is read from the candidate (new-release) directory, which must carry the same pinned
+ * workerd reference as the previous-release directory. `noise` maps a row id (for example `rps`) to a percentage band;
+ * the row is marked withinNoise when |deltaPct| fits.
  */
 export function runtimeRowsFromDirs(baseDir: string, candidateDir: string, noise: Record<string, number> = {}): ScorecardRowInput[] {
   const base = buildPage([baseDir]).metrics;
@@ -307,26 +329,32 @@ export function runtimeRowsFromDirs(baseDir: string, candidateDir: string, noise
     better: ScorecardBetter,
     oldValue: number,
     newValue: number,
+    workerdValue: number,
   ): ScorecardRowInput => {
     const band = noise[id];
     const withinNoise = typeof band === "number" && Number.isFinite(band) && band >= 0 && Math.abs(deltaPct(oldValue, newValue)) <= band;
-    const out: ScorecardRowInput = { id, label, unit, digits, better, old: oldValue, new: newValue };
+    const out: ScorecardRowInput = { id, label, unit, digits, better, old: oldValue, new: newValue, workerd: workerdValue };
     if (withinNoise) out.withinNoise = true;
     return out;
   };
-  const cpu = { old: cpuGeomeanFromMetrics(base), new: cpuGeomeanFromMetrics(candidate) };
+  const cpu = {
+    old: cpuGeomeanFromMetrics(base),
+    new: cpuGeomeanFromMetrics(candidate),
+    workerd: cpuGeomeanFromMetrics(candidate, "workerd"),
+  };
+  const wd = (id: string, field: "median" | "compared" = "median") => cellFor(candidate, id, "workerd", field).value;
   const rows: ScorecardRowInput[] = [
-    row("rps", "Throughput, hello", "req/s", 0, "higher", cellFor(base, "load:hello:rps").value, cellFor(candidate, "load:hello:rps").value),
-    row("p50", "Latency p50, hello", "ms", 3, "lower", cellFor(base, "load:hello:p50").value, cellFor(candidate, "load:hello:p50").value),
-    row("p95", "Latency p95, hello", "ms", 3, "lower", cellFor(base, "load:hello:p95").value, cellFor(candidate, "load:hello:p95").value),
-    row("p99", "Latency p99, hello", "ms", 3, "lower", cellFor(base, "load:hello:p99").value, cellFor(candidate, "load:hello:p99").value),
-    row("error-rate", "Error rate, load", "%", 2, "lower", errorRateFromRows(baseRows), errorRateFromRows(candidateRows)),
-    row("cpu", `CPU geomean, ${cpu.new.workloads} workloads`, "ms", 2, "lower", cpu.old.value, cpu.new.value),
-    row("memory", "Idle PSS, 1,000 apps", "MiB", 1, "lower", cellFor(base, "mem:1000:vk10:pss").value, cellFor(candidate, "mem:1000:vk10:pss").value),
-    row("cold-p50", "Cold start, p50", "ms", 2, "lower", cellFor(base, "cold:p50").value, cellFor(candidate, "cold:p50").value),
-    row("wake-p50", "Wake, p50", "ms", 2, "lower", cellFor(base, "wake:p50").value, cellFor(candidate, "wake:p50").value),
-    row("wake-p95", "Wake, p95", "ms", 2, "lower", cellFor(base, "wake:p95").value, cellFor(candidate, "wake:p95").value),
-    row("apps-per-box", "Apps per box, 1.5 GiB cap", "apps", 0, "higher", cellFor(base, "apps:1536M:vk10", "compared").value, cellFor(candidate, "apps:1536M:vk10", "compared").value),
+    row("rps", "Throughput, hello", "req/s", 0, "higher", cellFor(base, "load:hello:rps").value, cellFor(candidate, "load:hello:rps").value, wd("load:hello:rps")),
+    row("p50", "Latency p50, hello", "ms", 3, "lower", cellFor(base, "load:hello:p50").value, cellFor(candidate, "load:hello:p50").value, wd("load:hello:p50")),
+    row("p95", "Latency p95, hello", "ms", 3, "lower", cellFor(base, "load:hello:p95").value, cellFor(candidate, "load:hello:p95").value, wd("load:hello:p95")),
+    row("p99", "Latency p99, hello", "ms", 3, "lower", cellFor(base, "load:hello:p99").value, cellFor(candidate, "load:hello:p99").value, wd("load:hello:p99")),
+    row("error-rate", "Error rate, load", "%", 2, "lower", errorRateFromRows(baseRows), errorRateFromRows(candidateRows), errorRateFromRows(candidateRows, "workerd")),
+    row("cpu", `CPU geomean, ${cpu.new.workloads} workloads`, "ms", 2, "lower", cpu.old.value, cpu.new.value, cpu.workerd.value),
+    row("memory", "Idle PSS, 1,000 apps", "MiB", 1, "lower", cellFor(base, "mem:1000:vk10:pss").value, cellFor(candidate, "mem:1000:vk10:pss").value, wd("mem:1000:vk10:pss")),
+    row("cold-p50", "Cold start, p50", "ms", 2, "lower", cellFor(base, "cold:p50").value, cellFor(candidate, "cold:p50").value, wd("cold:p50")),
+    row("wake-p50", "Wake, p50", "ms", 2, "lower", cellFor(base, "wake:p50").value, cellFor(candidate, "wake:p50").value, wd("wake:p50")),
+    row("wake-p95", "Wake, p95", "ms", 2, "lower", cellFor(base, "wake:p95").value, cellFor(candidate, "wake:p95").value, wd("wake:p95")),
+    row("apps-per-box", "Apps per box, 1.5 GiB cap", "apps", 0, "higher", cellFor(base, "apps:1536M:vk10", "sproutd", "compared").value, cellFor(candidate, "apps:1536M:vk10", "sproutd", "compared").value, wd("apps:1536M:vk10", "compared")),
   ];
   return rows;
 }

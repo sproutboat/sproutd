@@ -79,16 +79,19 @@ stays unchanged until a new run exists.
 `bun benchmarks/release/scorecard.ts --base OLD_RESULTS --candidate NEW_RESULTS --inputs scorecard-inputs.json [--out sproutd-scorecard.json]`
 turns two complete result directories from the same box (schema 2) plus a measured inputs JSON into the schema 1 JSON
 consumed by `sproutboat-site` `web/src/data/sproutd-scorecard.json` and `social/make-scorecard.ts`. It never writes a
-pending or partial file: every row needs finite `old`, `new`, `deltaPct` and complete metadata, or the command exits 2.
+pending or partial file: every row needs finite `old`, `new`, `workerd` where comparable, `deltaPct` and complete
+metadata, or the command exits 2.
 
-Runtime rows are read from the two directories through `page.ts`'s metric builders, taking sproutd cells for previous
-and new sproutd: `load:hello:rps/p50/p95/p99`, error rate from the raw `load` rows, CPU geomean from `cpu:*:p50`,
-`mem:1000:vk10:pss`, `cold:p50`, `wake:p50`, `wake:p95`, and `apps:1536M:vk10` (kept count). Owner direction for the
-next run adds the pinned current workerd reference alongside both sproutd arms on the same box; before publishing,
-extend this schema, the generator, the site data/components and section images with a workerd baseline/column per
-comparable row. `inputs.noise` maps a row id such as `rps` to a percentage band; a delta inside the band sets
-`withinNoise: true`, which the page and images show as `no change`. The stand-alone alpha 26 to alpha 28 compiler card
-and post stay separate from the sproutd vs workerd benchmark post.
+Runtime rows are read from the two directories through `page.ts`'s metric builders: sproutd cells from the previous
+release directory (`old`) and the new release directory (`new`), and the pinned workerd baseline column (`workerd`)
+from the new release directory, which must carry the same pinned workerd version and box as the previous release
+directory. Metrics are `load:hello:rps/p50/p95/p99`, error rate from the raw `load` rows, CPU geomean from
+`cpu:*:p50`, `mem:1000:vk10:pss`, `cold:p50`, `wake:p50`, `wake:p95`, and `apps:1536M:vk10` (kept count); each engine
+needs a finite cell. Every runtime row therefore requires a finite `workerd` baseline. Other sections (compiler and
+toolchain, platform, compatibility) may carry a measured `workerd` value where comparable or `null` when they do not
+(the stand-alone compiler microbenchmark has no workerd column). `inputs.noise` maps a row id such as `rps` to a
+percentage band; a delta inside the band sets `withinNoise: true`, which the page and images show as `no change`. The
+stand-alone alpha 26 to alpha 28 compiler card and post stay separate from the sproutd vs workerd benchmark post.
 
 Inputs shape:
 
@@ -114,10 +117,12 @@ Inputs shape:
 ```
 
 The numbers above are schema placeholders only; the command refuses a 0 delta or missing row. Compiler and toolchain,
-Platform and Compatibility values come from their measured sources after the release. `sections.runtime.rows` can
-override the generated runtime rows when a measured row needs a label or `withinNoise` change; the site's pending
-template has null values and is filled only by this command. Output fields: top-level `schemaVersion`, `status:
+Platform and Compatibility values come from their measured sources after the release; include `workerd` on a row there
+only when it is comparable, otherwise omit it (`null` in output). `sections.runtime.rows` can override the generated
+runtime rows when a measured row needs a label or `withinNoise` change, but every runtime row must then include a
+finite `workerd` baseline; the site rejects a published runtime row without one. The site's pending template has null
+values (including `workerd`) and is filled only by this command. Output fields: top-level `schemaVersion`, `status:
 "published"`, `meta`, `sections` in order `compiler`, `runtime`, `platform`, `compatibility`; each section has `id`,
 `title`, `summary`, `oldLabel`, `newLabel`, `rows`; each row has `id`, `label`, `unit`, `digits`, `better`, `old`, `new`,
-`deltaPct`, `withinNoise`, optional `scaleMax` and `note`. Site validation rejects a published file with a missing
-value or metadata field.
+`workerd` (finite baseline or `null`), `deltaPct`, `withinNoise`, optional `scaleMax` and `note`. Site validation rejects
+a published file with a missing value or metadata field, or a published runtime row missing its workerd baseline.

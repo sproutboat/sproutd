@@ -116,11 +116,12 @@ changes inside the noise band and flagged noisy cells as unresolved until a repe
    reproduces `BENCHMARKS.md`. Run `compare.ts` against the previous published run; record deltas and noisy cells. Do not
    mix old 9 Dec numbers with new-release claims.
 5. Build the release scorecard data with `bun benchmarks/release/scorecard.ts --base PREVIOUS_RESULTS --candidate NEW_RESULTS
-   --inputs scorecard-inputs.json --out sproutd-scorecard.json` (`SCHEMA.md`). Before publishing, extend the scorecard
-   schema, generator, site page data and section images with the workerd baseline/column: the current pending template
-   carries previous/new sproutd only and must carry workerd beside them. The inputs carry the measured Compiler and
-   toolchain, Platform and Compatibility rows and the metadata (date, hardware, trials, both commits, generations and
-   ABIs, reference toolchain, methodology and raw data URLs). Stand-alone alpha 26 to alpha 28 compiler gains stay their
+   --inputs scorecard-inputs.json --out sproutd-scorecard.json` (`SCHEMA.md`). The scorecard schema, generator, site page
+   data and section images carry the workerd baseline/column beside previous/new sproutd; every runtime row requires a
+   finite workerd baseline from the new-release results directory (same box and pinned workerd as the previous release
+   directory), and the generator fails closed without it. The inputs carry the measured Compiler and toolchain, Platform
+   and Compatibility rows and the metadata (date, hardware, trials, both commits, generations and ABIs, reference
+   toolchain, methodology and raw data URLs). Stand-alone alpha 26 to alpha 28 compiler gains stay their
    own card and separate post; the main benchmark is sproutd vs workerd, with primary claims where sproutd wins (apps per
    box and density at 1.5 GiB, cold start/wake, memory, deploy) and plain honesty where workerd wins (CPU-heavy latency),
    all on the same box/workload/versions. Use the same-box noise band for `inputs.noise.rps`; a throughput delta inside
