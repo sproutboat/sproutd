@@ -92,7 +92,7 @@ const copyResults = (ssh: SshClient, dir: string) =>
     mkdirSync(dir, { recursive: true });
     // In three-arm mode each complete release directory (results/base, results/candidate) already carries its logs;
     // the single-arm layout keeps its logs beside results/ at the top level.
-    const members = threeArm ? "results run.log" : "results run.log build.json scan.log specs.json";
+    const members = threeArm ? "results run.log three-arm" : "results run.log build.json scan.log specs.json";
     const b64 = yield* sh(
       ssh,
       `cd /srv/sproutd-bench && tar -czf - ${members} 2>/dev/null | base64 -w0 || true`,

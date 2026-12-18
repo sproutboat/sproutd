@@ -76,11 +76,16 @@ setup() {
   command -v jq >/dev/null || die "jq is not installed"
   loginctl show-user "$(id -un)" -p Linger 2>/dev/null | grep -q 'Linger=yes' || die "lingering is off: loginctl enable-linger $(id -un)"
   ulimit -n 65536 || true
-  bun "$HERE/check-pins.ts"
+  bun "$HERE/check-pins.ts" || die "pin check failed"
   if [ "$THREE_ARM" = 1 ]; then
-    (cd "$SRC/test/wonder-bench/loadgen" && CGO_ENABLED=0 go build -o "$B/bin/loadgen" .)
-    install -m 0755 "$(command -v workerd)" "$B/bin/workerd"
-    return
+    # The load generator lives in the release trees; a schema 2 harness checkout based on an older commit may not carry it.
+    local loadsrc="$CANDIDATE_SRC"
+    if [ ! -d "$loadsrc/test/wonder-bench/loadgen" ]; then loadsrc="$BASE_SRC"; fi
+    [ -d "$loadsrc/test/wonder-bench/loadgen" ] || die "no test/wonder-bench/loadgen in CANDIDATE_SRC or BASE_SRC"
+    (cd "$loadsrc/test/wonder-bench/loadgen" && CGO_ENABLED=0 go build -o "$B/bin/loadgen" .) || die "loadgen build failed"
+    install -m 0755 "$(command -v workerd)" "$B/bin/workerd" || die "installing the pinned workerd failed"
+    [ -x "$B/bin/workerd" ] && [ -x "$B/bin/loadgen" ] || die "setup did not install the shared pinned workerd/loadgen in $B/bin"
+    return 0
   fi
   (cd "$SRC/test/wonder-bench/loadgen" && CGO_ENABLED=0 go build -o "$B/payload/bin/loadgen" .)
   install -m 0755 "$(command -v workerd)" "$B/payload/bin/workerd"
@@ -160,19 +165,20 @@ build_arm() {
 
 compile_arm() {
   local arm="$1" src="$2"
-  [ -f "$B/$arm/pack.path" ] && { echo "compile-$arm: $B/$arm/pack.path exists, kept"; return; }
+  [ -f "$B/$arm/pack.path" ] && { echo "compile-$arm: $B/$arm/pack.path exists, kept"; return 0; }
   mkdir -p "$B/$arm"
   if [ ! -f "$B/specs.json" ]; then
-    bun "$HERE/specs.ts" "$B/specs.json" --extra "$EXTRA" --limit "$LIMIT"
+    bun "$HERE/specs.ts" "$B/specs.json" --extra "$EXTRA" --limit "$LIMIT" || die "specs generation failed"
   fi
   (cd "$src" && SPROUTD_COMPAT_TIMEOUT_S=900 systemd-run --user --scope --quiet -p MemoryMax=26G \
-    bun build/a21/scan-dynamic-compatibility.ts "$B/$arm/gen/generation" "$B/specs.json" --slim --jobs "$JOBS" --work "$B/$arm/work" > "$B/$arm/scan.log")
+    bun build/a21/scan-dynamic-compatibility.ts "$B/$arm/gen/generation" "$B/specs.json" --slim --jobs "$JOBS" --work "$B/$arm/work" > "$B/$arm/scan.log") \
+    || { tail -40 "$B/$arm/scan.log" >&2 || true; die "compile-$arm scan failed; see $B/$arm/scan.log"; }
   local scan pack
   scan=$(tail -1 "$B/$arm/scan.log" | jq -r .output)
   [ -d "$scan" ] || die "scan-$arm did not print a directory; see $B/$arm/scan.log"
-  pack=$(cd "$src" && bun build/a21/pack-compatibility-proof.ts "$B/$arm/gen/generation" "$scan" --work "$B/$arm/work" | tail -1)
+  pack=$(cd "$src" && bun build/a21/pack-compatibility-proof.ts "$B/$arm/gen/generation" "$scan" --work "$B/$arm/work" | tail -1) || die "pack-$arm failed"
   [ -d "$pack" ] || die "pack-$arm did not print a directory"
-  (cd "$src" && bun build/build-dynamic-apps.ts "$pack")
+  (cd "$src" && bun build/build-dynamic-apps.ts "$pack") || die "build-dynamic-apps-$arm failed"
   echo "$pack" > "$B/$arm/pack.path"
   jq -r '.summary' "$B/$arm/scan.log" || true
 }
