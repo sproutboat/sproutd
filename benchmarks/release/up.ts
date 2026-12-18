@@ -4,6 +4,8 @@
 //   bun benchmarks/release/up.ts                       # full run, ccx33 in fsn1 (about 2.5 h, about EUR 0.25)
 //   bun benchmarks/release/up.ts --profile smoke       # every stage at small sizes, about 20 min
 //   bun benchmarks/release/up.ts --trials 5            # more repeats for the variance columns (default: full 3, smoke 1)
+//   bun benchmarks/release/up.ts --trials 5 --base-ref v2026.12.14 --candidate-ref v2026.12.18
+//                                                      # three-arm same-box run: previous release + new release + pinned workerd
 //   bun benchmarks/release/up.ts --engine rivet        # the separate single-box Rivet stack (alchemy/rivet-stack.ts)
 //   bun benchmarks/release/up.ts --plan                # print what would be created; no box, no SSH, read-only token enough
 //   HCLOUD_TOKEN=... bun benchmarks/release/up.ts --type ccx43 --location hel1
@@ -15,11 +17,11 @@
 // finished and nothing is deleted before the results are safe. `alchemy destroy` is retried and followed by a label sweep,
 // because a process that is killed cannot run a finalizer. If this script itself dies, run
 // `bun benchmarks/release/sweep.ts --label run=<run-id>` to see what is left and add `--yes` to delete it.
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { PINS, PRICE_EUR_PER_HOUR } from "./versions.ts";
 import { parseTrials, sha256File } from "./schema.ts";
-import { packCheckout } from "./tarball.ts";
+import { packCheckout, packRef } from "./tarball.ts";
 import { KINDS, sweepByLabel, type SweepReport } from "./alchemy/hetzner.ts";
 import { expiresAt, runSelector } from "./alchemy/labels.ts";
 import { decideTeardown } from "./alchemy/teardown.ts";
@@ -63,6 +65,48 @@ if (!["synthetic", "survey"].includes(appSet)) {
   console.error(`--app-set must be synthetic or survey, not ${JSON.stringify(appSet)}`);
   process.exit(2);
 }
+// Three-arm same-box mode: --base-ref is the previous sproutd release ref, --candidate-ref the new release ref (default
+// HEAD). Without --base-ref the single-arm path is unchanged. The schema 2 harness is this checkout (HEAD); both release
+// refs are packed as their own committed trees and built/compiled on the same box against one pinned workerd reference.
+const baseRef = arg("--base-ref", "");
+const candidateRefArg = arg("--candidate-ref", "");
+const threeArm = baseRef !== "";
+if (!threeArm && candidateRefArg) {
+  console.error("--candidate-ref requires --base-ref (three-arm same-box mode)");
+  process.exit(2);
+}
+const candidateRef = threeArm ? candidateRefArg || "HEAD" : "";
+const baseLabel = threeArm ? baseRef : "";
+const candidateLabel = threeArm ? candidateRef : "";
+if (threeArm) {
+  if (engine !== "sproutd") {
+    console.error("--base-ref/--candidate-ref (three-arm same-box mode) is only available with --engine sproutd");
+    process.exit(2);
+  }
+  if (appSet !== "synthetic") {
+    console.error("--base-ref/--candidate-ref (three-arm same-box mode) supports --app-set synthetic only");
+    process.exit(2);
+  }
+}
+const resolveRefCommit = (ref: string, flag: string) => {
+  const r = Bun.spawnSync(["git", "-C", root, "rev-parse", "--verify", "--quiet", `${ref}^{commit}`], { stdout: "pipe", stderr: "pipe" });
+  const sha = r.stdout.toString().trim();
+  if (r.exitCode !== 0 || !/^[0-9a-f]{40}$/.test(sha)) {
+    console.error(`${flag} ${JSON.stringify(ref)} does not name a commit in this repository`);
+    process.exit(2);
+  }
+  return sha;
+};
+let resolvedBaseCommit = "";
+let resolvedCandidateCommit = "";
+if (threeArm) {
+  resolvedBaseCommit = resolveRefCommit(baseRef, "--base-ref");
+  resolvedCandidateCommit = resolveRefCommit(candidateRef, "--candidate-ref");
+  if (resolvedBaseCommit === resolvedCandidateCommit) {
+    console.error(`--base-ref and --candidate-ref both resolve to ${resolvedBaseCommit}; three-arm needs two release commits`);
+    process.exit(2);
+  }
+}
 const runId = arg("--run-id", new Date().toISOString().replace(/[-:]/g, "").replace(/\..*/, "").replace("T", "-"));
 const timeoutMinutes = Number(arg("--timeout", profile === "smoke" ? "30" : "240"));
 if (!Number.isFinite(timeoutMinutes) || timeoutMinutes <= 0) {
@@ -92,8 +136,15 @@ if (!process.env.HCLOUD_TOKEN) {
 // The checkout the box gets: the committed tree only (`git archive HEAD`, via tarball.ts), because the run has to be
 // reproducible from the commit it records. A dirty tree is refused rather than packed: an untracked `.env` or key file is
 // exactly what must never ship. A plan packs nothing: it is read-only, ships no tarball and must work from any checkout state.
+// In three-arm mode the harness tarball is HEAD (schema 2 scripts) and each release ref is packed as its own tree.
 const tarball = join(results, "checkout.tgz");
+const baseTarball = join(results, "checkout-base.tgz");
+const candidateTarball = join(results, "checkout-candidate.tgz");
 let tarballSha256 = "";
+let baseTarballSha256 = "";
+let candidateTarballSha256 = "";
+let baseCommit = resolvedBaseCommit;
+let candidateCommit = resolvedCandidateCommit;
 mkdirSync(results, { recursive: true });
 if (!plan) {
   try {
@@ -102,12 +153,43 @@ if (!plan) {
     console.log(
       `checkout: ${packed.files} committed files, ${(packed.bytes / 1e6).toFixed(1)} MB -> ${packed.tarball} (commit ${packed.commit.slice(0, 12)}, sha256 ${tarballSha256.slice(0, 16)}…)`,
     );
+    if (threeArm) {
+      const basePacked = packRef({ root, ref: baseRef, out: baseTarball });
+      const candidatePacked = packRef({ root, ref: candidateRef, out: candidateTarball });
+      baseCommit = basePacked.commit;
+      candidateCommit = candidatePacked.commit;
+      if (baseCommit === candidateCommit) throw new Error(`three-arm: --base-ref and --candidate-ref both resolve to ${baseCommit}; two release commits are required`);
+      baseTarballSha256 = sha256File(basePacked.tarball);
+      candidateTarballSha256 = sha256File(candidatePacked.tarball);
+      console.log(
+        `base release (${baseLabel}): ${basePacked.files} committed files, ${(basePacked.bytes / 1e6).toFixed(1)} MB -> ${basePacked.tarball} (commit ${baseCommit.slice(0, 12)}, sha256 ${baseTarballSha256.slice(0, 16)}…)`,
+      );
+      console.log(
+        `candidate release (${candidateLabel}): ${candidatePacked.files} committed files, ${(candidatePacked.bytes / 1e6).toFixed(1)} MB -> ${candidatePacked.tarball} (commit ${candidateCommit.slice(0, 12)}, sha256 ${candidateTarballSha256.slice(0, 16)}…)`,
+      );
+      writeFileSync(
+        join(results, "three-arm.json"),
+        JSON.stringify(
+          {
+            runId,
+            harness: { ref: "HEAD", commit: packed.commit, archiveSha256: tarballSha256, tarball: "checkout.tgz" },
+            base: { ref: baseRef, label: baseLabel, commit: baseCommit, archiveSha256: baseTarballSha256, tarball: "checkout-base.tgz" },
+            candidate: { ref: candidateRef, label: candidateLabel, commit: candidateCommit, archiveSha256: candidateTarballSha256, tarball: "checkout-candidate.tgz" },
+            sharedWorkerd: PINS.workerd,
+            results: { base: "results/base", candidate: "results/candidate" },
+          },
+          null,
+          2,
+        ) + "\n",
+      );
+    }
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     process.exit(2);
   }
 }
 console.log(`run ${runId}: ${type} in ${location}, profile ${profile}${engine === "rivet" ? "" : `, limit ${limit}, extra ${extra}, apps ${appSet}`}${stages ? `, stages ${stages}` : ""} (engine ${engine})`);
+if (threeArm) console.log(`three-arm same-box: base ${baseLabel} (${baseCommit.slice(0, 12)}), candidate ${candidateLabel} (${candidateCommit.slice(0, 12)}), shared pinned workerd ${PINS.workerd}`);
 console.log(`labels: ${selector} (expires ${expires})`);
 const eur = ((PRICE_EUR_PER_HOUR[type] ?? PRICE_EUR_PER_HOUR.ccx33!) + 0.0008) * (profile === "smoke" ? 0.25 : 2.5);
 console.log(`estimate: about EUR ${eur.toFixed(2)} at list price for ${profile === "smoke" ? "about 0.25" : "about 2.5"} h (the bill is the elapsed time)`);
@@ -134,6 +216,20 @@ const env = {
   BENCH_SOURCE_COMMIT: commit,
   BENCH_SOURCE_DIRTY: dirty ? "1" : "0",
   BENCH_DRY_RUN: plan ? "1" : "0",
+  ...(threeArm
+    ? {
+        BENCH_BASE_TARBALL: baseTarball,
+        BENCH_BASE_TARBALL_SHA256: baseTarballSha256,
+        BENCH_CANDIDATE_TARBALL: candidateTarball,
+        BENCH_CANDIDATE_TARBALL_SHA256: candidateTarballSha256,
+        BENCH_BASE_COMMIT: baseCommit,
+        BENCH_CANDIDATE_COMMIT: candidateCommit,
+        BENCH_BASE_LABEL: baseLabel,
+        BENCH_CANDIDATE_LABEL: candidateLabel,
+        BENCH_BASE_REF: baseRef,
+        BENCH_CANDIDATE_REF: candidateRef,
+      }
+    : {}),
 };
 
 // `plan` does not take `--yes` (it is read-only and rejects the flag), while deploy and destroy need it: with

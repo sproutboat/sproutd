@@ -11,15 +11,38 @@ import { appendFileSync, existsSync, writeFileSync } from "node:fs";
 import { readJsonl } from "./lib.ts";
 
 type Row = Record<string, any>;
+/** One measured arm in the three-arm same-box mode; in the single-box path the arms are just sproutd and workerd. */
+export type RunArm = { id: string; engine: string; fileOf: (stage: string) => string };
 export type RunCtx = {
   profile: "full" | "smoke";
   engines: readonly string[];
+  /** Optional explicit arms (three-arm path): each writes its own files and rotates its order per trial. */
+  arms?: readonly RunArm[];
   /** Trial count override from run.ts --trials; ramp uses it, soak keeps its explicit profile (1 hour per trial). */
   trials?: number;
   fileOf: (stage: string) => string;
   bench: (cmd: string, out: string, ...extra: (string | number)[]) => void;
   log: (...a: unknown[]) => void;
 };
+
+/** Rotate the arm order by trial, so every arm takes first/middle/last position across repeats (A B for two, A B C for three). */
+export function rotatedArms<T>(arms: readonly T[], trial: number): T[] {
+  if (!arms.length) return [];
+  const k = ((trial % arms.length) + arms.length) % arms.length;
+  return [...arms.slice(k), ...arms.slice(0, k)];
+}
+
+const armsOf = (c: RunCtx): RunArm[] =>
+  c.arms?.length ? [...c.arms] : c.engines.map((engine) => ({ id: engine, engine, fileOf: c.fileOf }));
+
+/** Half of the lowest arm's best closed-loop throughput on the soak route, from each arm's ramp rows. */
+export function soakRateForArms(arms: readonly RunArm[], route: string): number {
+  const best = arms.map((arm) => {
+    const rows = readJsonl(arm.fileOf("ramp"));
+    return Math.max(0, ...rows.filter((r) => r.kind === "ramp" && r.engine === arm.engine && r.route === route && r.mode === "closed" && !r.probe && r.errorPct <= 1).map((r) => r.rps as number));
+  });
+  return best.length && best.every((b) => b > 0) ? Math.floor(Math.min(...best) / 2) : 0;
+}
 
 export const rampProfile = (profile: "full" | "smoke", trials?: number) =>
   profile === "full"
@@ -54,35 +77,42 @@ export function soakRate(rampRows: Row[], route: string, engines: readonly strin
 }
 
 export function runRampSoak(stage: "ramp" | "soak", c: RunCtx) {
-  const file = c.fileOf(stage);
-  const alternate = (t: number) => (t % 2 ? [...c.engines].reverse() : [...c.engines]);
+  const arms = armsOf(c);
+  const armFiles = [...new Set(arms.map((a) => a.fileOf(stage)))];
+  const alternate = (t: number) => rotatedArms(arms, t);
   if (stage === "ramp") {
     const P = rampProfile(c.profile, c.trials);
     const routes = (flag("--ramp-routes") ?? P.routes.join(",")).split(","), modes = (flag("--ramp-modes") ?? P.modes.join(",")).split(",");
     const stepSecs = flag("--ramp-step-secs") ?? String(P.stepSecs);
     const key = (r: Row) => `${r.engine}|${r.route}|${r.mode}|${r.trial}`;
-    const finished = existsSync(file) ? settle(file, key, "ramp-end") : new Set<string>();
+    const finished = new Set<string>();
+    for (const file of armFiles)
+      if (existsSync(file)) for (const k of settle(file, key, "ramp-end")) finished.add(`${file}|${k}`);
     for (const route of routes)
       for (const mode of modes)
         for (let t = 0; t < P.trials; t++)
-          for (const e of alternate(t)) {
-            if (finished.has(`${e}|${route}|${mode}|${t}`)) continue;
+          for (const arm of alternate(t)) {
+            const file = arm.fileOf(stage);
+            if (finished.has(`${file}|${arm.engine}|${route}|${mode}|${t}`)) continue;
             const extra = mode === "closed" ? ["--ladder", flag("--ramp-ladder") ?? P.ladder] : ["--rates", "auto", "--fracs", P.fracs];
-            c.bench("ramp", file, "--engine", e, "--route", route, "--mode", mode, "--trial", t, "--step-secs", stepSecs, "--warm-secs", P.warm, ...extra);
+            c.bench("ramp", file, "--engine", arm.engine, "--route", route, "--mode", mode, "--trial", t, "--step-secs", stepSecs, "--warm-secs", P.warm, ...extra);
           }
   } else {
     const P = soakProfile(c.profile);
     const route = flag("--soak-route") ?? P.route;
     const secs = flag("--soak-secs") ?? String(P.secs);
     const rateArg = flag("--soak-rate") ?? "auto";
-    const rate = rateArg === "auto" ? soakRate(readJsonl(c.fileOf("ramp")), route, c.engines) : Number(rateArg);
-    c.log("soak", route, `${secs}s`, rate ? `open loop at ${rate} req/s (half the lower engine's best closed-loop rate)` : "closed loop");
+    const rate = rateArg === "auto" ? soakRateForArms(arms, route) : Number(rateArg);
+    c.log("soak", route, `${secs}s`, rate ? `open loop at ${rate} req/s (half the lower arm's best closed-loop rate)` : "closed loop");
     const key = (r: Row) => `${r.engine}|${r.trial}`;
-    const finished = existsSync(file) ? settle(file, key, "soak") : new Set<string>();
+    const finished = new Set<string>();
+    for (const file of armFiles)
+      if (existsSync(file)) for (const k of settle(file, key, "soak")) finished.add(`${file}|${k}`);
     for (let t = 0; t < P.trials; t++)
-      for (const e of alternate(t)) {
-        if (finished.has(`${e}|${t}`)) continue;
-        c.bench("soak", file, "--engine", e, "--route", route, "--trial", t, "--secs", secs, "--rate", rate, "--conns", flag("--soak-conns") ?? P.conns, "--window-secs", P.windowSecs, "--sample-secs", P.sampleSecs);
+      for (const arm of alternate(t)) {
+        const file = arm.fileOf(stage);
+        if (finished.has(`${file}|${arm.engine}|${t}`)) continue;
+        c.bench("soak", file, "--engine", arm.engine, "--route", route, "--trial", t, "--secs", secs, "--rate", rate, "--conns", flag("--soak-conns") ?? P.conns, "--window-secs", P.windowSecs, "--sample-secs", P.sampleSecs);
       }
   }
 }

@@ -103,11 +103,14 @@ changes inside the noise band and flagged noisy cells as unresolved until a repe
 2. After the release tag is cut, start from the tagged commit on a clean tree, confirm `bun install --frozen-lockfile`
    and the Alchemy install, then run `up.ts --plan` to confirm box type/location and that nothing is created.
 3. Run the same-box sproutd vs workerd benchmark with the pinned current workerd/wrangler reference alongside the
-   previous sproutd release and the new sproutd release, on a quiet `ccx33`/`fsn1` box with `HCLOUD_TOKEN` kept local.
-   Same box, workload, pins and versions for all three arms; complete schema 2 result directories (`run.json`, raw rows,
-   `SHA256SUMS`) from the same host and toolchain with `--profile full --trials N` (owner-chosen count, at least 5 where
-   practical). The harness packs one committed tree per run; the three-arm same-box path must keep two sproutd release
-   trees and the pinned workerd reference on one box without changing pins. Keep release commits, generations, workerd
+   previous sproutd release and the new sproutd release, on a quiet `ccx33`/`fsn1` box with `HCLOUD_TOKEN` kept local:
+   `up.ts --profile full --trials N --base-ref v2026.12.14 --candidate-ref v2026.12.18` (owner count at least 5 where
+   practical). The three-arm same-box path packs the schema 2 harness checkout plus both release trees (`packRef`),
+   builds and compiles each release tree with its own toolchain on one box against one pinned workerd reference, and
+   rotates the three arms per trial without changing pins. Complete schema 2 result directories (`run.json`, raw rows,
+   `timings.jsonl`, `SHA256SUMS`, logs) are written at `results/<run>/results/base/` (previous sproutd + shared workerd
+   rows) and `results/<run>/results/candidate/` (new sproutd + the same workerd rows), each with release commit, generation
+   ABI, archive SHA-256, box identity, harness commit and `threeArm` block. Keep release commits, generations, workerd
    version and results/logs paired, then delete the box. Do not run on production hosts or during concurrent
    requalification. Run the compatibility corpus rerun on the new release on disposable Boat VMs or the same helper path,
    keeping the 077 differential harness and its pins.

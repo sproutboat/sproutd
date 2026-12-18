@@ -6,6 +6,7 @@ import { join } from "node:path";
 import {
   SCORECARD_SCHEMA_VERSION,
   assembleScorecard,
+  assertSameBoxForScorecard,
   cpuGeomeanFromMetrics,
   deltaPct,
   errorRateFromRows,
@@ -182,6 +183,35 @@ describe("runtime rows from two result directories", () => {
     } finally {
       rmSync(oldDir, { recursive: true, force: true });
       rmSync(newDir, { recursive: true, force: true });
+    }
+  });
+
+  test("same-box check rejects a different workerd version, box or run when manifests are present", () => {
+    const manifest = (over: Record<string, any> = {}) => ({
+      schemaVersion: 2,
+      runId: "r1",
+      pins: { workerd: "1.20261203.1" },
+      toolchain: { workerd: "workerd 1.20261203.1" },
+      host: { serverId: 42, hostname: "bench" },
+      ...over,
+    });
+    const withRun = (run: Record<string, any>, extra: Record<string, unknown>[] = []) => {
+      const d = dir({ load: [loadRow(), workerdLoad(), ...(extra as any[])] });
+      writeFileSync(join(d, "run.json"), JSON.stringify(run));
+      return d;
+    };
+    const base = withRun(manifest());
+    const candidate = withRun(manifest());
+    try {
+      expect(() => assertSameBoxForScorecard(base, candidate)).not.toThrow();
+      const wrongWorkerd = withRun(manifest({ toolchain: { workerd: "workerd 1.20261204.1" } }));
+      expect(() => assertSameBoxForScorecard(base, wrongWorkerd)).toThrow(/workerd differ/);
+      const wrongBox = withRun(manifest({ host: { serverId: 43, hostname: "other" } }));
+      expect(() => assertSameBoxForScorecard(base, wrongBox)).toThrow(/different boxes/);
+      const wrongRun = withRun(manifest({ runId: "r2" }));
+      expect(() => assertSameBoxForScorecard(base, wrongRun)).toThrow(/different runs/);
+    } finally {
+      for (const d of [base, candidate]) rmSync(d, { recursive: true, force: true });
     }
   });
 

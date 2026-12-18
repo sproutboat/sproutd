@@ -6,15 +6,23 @@
 # The Alchemy stack copies a checkout to $SRC, runs `all` over SSH as the `bench` user, and copies $B/results back. The steps
 # are idempotent enough to resume by hand after a failure: an existing generation, pack or payload is kept unless you delete it.
 #
-# Environment: B (working dir, default /srv/sproutd-bench), SRC (checkout, default /srv/sproutd), PROFILE (full|smoke),
+# Environment: B (working dir, default /srv/sproutd-bench), SRC (harness checkout, default /srv/sproutd), PROFILE (full|smoke),
 # EXTRA (extra corpus sets, default 2), LIMIT (first N corpus programs, 0 = all), JOBS (compile jobs), STAGES (run.ts stages),
 # TRIALS (optional repeat count), APP_SET (synthetic, the default, or survey). With APP_SET=survey, SURVEY_APPS (default $B/memsurvey-apps) is the prepared
 # survey tree: `setup` builds it from the survey's pins (appsets/survey/prep.ts), and the compile step emits its specs and
 # request table instead of the synthetic programs. SURVEY_GROUPS (comma list) and SURVEY_INCLUDE_REFUSED narrow or widen that
 # selection.
+#
+# THREE_ARM=1 runs the same-box three-arm path: SRC is the schema 2 harness tree, BASE_SRC and CANDIDATE_SRC are the two
+# committed sproutd release trees (`up.ts --base-ref/--candidate-ref`), each built and compiled with its own toolchain on
+# this one box. The pinned workerd reference is shared (runs once per trial from the candidate payload) and its rows are
+# copied into both complete result directories ($B/results/base and $B/results/candidate). No pin is changed between arms.
 set -euo pipefail
 B=${B:-/srv/sproutd-bench}
 SRC=${SRC:-/srv/sproutd}
+THREE_ARM=${THREE_ARM:-0}
+BASE_SRC=${BASE_SRC:-}
+CANDIDATE_SRC=${CANDIDATE_SRC:-}
 HERE="$SRC/benchmarks/release"
 PROFILE=${PROFILE:-full}
 EXTRA=${EXTRA:-2}
@@ -27,12 +35,21 @@ export SPROUTD_CACHE=${SPROUTD_CACHE:-$HOME/.cache/sproutd}
 
 die() { echo "$*" >&2; exit 1; }
 [ "$APP_SET" = synthetic ] || [ "$APP_SET" = survey ] || die "APP_SET must be synthetic or survey"
-mkdir -p "$B" "$B/payload/bin" "$B/results" "$B/work"
+if [ "$THREE_ARM" = 1 ]; then
+  [ "$APP_SET" = synthetic ] || die "THREE_ARM=1 supports APP_SET=synthetic only"
+  [ -n "$BASE_SRC" ] && [ -d "$BASE_SRC" ] || die "THREE_ARM=1 needs BASE_SRC (a release tree directory)"
+  [ -n "$CANDIDATE_SRC" ] && [ -d "$CANDIDATE_SRC" ] || die "THREE_ARM=1 needs CANDIDATE_SRC (a release tree directory)"
+  mkdir -p "$B/three-arm" "$B/bin"
+  TIMINGS="$B/three-arm/remote-timings.jsonl"
+else
+  mkdir -p "$B/payload/bin" "$B/results"
+  TIMINGS="$B/results/timings.jsonl"
+fi
+mkdir -p "$B" "$B/work"
 # Go 1.21+ (the pin is 1.22.2) refuses even `go version` when it cannot stat the cwd, and prints the reason
 # only on stderr. The stack launches this with `runuser` from root's SSH session, whose cwd is /root (mode 0700),
 # so the bench user saw an empty stdout and the pin check said Go was not installed.
 cd "$B"
-TIMINGS="$B/results/timings.jsonl"
 
 # Wall-clock row per remote step, so build, compile/pack/deploy, payload and the run stage have start/finish times next to
 # the raw measurements. A failure is recorded before the step's non-zero exit is returned.
@@ -60,6 +77,11 @@ setup() {
   loginctl show-user "$(id -un)" -p Linger 2>/dev/null | grep -q 'Linger=yes' || die "lingering is off: loginctl enable-linger $(id -un)"
   ulimit -n 65536 || true
   bun "$HERE/check-pins.ts"
+  if [ "$THREE_ARM" = 1 ]; then
+    (cd "$SRC/test/wonder-bench/loadgen" && CGO_ENABLED=0 go build -o "$B/bin/loadgen" .)
+    install -m 0755 "$(command -v workerd)" "$B/bin/workerd"
+    return
+  fi
   (cd "$SRC/test/wonder-bench/loadgen" && CGO_ENABLED=0 go build -o "$B/payload/bin/loadgen" .)
   install -m 0755 "$(command -v workerd)" "$B/payload/bin/workerd"
   if [ "$APP_SET" = survey ]; then
@@ -126,13 +148,112 @@ summary() {
   bun "$HERE/summarize.ts" "$B/results"
 }
 
-case ${1:-all} in
-  setup) timed setup ;;
-  build) timed build ;;
-  compile) timed compile ;;
-  payload) timed payload ;;
-  run) timed run ;;
-  summary) timed summary ;;
-  all) timed setup && timed build && timed compile && timed payload && timed run && timed summary ;;
-  *) die "usage: $0 setup|build|compile|payload|run|summary|all" ;;
-esac
+# ---------- three-arm same-box path (THREE_ARM=1) ----------
+build_arm() {
+  local arm="$1" src="$2"
+  mkdir -p "$B/$arm"
+  [ -f "$B/$arm/build.json" ] && { echo "build-$arm: $B/$arm/build.json exists, kept"; return; }
+  (cd "$src" && systemd-run --user --scope --quiet -p MemoryMax=24G bun build/build.ts "$B/$arm/gen" > "$B/$arm/build.json" 2> "$B/$arm/build.log") \
+    || { tail -40 "$B/$arm/build.log" >&2; die "build-$arm failed; see $B/$arm/build.log"; }
+  grep -q '"matchesExpected": true' "$B/$arm/build.json" || die "the $arm generation differs from its inputs/expected.json; see $B/$arm/build.json"
+}
+
+compile_arm() {
+  local arm="$1" src="$2"
+  [ -f "$B/$arm/pack.path" ] && { echo "compile-$arm: $B/$arm/pack.path exists, kept"; return; }
+  mkdir -p "$B/$arm"
+  if [ ! -f "$B/specs.json" ]; then
+    bun "$HERE/specs.ts" "$B/specs.json" --extra "$EXTRA" --limit "$LIMIT"
+  fi
+  (cd "$src" && SPROUTD_COMPAT_TIMEOUT_S=900 systemd-run --user --scope --quiet -p MemoryMax=26G \
+    bun build/a21/scan-dynamic-compatibility.ts "$B/$arm/gen/generation" "$B/specs.json" --slim --jobs "$JOBS" --work "$B/$arm/work" > "$B/$arm/scan.log")
+  local scan pack
+  scan=$(tail -1 "$B/$arm/scan.log" | jq -r .output)
+  [ -d "$scan" ] || die "scan-$arm did not print a directory; see $B/$arm/scan.log"
+  pack=$(cd "$src" && bun build/a21/pack-compatibility-proof.ts "$B/$arm/gen/generation" "$scan" --work "$B/$arm/work" | tail -1)
+  [ -d "$pack" ] || die "pack-$arm did not print a directory"
+  (cd "$src" && bun build/build-dynamic-apps.ts "$pack")
+  echo "$pack" > "$B/$arm/pack.path"
+  jq -r '.summary' "$B/$arm/scan.log" || true
+}
+
+payload_arm() {
+  local arm="$1"
+  mkdir -p "$B/$arm/payload/bin"
+  [ -f "$B/$arm/payload/programs.json" ] && { echo "payload-$arm: $B/$arm/payload/programs.json exists, kept"; return; }
+  [ -f "$B/bin/workerd" ] && [ -f "$B/bin/loadgen" ] || die "setup did not install the shared pinned workerd/loadgen in $B/bin"
+  install -m 0755 "$B/bin/workerd" "$B/$arm/payload/bin/workerd"
+  install -m 0755 "$B/bin/loadgen" "$B/$arm/payload/bin/loadgen"
+  bun "$HERE/bench.ts" prepare "$B/$arm/payload" "$(cat "$B/$arm/pack.path")"
+}
+
+run3() {
+  ulimit -n 65536 || true
+  local args=(--profile "$PROFILE" --app-set "$APP_SET" --base-payload "$B/base/payload" --base-results "$B/results/base")
+  [ -n "${STAGES:-}" ] && args+=(--stages "$STAGES")
+  [ -n "${TRIALS:-}" ] && args+=(--trials "$TRIALS")
+  BENCH_BASE_BUILD_JSON="$B/base/build.json" BENCH_CANDIDATE_BUILD_JSON="$B/candidate/build.json" \
+    bun "$HERE/run.ts" "$B/candidate/payload" "$B/results/candidate" "${args[@]}"
+}
+
+summary3() {
+  bun "$HERE/summarize.ts" "$B/results/base"
+  bun "$HERE/summarize.ts" "$B/results/candidate"
+}
+
+finalize_single() {
+  bun "$HERE/finalize.ts" --results "$B/results"
+}
+
+finalize3() {
+  local arm dir
+  for arm in base candidate; do
+    dir="$B/results/$arm"
+    [ -d "$dir" ] || die "missing result directory $dir"
+    cp -f "$B/$arm/build.json" "$dir/build.json" 2>/dev/null || true
+    cp -f "$B/$arm/build.log" "$dir/build.log" 2>/dev/null || true
+    cp -f "$B/$arm/scan.log" "$dir/scan.log" 2>/dev/null || true
+    cp -f "$B/specs.json" "$dir/specs.json" 2>/dev/null || true
+    cp -f "$B/run.log" "$dir/run.log" 2>/dev/null || true
+  done
+  bun "$HERE/finalize.ts" --results "$B/results/base" --results "$B/results/candidate" --timings "$TIMINGS" --all-files
+}
+
+if [ "$THREE_ARM" = 1 ]; then
+  case ${1:-all} in
+    setup) timed setup ;;
+    build-base) timed build-base build_arm base "$BASE_SRC" ;;
+    compile-base) timed compile-base compile_arm base "$BASE_SRC" ;;
+    payload-base) timed payload-base payload_arm base ;;
+    build-candidate) timed build-candidate build_arm candidate "$CANDIDATE_SRC" ;;
+    compile-candidate) timed compile-candidate compile_arm candidate "$CANDIDATE_SRC" ;;
+    payload-candidate) timed payload-candidate payload_arm candidate ;;
+    run) timed run run3 ;;
+    summary) timed summary summary3 ;;
+    finalize) finalize3 ;;
+    all)
+      timed setup &&
+        timed build-base build_arm base "$BASE_SRC" &&
+        timed compile-base compile_arm base "$BASE_SRC" &&
+        timed payload-base payload_arm base &&
+        timed build-candidate build_arm candidate "$CANDIDATE_SRC" &&
+        timed compile-candidate compile_arm candidate "$CANDIDATE_SRC" &&
+        timed payload-candidate payload_arm candidate &&
+        timed run run3 &&
+        timed summary summary3 &&
+        finalize3
+      ;;
+    *) die "usage (THREE_ARM=1): $0 setup|build-base|compile-base|payload-base|build-candidate|compile-candidate|payload-candidate|run|summary|finalize|all" ;;
+  esac
+else
+  case ${1:-all} in
+    setup) timed setup ;;
+    build) timed build ;;
+    compile) timed compile ;;
+    payload) timed payload ;;
+    run) timed run ;;
+    summary) timed summary ;;
+    all) timed setup && timed build && timed compile && timed payload && timed run && timed summary && finalize_single ;;
+    *) die "usage: $0 setup|build|compile|payload|run|summary|all" ;;
+  esac
+fi

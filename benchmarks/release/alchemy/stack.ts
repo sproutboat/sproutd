@@ -36,12 +36,30 @@ const appSet = env("BENCH_APP_SET", "synthetic");
 const dryRun = env("BENCH_DRY_RUN") === "1";
 const tarball = env("BENCH_TARBALL");
 const tarballSha256 = env("BENCH_TARBALL_SHA256");
+const baseTarball = env("BENCH_BASE_TARBALL");
+const baseTarballSha256 = env("BENCH_BASE_TARBALL_SHA256");
+const candidateTarball = env("BENCH_CANDIDATE_TARBALL");
+const candidateTarballSha256 = env("BENCH_CANDIDATE_TARBALL_SHA256");
+const threeArm = Boolean(baseTarball || candidateTarball);
+const baseCommit = env("BENCH_BASE_COMMIT");
+const candidateCommit = env("BENCH_CANDIDATE_COMMIT");
+const baseLabel = env("BENCH_BASE_LABEL");
+const candidateLabel = env("BENCH_CANDIDATE_LABEL");
+const baseRef = env("BENCH_BASE_REF", baseLabel);
+const candidateRef = env("BENCH_CANDIDATE_REF", candidateLabel);
 const resultsDir = resolve(env("BENCH_RESULTS_DIR", join(import.meta.dir, "..", "results", runId)));
 const timeoutMinutes = Number(env("BENCH_TIMEOUT_MINUTES", "240"));
 const sshRetries = Number(env("BENCH_SSH_RETRIES", "6"));
 const expires = env("BENCH_EXPIRES") || expiresAt(Date.now(), timeoutMinutes);
 if (!["full", "smoke"].includes(profile)) throw new Error("BENCH_PROFILE must be full or smoke");
 if (!["synthetic", "survey"].includes(appSet)) throw new Error("BENCH_APP_SET must be synthetic or survey");
+if (threeArm) {
+  if (!baseCommit || !candidateCommit || !baseLabel || !candidateLabel)
+    throw new Error("three-arm mode needs BENCH_BASE_COMMIT/CANDIDATE_COMMIT and labels");
+  if (!dryRun && (!baseTarball || !candidateTarball || !baseTarballSha256 || !candidateTarballSha256))
+    throw new Error("three-arm deploy needs BENCH_BASE_TARBALL/CANDIDATE_TARBALL and their archive SHA-256s");
+  if (appSet !== "synthetic") throw new Error("three-arm same-box mode supports BENCH_APP_SET=synthetic only");
+}
 
 const estimate = (ms: number) => {
   const h = ms / 3_600_000;
@@ -72,9 +90,12 @@ const waitFor = <R>(what: string, timeoutMs: number, check: Effect.Effect<boolea
 const copyResults = (ssh: SshClient, dir: string) =>
   Effect.gen(function* () {
     mkdirSync(dir, { recursive: true });
+    // In three-arm mode each complete release directory (results/base, results/candidate) already carries its logs;
+    // the single-arm layout keeps its logs beside results/ at the top level.
+    const members = threeArm ? "results run.log" : "results run.log build.json scan.log specs.json";
     const b64 = yield* sh(
       ssh,
-      "cd /srv/sproutd-bench && tar -czf - results run.log build.json scan.log specs.json 2>/dev/null | base64 -w0 || true",
+      `cd /srv/sproutd-bench && tar -czf - ${members} 2>/dev/null | base64 -w0 || true`,
     );
     const tar = join(dir, "remote.tgz");
     writeFileSync(tar, Buffer.from(b64.stdout.replace(/\s+/g, ""), "base64"));
@@ -138,9 +159,20 @@ const runBench = (
 
       yield* retrySsh(ssh.scp(input.tarball, "/srv/sproutd-bench/src.tgz"));
       yield* sh(ssh, "tar -xzf /srv/sproutd-bench/src.tgz -C /srv/sproutd && chown -R bench:bench /srv/sproutd && echo extracted");
+      if (threeArm) {
+        yield* retrySsh(ssh.scp(baseTarball, "/srv/sproutd-bench/src-base.tgz"));
+        yield* retrySsh(ssh.scp(candidateTarball, "/srv/sproutd-bench/src-candidate.tgz"));
+        yield* sh(
+          ssh,
+          "mkdir -p /srv/sproutd-base /srv/sproutd-candidate && tar -xzf /srv/sproutd-bench/src-base.tgz -C /srv/sproutd-base && tar -xzf /srv/sproutd-bench/src-candidate.tgz -C /srv/sproutd-candidate && chown -R bench:bench /srv/sproutd-base /srv/sproutd-candidate && echo extracted-release-trees",
+        );
+      }
 
       // Detached, so a dropped SSH connection does not kill a two-hour run. `run.exit` is the only success signal.
-      const inner = `runuser -u bench -- env HOME=/home/bench XDG_RUNTIME_DIR=/run/user/$(id -u bench) B=/srv/sproutd-bench SRC=/srv/sproutd PROFILE=${input.profile} LIMIT=${input.limit} EXTRA=${input.extra} APP_SET=${input.appSet}${input.trials ? ` TRIALS=${input.trials}` : ""}${input.stages ? ` STAGES=${input.stages}` : ""} BENCH_SOURCE_COMMIT=${input.sourceCommit} BENCH_SOURCE_DIRTY=${input.sourceDirty} BENCH_SERVER_ID=${serverId} BENCH_TARBALL_SHA256=${input.tarballSha256} bash /srv/sproutd/benchmarks/release/remote.sh all > /srv/sproutd-bench/run.log 2>&1; echo $? > /srv/sproutd-bench/run.exit`;
+      const threeEnv = threeArm
+        ? ` THREE_ARM=1 BASE_SRC=/srv/sproutd-base CANDIDATE_SRC=/srv/sproutd-candidate BASE_COMMIT=${baseCommit} CANDIDATE_COMMIT=${candidateCommit} BASE_LABEL=${baseLabel} CANDIDATE_LABEL=${candidateLabel} BASE_REF=${baseRef} CANDIDATE_REF=${candidateRef} BASE_ARCHIVE_SHA256=${baseTarballSha256} CANDIDATE_ARCHIVE_SHA256=${candidateTarballSha256} HARNESS_COMMIT=${input.sourceCommit} HARNESS_ARCHIVE_SHA256=${input.tarballSha256}`
+        : "";
+      const inner = `runuser -u bench -- env HOME=/home/bench XDG_RUNTIME_DIR=/run/user/$(id -u bench) B=/srv/sproutd-bench SRC=/srv/sproutd PROFILE=${input.profile} LIMIT=${input.limit} EXTRA=${input.extra} APP_SET=${input.appSet}${input.trials ? ` TRIALS=${input.trials}` : ""}${input.stages ? ` STAGES=${input.stages}` : ""} BENCH_SOURCE_COMMIT=${input.sourceCommit} BENCH_SOURCE_DIRTY=${input.sourceDirty} BENCH_SERVER_ID=${serverId} BENCH_TARBALL_SHA256=${input.tarballSha256}${threeEnv} bash /srv/sproutd/benchmarks/release/remote.sh all > /srv/sproutd-bench/run.log 2>&1; echo $? > /srv/sproutd-bench/run.exit`;
       // Written before the launch, not after: if this process dies between the `nohup` and the next line, a marker that is
       // already on disk keeps the box (the conservative side — a spurious keep costs a manual sweep, a missing one loses
       // the run). `up.ts` reads it after deploy.
@@ -221,10 +253,27 @@ export default Alchemy.Stack(
         trials: trials || "default",
         stages: stages || "all",
         appSet,
+        ...(threeArm
+          ? {
+              threeArm: {
+                base: { ref: baseRef, label: baseLabel, commit: baseCommit, tarballSha256: baseTarballSha256 },
+                candidate: { ref: candidateRef, label: candidateLabel, commit: candidateCommit, tarballSha256: candidateTarballSha256 },
+                sharedWorkerd: PINS.workerd,
+              },
+            }
+          : {}),
         labels: labelsFor({ runId, profile, expires }),
         cloudInitBytes: cloudInitDoc.length,
         providerVersions: { alchemy: "2.0.0-beta.87", hetzner: "2.0.0-beta.87" },
-        order: ["create server", "run the harness (Action, apply only)", "copy results", "alchemy destroy"],
+        order: threeArm
+          ? [
+              "create server",
+              "extract schema 2 harness and both release trees",
+              "build + compile + payload each release tree on the box (Action, apply only)",
+              "run paired/interleaved three-arm stages and copy complete result directories",
+              "alchemy destroy",
+            ]
+          : ["create server", "run the harness (Action, apply only)", "copy results", "alchemy destroy"],
         deleteOnExit: ["server", "its primary IPs", "deploy SSH key"],
       };
       console.log("dry run:", JSON.stringify(plan, null, 2));

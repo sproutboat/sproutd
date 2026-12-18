@@ -3,7 +3,16 @@ import { appendFileSync, existsSync, mkdtempSync, readFileSync, writeFileSync } 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { errorPct, growth, parseLadder, slopePerHour, stopReason } from "../stage-lib.ts";
-import { settle, soakRate } from "../stages-run.ts";
+import { rotatedArms, settle, soakRate } from "../stages-run.ts";
+
+test("arm order rotates across trials so three arms take each position", () => {
+  const arms = ["base", "candidate", "workerd"];
+  expect(rotatedArms(arms, 0)).toEqual(["base", "candidate", "workerd"]);
+  expect(rotatedArms(arms, 1)).toEqual(["candidate", "workerd", "base"]);
+  expect(rotatedArms(arms, 2)).toEqual(["workerd", "base", "candidate"]);
+  expect(rotatedArms(arms, 3)).toEqual(arms);
+  expect(rotatedArms(["sproutd", "workerd"], 1)).toEqual(["workerd", "sproutd"]);
+});
 
 test("ladders are ascending positive integers", () => {
   expect(parseLadder("32, 64,128")).toEqual([32, 64, 128]);

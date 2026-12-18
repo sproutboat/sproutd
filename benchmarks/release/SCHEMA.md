@@ -33,6 +33,18 @@ the toolchain versions actually observed on the box (`bun --version`, `workerd -
 - `source`: `commit`, `dirty`, `archiveSha256` (the checkout tarball SHA-256 when started through `up.ts`, else `null`).
 - `generation`: the build record (`abi`, digests, `matchesExpected`, channel/target when present).
 - `repro`: the exact checkout, one-command, remote and page commands that produced the directory.
+- Three-arm same-box mode (`up.ts --base-ref REF --candidate-ref REF`) writes two complete directories,
+  `<run>/results/base/` (previous sproutd release + shared pinned workerd rows) and `<run>/results/candidate/` (new sproutd
+  release + the same workerd rows); each has its own `run.json`, raw `*.jsonl`, `timings.jsonl`, `finished.json`,
+  `SHA256SUMS`, `summary.*` and logs (`run.log`, `build.json`, `build.log`, `scan.log`, `specs.json`). Each manifest adds
+  `harness: { commit, archiveSha256 }` (the schema 2 harness checkout) and
+  `threeArm: { role: "base" | "candidate", base: { ref, label, commit, archiveSha256 }, candidate: { ... }, sharedWorkerd:
+  { version, date, source }, harness: { commit, archiveSha256 } }`. `source` is that directory's release tree: commit,
+  dirty false and archive SHA-256 of `git archive <ref>`; `generation` is that tree's own build record. The shared
+  workerd reference runs once per trial from the candidate payload and its raw rows (engine `workerd`) are copied into both
+  directories with `engine` unchanged; `sizes` rows are per release directory and already carry both sides. `SHA256SUMS`
+  in three-arm mode also covers the evidence files in the directory (every regular file except `SHA256SUMS` and
+  `BENCHMARKS.md`); `timings.jsonl` carries the shared remote steps and every stage in both directories.
 
 ## Raw row fields (every stage)
 
@@ -85,7 +97,8 @@ metadata, or the command exits 2.
 Runtime rows are read from the two directories through `page.ts`'s metric builders: sproutd cells from the previous
 release directory (`old`) and the new release directory (`new`), and the pinned workerd baseline column (`workerd`)
 from the new release directory, which must carry the same pinned workerd version and box as the previous release
-directory. Metrics are `load:hello:rps/p50/p95/p99`, error rate from the raw `load` rows, CPU geomean from
+directory (when both `run.json` manifests are present, `assertSameBoxForScorecard` fails closed on a different workerd
+version, box or run id; fixture directories without manifests remain readable). Metrics are `load:hello:rps/p50/p95/p99`, error rate from the raw `load` rows, CPU geomean from
 `cpu:*:p50`, `mem:1000:vk10:pss`, `cold:p50`, `wake:p50`, `wake:p95`, and `apps:1536M:vk10` (kept count); each engine
 needs a finite cell. Every runtime row therefore requires a finite `workerd` baseline. Other sections (compiler and
 toolchain, platform, compatibility) may carry a measured `workerd` value where comparable or `null` when they do not

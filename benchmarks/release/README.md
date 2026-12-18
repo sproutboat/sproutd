@@ -16,8 +16,12 @@ HCLOUD_TOKEN=... bun benchmarks/release/up.ts
 # more repeats for variance: --trials N (full default 3, smoke default 1; ramp uses the same count)
 HCLOUD_TOKEN=... bun benchmarks/release/up.ts --trials 5
 
+# three-arm same-box run: previous release + new release sproutd + shared pinned workerd, trials 5
+HCLOUD_TOKEN=... bun benchmarks/release/up.ts --trials 5 --base-ref v2026.12.14 --candidate-ref v2026.12.18
+
 # smaller sizes, every stage, about 15 minutes: what the harness itself is verified with
 HCLOUD_TOKEN=... bun benchmarks/release/up.ts --profile smoke
+HCLOUD_TOKEN=... bun benchmarks/release/up.ts --profile smoke --base-ref v2026.12.14 --candidate-ref v2026.12.18
 
 # what it would create, without creating anything (reads the Hetzner project, so a read-only token is enough)
 HCLOUD_TOKEN=... bun benchmarks/release/up.ts --plan
@@ -29,6 +33,24 @@ not match the recorded commit, and an untracked `.env` or key file is exactly wh
 tarball and the parameters to the Alchemy stack (`alchemy/stack.ts`), and prints where the results landed. The token is used by the
 local Alchemy process only; it never reaches the box. The packer is `tarball.ts` (`packCheckout`), and the root `.gitignore`
 keeps `.env*` and `.dev.vars*` out of git in the first place.
+
+### Three-arm same-box path (`--base-ref` / `--candidate-ref`)
+
+`--base-ref` enables the three-arm same-box mode: the previous sproutd release ref, the new sproutd release ref (default
+`HEAD`) and the pinned workerd reference share one box, toolchain, workload and pins. The harness tarball is this checkout
+(HEAD, schema 2 scripts); each release ref is packed as its own committed tree by `packRef` (`git archive <ref>`), extracted
+to its own directory on the box, and built/compiled with its release tree's own `build/build.ts` and
+`build/a21/scan-dynamic-compatibility.ts` (both must report `matchesExpected: true`). The two sproutd arms and the shared
+workerd reference are interleaved per trial with the arm order rotated (`base`, `candidate`, `workerd`; then rotated by
+trial). Workerd runs once per trial from the candidate payload, and those raw rows are copied into both release result
+directories so each directory is a complete schema 2 record: `<run>/results/base` (previous sproutd + shared workerd) and
+`<run>/results/candidate` (new sproutd + shared workerd). Each carries its own `run.json` (release commit, generation ABI,
+archive SHA-256, box identity, three-arm block), raw `*.jsonl`, `timings.jsonl`, `SHA256SUMS`, `finished.json`,
+`summary.*` and logs (`run.log`, `build.json`, `build.log`, `scan.log`, `specs.json`). `up.ts` also writes
+`<run>/three-arm.json` beside the tarballs. `--base-ref` refuses `--engine rivet`, `--app-set survey`, a missing ref and a
+base/candidate pair that resolves to the same commit. `bun benchmarks/release/scorecard.ts --base <run>/results/base
+--candidate <run>/results/candidate ...` reads the two directories directly; the same-box check refuses different boxes,
+runs or workerd versions.
 
 ## What runs, in order
 
@@ -69,7 +91,9 @@ The smoke profile compiles 120 programs and cuts every stage to small sizes (1 t
 
 - `results/run.json` — `schemaVersion`, `runId`, `trials`, host (CPU model, kernel, memory, Hetzner server id), pins,
   observed Bun/workerd/go versions, git commit and dirty flag, checkout tarball SHA-256, the generation's digests with
-  `matchesExpected`, and the `repro` commands.
+  `matchesExpected`, and the `repro` commands. In three-arm mode the two complete directories sit at `results/base/` and
+  `results/candidate/` and each manifest adds `harness` and a `threeArm` block (role, base/candidate refs, labels, commits,
+  archive SHA-256s, shared workerd version).
 - `results/<stage>.jsonl` — one JSON row per trial/round/step, the raw data. Every row has `schema`, timing
   (`startedAt`, `finishedAt`, `durationMs`), p95 where it is computed, and explicit error fields. `status: passed` means
   every answer was correct and the scope saw no OOM kill; `server-killed`, `incorrect`, `oom-killed` and `error` are all
@@ -133,6 +157,14 @@ On a Linux x86-64 box you already own, with the pinned toolchain installed and a
 ```sh
 B=/srv/sproutd-bench SRC=$PWD bash benchmarks/release/remote.sh all
 ```
+
+The three-arm path is `THREE_ARM=1 B=/srv/sproutd-bench SRC=/srv/sproutd BASE_SRC=/srv/sproutd-base
+CANDIDATE_SRC=/srv/sproutd-candidate` with the release metadata environment variables `up.ts` sets (`BASE_COMMIT`,
+`CANDIDATE_COMMIT`, labels, archive SHA-256s, `HARNESS_COMMIT`, `HARNESS_ARCHIVE_SHA256`, `BENCH_BASE_*`/`BENCH_CANDIDATE_*`);
+steps are `setup`, `build-base`, `compile-base`, `payload-base`, `build-candidate`, `compile-candidate`,
+`payload-candidate`, `run`, `summary`, `finalize`, or `all`. `finalize.ts` merges the shared remote timings into both
+directories and writes `SHA256SUMS` over manifests, raw rows and evidence; the single-arm `summary`/`all` path uses the same
+finalize step so `SHA256SUMS` also matches after the summary timing row is appended.
 
 or step by step (`setup`, `build`, `compile`, `payload`, `run`, `summary`). `PROFILE=smoke LIMIT=120 EXTRA=0` gives the small
 run; `TRIALS=5` overrides repeats. `APP_SET=survey SURVEY_APPS=/srv/sproutd-bench/memsurvey-apps` runs the memory, apps-per-box and cold-start stages on the

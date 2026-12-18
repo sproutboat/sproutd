@@ -310,6 +310,38 @@ export function cpuGeomeanFromMetrics(
   return { value: round(Math.exp(vals.reduce((a, v) => a + Math.log(v), 0) / vals.length), 2), workloads: vals.length };
 }
 
+/** When both directories carry a run.json, fail closed unless they are the same box, run and pinned workerd. */
+export function assertSameBoxForScorecard(baseDir: string, candidateDir: string): void {
+  const readManifest = (dir: string): Row | undefined => {
+    const resolved = resolveResultsDir(dir);
+    const file = join(resolved, "run.json");
+    if (!existsSync(file)) return undefined;
+    return JSON.parse(readFileSync(file, "utf8")) as Row;
+  };
+  const base = readManifest(baseDir);
+  const candidate = readManifest(candidateDir);
+  if (!base || !candidate) return;
+  const workerd = (r: Row) => String(r.toolchain?.workerd ?? r.pins?.workerd ?? "").trim();
+  const baseWorkerd = workerd(base);
+  const candidateWorkerd = workerd(candidate);
+  if (!baseWorkerd || !candidateWorkerd || baseWorkerd !== candidateWorkerd)
+    throw new Error(`scorecard: base and candidate workerd differ (${JSON.stringify(baseWorkerd)} vs ${JSON.stringify(candidateWorkerd)}); the workerd baseline must be one pinned reference on the same box`);
+  if (base.pins?.workerd && candidate.pins?.workerd && base.pins.workerd !== candidate.pins.workerd)
+    throw new Error(`scorecard: base and candidate pin different workerd versions (${base.pins.workerd} vs ${candidate.pins.workerd})`);
+  const box = (r: Row) =>
+    r.host?.serverId !== undefined && r.host?.serverId !== null
+      ? `serverId=${r.host.serverId}`
+      : r.host?.hostname
+        ? `hostname=${r.host.hostname}`
+        : "";
+  const baseBox = box(base);
+  const candidateBox = box(candidate);
+  if (baseBox && candidateBox && baseBox !== candidateBox)
+    throw new Error(`scorecard: base and candidate are from different boxes (${baseBox} vs ${candidateBox})`);
+  if (base.runId && candidate.runId && base.runId !== candidate.runId)
+    throw new Error(`scorecard: base and candidate are from different runs (${base.runId} vs ${candidate.runId})`);
+}
+
 /**
  * Build the runtime rows from the two same-box result directories.
  * The workerd baseline column is read from the candidate (new-release) directory, which must carry the same pinned
@@ -317,6 +349,7 @@ export function cpuGeomeanFromMetrics(
  * the row is marked withinNoise when |deltaPct| fits.
  */
 export function runtimeRowsFromDirs(baseDir: string, candidateDir: string, noise: Record<string, number> = {}): ScorecardRowInput[] {
+  assertSameBoxForScorecard(baseDir, candidateDir);
   const base = buildPage([baseDir]).metrics;
   const candidate = buildPage([candidateDir]).metrics;
   const baseRows = rawRows(baseDir);

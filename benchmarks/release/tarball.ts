@@ -23,6 +23,15 @@ export type PackedCheckout = {
   bytes: number;
 };
 
+export type PackRefOptions = {
+  /** The repository root to archive. */
+  root: string;
+  /** A committed ref (release tag, branch or commit): `git rev-parse --verify <ref>^{commit}` must resolve it. */
+  ref: string;
+  /** Where the .tgz is written. */
+  out: string;
+};
+
 const git = (root: string, args: string[]) =>
   Bun.spawnSync(["git", "-C", root, ...args], { stdout: "pipe", stderr: "pipe" });
 
@@ -58,11 +67,27 @@ export function packCheckout({ root, out }: PackCheckoutOptions): PackedCheckout
     );
   }
 
-  const commit = fail(root, ["rev-parse", "HEAD"], "git rev-parse").trim();
-  const files = fail(root, ["ls-tree", "-r", "--name-only", "-z", "HEAD"], "git ls-tree").split("\0").filter(Boolean).length;
+  return packCommit(root, "HEAD", out);
+}
+
+/**
+ * Packs a committed ref (`git archive <ref>^{commit}`), used by the three-arm same-box path for the previous and new
+ * sproutd release trees. The working tree is never read: the result is reproducible from the ref alone. An unknown or
+ * non-commit ref fails before any tarball is written.
+ */
+export function packRef({ root, ref, out }: PackRefOptions): PackedCheckout {
+  const wanted = ref.trim();
+  if (!wanted) throw new Error("packRef: --ref must be a non-empty git ref");
+  return packCommit(root, wanted, out);
+}
+
+function packCommit(root: string, ref: string, out: string): PackedCheckout {
+  const commit = fail(root, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], `git rev-parse ${ref}`).trim();
+  if (!/^[0-9a-f]{40}$/.test(commit)) throw new Error(`git rev-parse ${ref} did not name a commit: ${JSON.stringify(commit)}`);
+  const files = fail(root, ["ls-tree", "-r", "--name-only", "-z", commit], `git ls-tree ${ref}`).split("\0").filter(Boolean).length;
   const tarball = resolve(out);
   mkdirSync(dirname(tarball), { recursive: true });
-  fail(root, ["archive", "--format=tar.gz", "-o", tarball, "HEAD"], "git archive");
+  fail(root, ["archive", "--format=tar.gz", "-o", tarball, commit], `git archive ${ref}`);
   return { tarball, commit, files, bytes: statSync(tarball).size };
 }
 
@@ -73,13 +98,14 @@ if (import.meta.main) {
     return i < 0 ? undefined : args[i + 1];
   };
   const out = value("--out");
+  const ref = value("--ref");
   if (!out) {
-    console.error("usage: bun benchmarks/release/tarball.ts --out <path.tgz> [--root <repository>]");
+    console.error("usage: bun benchmarks/release/tarball.ts --out <path.tgz> [--root <repository>] [--ref <committed ref>]");
     process.exit(2);
   }
   const root = resolve(value("--root") ?? resolve(import.meta.dir, "../.."));
   try {
-    const packed = packCheckout({ root, out });
+    const packed = ref ? packRef({ root, ref, out }) : packCheckout({ root, out });
     console.log(
       `checkout: ${packed.files} committed files, ${(packed.bytes / 1e6).toFixed(1)} MB -> ${packed.tarball} (commit ${packed.commit.slice(0, 12)})`,
     );
