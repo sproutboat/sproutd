@@ -33,11 +33,12 @@ Both answer `ok ` and one JSON object:
 ## One app
 
 ```
-{"id","inst","state","c":{...},"mem","pk","lim","next","copies":{...},"egress":{...},"ev":{...}}
+{"id","inst","state","c":{...},"request_wakes_60s","mem","pk","lim","next","copies":{...},"egress":{...},"ev":{...}}
 ```
 
 - `id`: the app's id. `inst`: its slot; a removed and redeployed app gets a new one and its counters start at zero.
 - `state`: one of `suspended`, `dead`, `waking`, `restarting`, `asleep`, `awake`.
+- `request_wakes_60s`: successful worker starts caused by external HTTP requests in the rolling 60 seconds before the read, measured with `CLOCK_MONOTONIC`. Starts caused by cron, queue, alarm or websocket work are not included.
 - `mem`, `pk`, `lim`: the worker's memory in bytes now (a gauge, from its cgroup), its peak, and the app's memory limit.
 - `next`: the next time work is due for the app (0 when none).
 - `copies`: only on a host with app copies enabled (`on`, `max`, `now`, `peak`, `spawned`, `retired`, `crashed` and a `refused` object).

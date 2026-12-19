@@ -211,6 +211,28 @@ try {
   const appsList = await api(s.state, "GET", "/apps");
   const helloRow = appsList.json?.find((a: any) => a.id === "hello");
   check("GET /apps: each app's state, version and hosts", appsList.status === 200 && Array.isArray(appsList.json) && appsList.json.length === 6 && helloRow?.hosts.includes("hello.test") && /^[0-9a-f]{16}$/.test(helloRow?.version), appsList.text.slice(0, 300));
+  check("GET /stats requires the operator bearer token", (await api(s.state, "GET", "/stats", null)).status === 401);
+  const helloAsleep = await until("hello asleep for a stats wake", async () => (await api(s.state, "GET", "/apps")).json?.find((a: any) => a.id === "hello")?.state === "asleep", 10000);
+  const statsBeforeWake = await api(s.state, "GET", "/stats");
+  const helloStatsBefore = statsBeforeWake.json?.apps?.find((a: any) => a.id === "hello")?.request_wakes_60s ?? 0;
+  const statsWakeResponse = await g("hello.test", "/pid");
+  const statsWakeCounted = await until("request wake counted", async () => {
+    const result = await api(s.state, "GET", "/stats");
+    const row = result.json?.apps?.find((a: any) => a.id === "hello");
+    return result.status === 200 && row?.request_wakes_60s > helloStatsBefore;
+  }, 5000);
+  const statsAfterWake = await api(s.state, "GET", "/stats");
+  const helloStats = statsAfterWake.json?.apps?.find((a: any) => a.id === "hello");
+  check("GET /stats returns per-app counters and request_wakes_60s", statsAfterWake.status === 200 && typeof statsAfterWake.json?.epoch === "string" && typeof statsAfterWake.json?.rev === "number" && Array.isArray(statsAfterWake.json?.apps) && typeof helloStats?.request_wakes_60s === "number", statsAfterWake.text.slice(0, 300));
+  check("request_wakes_60s increases after a real HTTP request starts a sleeping worker", helloAsleep && statsWakeResponse.status === 200 && statsWakeCounted && (helloStats?.request_wakes_60s ?? 0) > helloStatsBefore, `${helloAsleep} ${statsWakeResponse.status} ${helloStatsBefore} -> ${helloStats?.request_wakes_60s}`);
+  const statsCli = cli(s.state, "stats");
+  check("stats CLI piped output falls back to one clean snapshot", statsCli.status === 0 && /^APP +STATE +PID +MEMORY +REQUESTS\/s +WAKES\/min$/m.test(statsCli.stdout) && (statsCli.stdout.match(/^APP /gm) ?? []).length === 1 && !statsCli.stdout.includes("\u001b[") && statsCli.stdout.includes("total (launcher + daemon + fork server +"), statsCli.stdout.slice(0, 400) + statsCli.stderr);
+  const statsNoColor = spawnSync(sproutd, ["stats", "--state", s.state], { encoding: "utf8", timeout: 20000, env: { ...process.env, NO_COLOR: "1" } });
+  check("stats CLI honors NO_COLOR", statsNoColor.status === 0 && !statsNoColor.stdout.includes("\u001b[") && (statsNoColor.stdout.match(/^APP /gm) ?? []).length === 1, statsNoColor.stdout.slice(0, 300) + statsNoColor.stderr);
+  const statsSnapshot = cli(s.state, "stats", "--no-stream");
+  check("stats --no-stream prints one clean snapshot and exits", statsSnapshot.status === 0 && /^APP +STATE +PID +MEMORY +REQUESTS\/s +WAKES\/min$/m.test(statsSnapshot.stdout) && (statsSnapshot.stdout.match(/^APP /gm) ?? []).length === 1 && !statsSnapshot.stdout.includes("\u001b["), statsSnapshot.stdout.slice(0, 300) + statsSnapshot.stderr);
+  const badStats = cli(s.state, "stats", "--unknown");
+  check("stats with an unknown option shows the updated usage", badStats.status === 2 && badStats.stderr.includes("stats [--no-stream]"), badStats.stderr);
   const apiLogs = await api(s.state, "GET", "/logs/hello?lines=5");
   check("GET /logs/ID: a JSON array", apiLogs.status === 200 && Array.isArray(apiLogs.json), apiLogs.text.slice(0, 200));
   check("an unknown app is 404, a malformed id 400, lines out of range 400", (await api(s.state, "GET", "/logs/nope")).status === 404 && (await api(s.state, "GET", "/logs/a%20b")).status === 400 && (await api(s.state, "GET", "/logs/hello?lines=5000")).status === 400);

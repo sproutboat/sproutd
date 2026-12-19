@@ -2949,10 +2949,14 @@ struct App:Peer {
     r->copies_blocked=now(CLOCK_MONOTONIC)+appcopies::crash_backoff(r->copy_crashes,copies_state->tune);r->touch();
     r->pump();r->settle();
   }
+  bool has_external_waiter()const{
+    for(const auto& r:queue)if(r && !r->aborted && !r->internal)return true;
+    return false;
+  }
   // The queue has nobody to take it (a retried request, and the last worker gone): wake the app, or refuse as an app that restarts does.
   void settle(){
     if(queue.empty() || any_takes_work() || waking || dead || removed)return;
-    if(asleep && !restarting())wake();else if(asleep)reject("app restarting");
+    if(asleep && !restarting())wake(has_external_waiter());else if(asleep)reject("app restarting");
   }
 
   void wake(bool request_wake=false){
@@ -3010,7 +3014,7 @@ struct App:Peer {
     if(primary && retired && !removed && !busy() && streams.empty()){sleep();asleep=false;dead=removed=true;return;}
     // Design 048: a queue that nobody takes (the primary crashed or slept beside copies that have since gone, or are all retiring) wakes the primary once its back-off ends.
     // (A trigger or an upgrade waits for the primary even while a copy runs, so it counts here.)
-    if(restartable && !copies.empty() && asleep && !waking && !dead && !removed && !suspended && !copy_of && !queue.empty() && !restarting() && (!others_take_work() || primary_only_waiting()))wake();
+    if(restartable && !copies.empty() && asleep && !waking && !dead && !removed && !suspended && !copy_of && !queue.empty() && !restarting() && (!others_take_work() || primary_only_waiting()))wake(has_external_waiter());
     pump_tail();
     if(double t=now(CLOCK_MONOTONIC);t-log_checked>10){log_checked=t;pump_tail();cap_log(spec.state);}
     if(due_at>=0 && !due_inflight && !draining && restartable && !removed && !suspended && !dead && !restarting() && epoch_ms()>=due_at)deliver_due();
