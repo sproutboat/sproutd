@@ -227,6 +227,7 @@ try {
   check("request_wakes_60s increases after a real HTTP request starts a sleeping worker", helloAsleep && statsWakeResponse.status === 200 && statsWakeCounted && (helloStats?.request_wakes_60s ?? 0) > helloStatsBefore, `${helloAsleep} ${statsWakeResponse.status} ${helloStatsBefore} -> ${helloStats?.request_wakes_60s}`);
   const statsCli = cli(s.state, "stats");
   check("stats CLI piped output falls back to one clean snapshot", statsCli.status === 0 && /^APP +STATE +PID +MEMORY +REQUESTS\/s +WAKES\/min$/m.test(statsCli.stdout) && (statsCli.stdout.match(/^APP /gm) ?? []).length === 1 && !statsCli.stdout.includes("\u001b[") && statsCli.stdout.includes("total (launcher + daemon + fork server +"), statsCli.stdout.slice(0, 400) + statsCli.stderr);
+  // This smoke uses captured pipe output; it does not exercise the TTY streaming screen-clear path.
   const statsNoColor = spawnSync(sproutd, ["stats", "--state", s.state], { encoding: "utf8", timeout: 20000, env: { ...process.env, NO_COLOR: "1" } });
   check("stats CLI honors NO_COLOR", statsNoColor.status === 0 && !statsNoColor.stdout.includes("\u001b[") && (statsNoColor.stdout.match(/^APP /gm) ?? []).length === 1, statsNoColor.stdout.slice(0, 300) + statsNoColor.stderr);
   const statsSnapshot = cli(s.state, "stats", "--no-stream");
@@ -485,7 +486,7 @@ try {
   const help = spawnSync(sproutd, ["serve", "-h"], { encoding: "utf8", timeout: 20000 });
   const helpAll = spawnSync(sproutd, ["serve", "--help"], { encoding: "utf8", timeout: 20000 }).stdout === help.stdout && spawnSync(sproutd, ["-h"], { encoding: "utf8", timeout: 20000 }).stdout === help.stdout;
   const fieldsInHelp = ["Static assets", "kv_namespaces", "d1_databases", "r2_buckets", "durable_objects", "queues", "triggers", "compatibility_date", "observability", "assets", "workflows", "services", "analytics_engine_datasets"];
-  check("serve -h (and --help, and sproutd -h) prints the options, readiness and stopping, every wrangler field and the caveats, and exits 0", help.status === 0 && helpAll && fieldsInHelp.every((n) => help.stdout.includes(n)) && ["--experimental", "--socket-addr", "--data-dir", "--shutdown-delay-ms", "GET /ready", "SIGTERM", "Binding caveats", "any other field is an error"].every((n) => help.stdout.includes(n)), help.stdout.slice(0, 300) + help.stderr);
+  check("serve -h (and --help, and sproutd -h) prints the stats command, options, readiness and stopping, every wrangler field and the caveats, and exits 0", help.status === 0 && helpAll && fieldsInHelp.every((n) => help.stdout.includes(n)) && ["stats [--no-stream]", "--experimental", "--socket-addr", "--data-dir", "--shutdown-delay-ms", "GET /ready", "SIGTERM", "Binding caveats", "any other field is an error"].every((n) => help.stdout.includes(n)), help.stdout.slice(0, 300) + help.stderr);
   check("serve -h does not need a TARGET or a runtime, and writes nothing to stderr", help.stderr === "");
 
   const root = join(scratch, "apps-f");

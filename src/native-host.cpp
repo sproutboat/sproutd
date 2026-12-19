@@ -3086,7 +3086,7 @@ struct App:Peer {
       // Copies that are all retiring take nothing: a queue (the retried GETs among it) with nobody to run it starts the primary again at once instead of waiting for a
       // request that may never come (check() does the same once a back-off has run out).
       // (Only the first crash in a row skips the back-off: a primary that keeps crashing waits for check()'s wake, after the back-off that failed() grows.)
-      if(restartable && failures<=1 && !queue.empty() && !others_take_work()){retry_at=0;wake();}
+      if(restartable && failures<=1 && !queue.empty() && !others_take_work()){retry_at=0;wake(has_external_waiter());}
       return;
     }
     watch_failed(reject("app unavailable",outcome));
