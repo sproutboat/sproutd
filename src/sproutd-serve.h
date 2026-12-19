@@ -1266,8 +1266,8 @@ static std::string help_text() {
     "\n"
     "Usage:\n"
     "  sproutd serve [options] TARGET...\n"
-    sproutd status | health | list [--verbose | --json] | stats [--no-stream] | isolation | logs ID [LINES] | tail ID... | reload [ID] | token [--state DIR]
-    sproutd service install [--listen [HOST:]PORT] | uninstall | status
+    "  sproutd status | health | list [--verbose | --json] | stats [--no-stream] | isolation | logs ID [LINES] | tail ID... | reload [ID] | token [--state DIR]\n"
+    "  sproutd service install [--listen [HOST:]PORT] | uninstall | status\n"
     "\n"
     "TARGET is a wrangler.json, wrangler.jsonc or wrangler.toml, a directory holding one, or a directory of such directories (an apps folder, watched).\n"
     "An app is compiled ahead of time: its directory holds module.so (or .sproutboat/build/sproutd/module.so), the wrangler file,\n"
@@ -1956,8 +1956,6 @@ static int client_main(const std::string& command, int argc, char** argv) {
   while (!token.empty() && (token.back() == '\n' || token.back() == '\r')) token.pop_back();
   int status = 0;
   std::string body;
-  sproutd status | health | list [--verbose | --json] | stats [--no-stream] | isolation | logs ID [LINES] | tail ID... | reload [ID] | token [--state DIR]
-  sproutd service install [--listen [HOST:]PORT] | uninstall | status
   auto call = [&](const char* method, const std::string& path, bool stream = false, bool quiet = false) {
     if (!api_request(socket_path, token, method, path, status, body, stream)) { if (!quiet) fail("no serve answers on " + socket_path); return false; }
     if (status == 401) { if (!quiet) fail("the admin token was refused (" + token_path + " is not the token of the serve on " + socket_path + ")"); return false; }
