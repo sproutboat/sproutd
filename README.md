@@ -171,11 +171,12 @@ the state directory, the admin API socket and the isolation report.
 
 The folders are watched: a new module hot-deploys. The new version takes over
 between requests, and a module that fails to load leaves the old one serving. A small
-operator API on a local socket gives status, apps, logs, tail and reload:
+operator API on a local socket gives status, apps, stats, logs, tail and reload:
 
 ```
 sproutd status
 sproutd list
+sproutd stats
 sproutd logs <id>
 sproutd tail <id>
 ```
@@ -197,6 +198,12 @@ MEMORY is the app's proportional set size (PSS) from `/proc/PID/smaps_rollup`, t
 the benchmarks use; PID and MEMORY are empty while the app is asleep. The total adds the launcher, the daemon, the fork
 server and the awake apps. `--verbose` adds each app's version and hostnames and a closing `ok N` line, and `--json`
 prints one JSON document with every field.
+
+`sproutd stats` refreshes a per-app view each second with worker PSS memory, request rate,
+and request-caused wakes in the last 60 seconds. Request rate is the difference in the
+daemon's cumulative request counter between refreshes, divided by monotonic elapsed time;
+the first reading starts at `0.0`. `sproutd stats --no-stream` samples for one second,
+prints one view, and exits. Stop the live view with Ctrl-C.
 
 `sproutd serve -h` lists every option and every wrangler field it reads. Full details are in
 [docs/operations.md](docs/operations.md), section 6.

@@ -9,11 +9,19 @@
 #pragma once
 #include <cstdint>
 #include <cstring>
+#include <cstdio>
 #include <deque>
 #include <memory>
 #include <string>
 
 namespace appstats {
+
+inline double request_rate(uint64_t before,uint64_t after,double seconds){
+  return seconds>0 && after>=before ? (double)(after-before)/seconds : 0.0;
+}
+inline std::string request_rate_text(double rate){
+  char b[32];snprintf(b,sizeof(b),"%.1f",rate);return b;
+}
 
 constexpr int STATUS=6;     // [no status, 1xx, 2xx, 3xx, 4xx, 5xx]; "no status" is a client that left before an answer
 constexpr int OUTCOMES=9;   // [ok, exception, exceededCpu, exceededWallTime, canceled, rateLimited, suspended, unavailable, queueFull]
@@ -70,6 +78,18 @@ struct Rings {
 
 struct AppStats {
   Counters c;
+  // Successful worker starts caused by an external request, in monotonic seconds.
+  // The reader prunes this queue at every wake and when it asks for a one-minute count.
+  std::deque<double> request_wakes;
+  void request_woke(double at){
+    while(!request_wakes.empty() && at-request_wakes.front()>=60.0)request_wakes.pop_front();
+    request_wakes.push_back(at);
+  }
+  uint64_t recent_request_wakes(double at)const{
+    uint64_t count=0;
+    for(auto it=request_wakes.rbegin();it!=request_wakes.rend() && at-*it<60.0;++it)count++;
+    return count;
+  }
   std::unique_ptr<Rings> rings;
   Rings& ring(){if(!rings)rings=std::make_unique<Rings>();return *rings;}
   // Memory of the worker's cgroup at the last sample (a gauge): current and the worker's peak, in bytes.
