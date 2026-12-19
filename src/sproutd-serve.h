@@ -855,6 +855,7 @@ struct Serve {
   // ---- the operator API: HTTP over a unix socket (0600, in the 0700 directory), a bearer token required ----
   //   GET /status        {"ok":true,"pid","daemon","uptime_s","listen","state","isolation","apps","awake"}
   //   GET /apps          [{"id","state","pid","version","hosts":[...],"probation","rolledBackAt","rolledBackVersion","rolledBackReason"}]
+  //   GET /stats         the daemon's cumulative per-app counters and monotonic last-minute request-wake counts
   //                      `version` is what serves now; `probation` is true while the daemon still judges it (its first requests after a deploy); the rolledBack fields are the
   //                      daemon's last probation rollback of the app (null when there is none, or after a deploy of another version)
   //   GET /logs/ID[?lines=N]   the app's last lines (a JSON array, N up to 1000, default 100)
@@ -1056,6 +1057,13 @@ struct Serve {
       respond_json(c.fd, 200, "OK", body + "]");
       return true;
     }
+    if (path == "/stats") {
+      if (!need("GET")) return true;
+      const std::string r = admin_line("stats *");
+      if (r.compare(0, 3, "ok ")) { respond_json(c.fd, 502, "Bad Gateway", "{\"ok\":false,\"error\":\"the daemon did not answer stats\"}"); return true; }
+      respond_json(c.fd, 200, "OK", r.substr(3));
+      return true;
+    }
     if (!path.compare(0, 6, "/logs/")) {
       if (!need("GET")) return true;
       const std::string id = path.substr(6);
@@ -1219,7 +1227,7 @@ struct Serve {
 static void usage() {
   fprintf(stderr,
     "usage: sproutd serve [options] TARGET...   (sproutd serve -h lists every option and every wrangler field)\n"
-    "       sproutd status | health | list [--verbose | --json] | isolation | logs ID [LINES] | tail ID... | reload [ID] | token [--state DIR]\n"
+    "       sproutd status | health | list [--verbose | --json] | stats [--no-stream] | isolation | logs ID [LINES] | tail ID... | reload [ID] | token [--state DIR]\n"
     "       sproutd service install [--listen [HOST:]PORT] | uninstall | status\n"
     "TARGET: a wrangler.json, wrangler.jsonc or wrangler.toml, a directory with one, or a directory of app directories (watched). Apps are compiled ahead of time (module.so).\n"
     "Listens on 127.0.0.1:8787 unless -s http=ADDR or --listen says otherwise (a public address needs a proxy in front for HTTPS).\n");
@@ -1258,8 +1266,12 @@ static std::string help_text() {
     "\n"
     "Usage:\n"
     "  sproutd serve [options] TARGET...\n"
+<<<<<<< HEAD
     "  sproutd status | health | list [--verbose | --json] | isolation | logs ID [LINES] | tail ID... | reload [ID] | token [--state DIR]\n"
     "  sproutd service install [--listen [HOST:]PORT] | uninstall | status\n"
+=======
+    "  sproutd status | health | list [--verbose | --json] | stats [--no-stream] | isolation | logs ID [LINES] | tail ID... | reload [ID] | token [--state DIR]\n"
+>>>>>>> d8bf5fb (feat: add live per-app stats)
     "\n"
     "TARGET is a wrangler.json, wrangler.jsonc or wrangler.toml, a directory holding one, or a directory of such directories (an apps folder, watched).\n"
     "An app is compiled ahead of time: its directory holds module.so (or .sproutboat/build/sproutd/module.so), the wrangler file,\n"
@@ -1985,6 +1997,45 @@ static int client_main(const std::string& command, int argc, char** argv) {
     client_block("isolation", client_isolation(iso ? iso->s : "unknown"));
     return 0;
   }
+  if (command == "stats") {
+    bool no_stream = false;
+    for (const auto& r : rest) { if (r == "--no-stream") no_stream = true; else { usage(); return 2; } }
+    struct Sample { std::string id, state; long pid=-1, kib=-1; uint64_t req=0, wakes=0; double rate=0; };
+    std::map<std::string,uint64_t> previous;std::string previous_epoch;
+    auto snapshot = [&](std::vector<Sample>& rows, long& launcher, long& daemon_pid, long& total_kib, int& awake, double elapsed)->bool {
+      if (!call("GET", "/status") || status != 200) return false;
+      sproutd::Json s; if (!parse(s)) return false;
+      const auto* sp=field(s,"pid"); const auto* dp=field(s,"daemon");
+      launcher=sp&&sp->type==sproutd::Json::Num?(long)sp->n:-1;
+      daemon_pid=dp&&dp->type==sproutd::Json::Num?(long)dp->n:-1;
+      if (!call("GET", "/apps") || status != 200) return false;
+      sproutd::Json apps; if (!parse(apps)) return false;
+      std::map<std::string,Sample> by_id;
+      for(const auto& a:apps.a){Sample r;const auto* id=field(a,"id");const auto* st=field(a,"state");const auto* pid=field(a,"pid");r.id=id?id->s:"?";r.state=st?st->s:"?";r.pid=pid&&pid->type==sproutd::Json::Num?(long)pid->n:-1;by_id[r.id]=r;}
+      if (!call("GET", "/stats") || status != 200) return false;
+      sproutd::Json counters; if (!parse(counters)) return false;
+      const auto* epoch=field(counters,"epoch");const std::string current_epoch=epoch?epoch->s:"";if(!previous_epoch.empty()&&previous_epoch!=current_epoch)previous.clear();previous_epoch=current_epoch;
+      const auto* stat_apps=field(counters,"apps");
+      if(stat_apps)for(const auto& a:stat_apps->a){const auto* id=field(a,"id");const auto* c=field(a,"c");const auto* req=c?field(*c,"req"):nullptr;const auto* wakes=field(a,"request_wakes_60s");if(!id)continue;auto it=by_id.find(id->s);if(it==by_id.end())continue;Sample& r=it->second;r.req=req&&req->type==sproutd::Json::Num?(uint64_t)req->n:0;r.wakes=wakes&&wakes->type==sproutd::Json::Num?(uint64_t)wakes->n:0;auto old=previous.find(r.id);r.rate=old!=previous.end()?appstats::request_rate(old->second,r.req,elapsed):0;}
+      rows.clear();for(auto& kv:by_id)rows.push_back(kv.second);
+      for(const auto& r:rows)previous[r.id]=r.req;
+      std::set<long> pids;if(launcher>0)for(long p:process_tree(launcher))pids.insert(p);if(daemon_pid>0)pids.insert(daemon_pid);for(const auto& r:rows)if(r.pid>0)pids.insert(r.pid);
+      total_kib=-1;for(long p:pids){long k=pss_kib(p);if(k>=0){if(total_kib<0)total_kib=0;total_kib+=k;}}
+      awake=0;for(auto& r:rows){if(r.state=="awake")awake++;if(r.pid>0)r.kib=pss_kib(r.pid);}
+      return true;
+    };
+    auto render = [&](const std::vector<Sample>& rows,long launcher,long daemon_pid,long total_kib,int awake,bool clear){
+      if(clear)printf("\033[2J\033[H");
+      printf("APP  STATE  PID  MEMORY  REQUESTS/s  WAKES/min\n");
+      for(const auto& r:rows){const std::string rate=appstats::request_rate_text(r.rate);printf("%-16s  %-7s  %6s  %8s  %10s  %9llu\n",r.id.c_str(),r.state.c_str(),r.pid>0?std::to_string(r.pid).c_str():"",r.kib>=0?mib_text(r.kib).c_str():r.pid>0?"n/a":"",rate.c_str(),(unsigned long long)r.wakes);}
+      printf("total (launcher + daemon + fork server + %d awake apps): %s\n",awake,total_kib>=0?mib_text(total_kib).c_str():"unknown");
+      fflush(stdout);
+    };
+    std::vector<Sample> rows;long launcher=-1,daemon_pid=-1,total_kib=-1;int awake=0;
+    if(no_stream){if(!snapshot(rows,launcher,daemon_pid,total_kib,awake,0))return fail("cannot read stats from the serve");usleep(1000000);if(!snapshot(rows,launcher,daemon_pid,total_kib,awake,1))return fail("cannot read stats from the serve");render(rows,launcher,daemon_pid,total_kib,awake,false);return 0;}
+    double last=mono();
+    for(;;){if(!snapshot(rows,launcher,daemon_pid,total_kib,awake,mono()-last))return fail("cannot read stats from the serve");last=mono();render(rows,launcher,daemon_pid,total_kib,awake,true);usleep(1000000);}
+  }
   if (command == "list") {
     // Default: APP, STATE, PID and MEMORY (PSS in MiB), and one total line. --verbose adds the version and the hostnames and the closing `ok N`
     // line (SPROUTD_VERBOSE=1 does the same, as for serve). --json is one document with every field.
@@ -2167,7 +2218,7 @@ static int sproutd_main(int argc, char** argv) {
   const std::string command = argv[1];
   if (command == "serve") return serve_main(argc, argv);
   if (command == "-h" || command == "--help" || command == "help") { fputs(help_text().c_str(), stdout); return 0; }
-  if (command == "list" || command == "health" || command == "status" || command == "isolation" || command == "logs" || command == "tail" || command == "reload" || command == "token") return client_main(command, argc, argv);
+  if (command == "list" || command == "health" || command == "status" || command == "stats" || command == "isolation" || command == "logs" || command == "tail" || command == "reload" || command == "token") return client_main(command, argc, argv);
   usage();
   return 2;
 }

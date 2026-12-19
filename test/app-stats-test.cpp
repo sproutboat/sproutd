@@ -14,6 +14,8 @@ static std::string esc(const std::string& t){return "\""+t+"\"";}
 
 int main(int argc,char** argv){
   using namespace appstats;
+  check(request_rate(10,16,2.0)==3.0 && request_rate(16,10,2.0)==0.0 && request_rate(10,12,0.0)==0.0,"request rate uses monotonic sample interval");
+  check(request_rate_text(2.26)=="2.3" && request_rate_text(0)=="0.0","request rate formatting");
   // Buckets: at or under the bound is in the bucket; 0.5 ms is bucket 0, just over is 1, over 10 s is the last.
   check(bucket(0)==0 && bucket(500)==0 && bucket(501)==1 && bucket(1000)==1 && bucket(2000)==2,"low buckets");
   check(bucket(5000)==3 && bucket(25000)==5 && bucket(10000000)==13 && bucket(10000001)==14,"high buckets");
@@ -45,6 +47,8 @@ int main(int argc,char** argv){
   check(c.trig[0]==1 && c.trig[1]==1 && c.trig[2]==1 && c.trig[3]==2,"trigger counts");
   c.woke(7000);c.woke(300000);
   check(c.wakes==2 && c.wake[4]==1 && c.wake[9]==1 && c.wake_us==307000,"wake counts");
+  AppStats wakes;wakes.request_woke(10.0);wakes.request_woke(69.999);wakes.request_woke(70.0);
+  check(wakes.recent_request_wakes(70.0)==2 && wakes.recent_request_wakes(129.999)==1 && wakes.recent_request_wakes(130.0)==0,"request wakes use the rolling last 60 monotonic seconds");
 
   std::string j=counters_json(c);
   check(j.find("\"req\":10,")==1 && j.find("\"st\":[1,0,5,0,2,2]")!=std::string::npos,"json status",j);

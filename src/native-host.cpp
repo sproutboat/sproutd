@@ -2955,14 +2955,15 @@ struct App:Peer {
     if(asleep && !restarting())wake();else if(asleep)reject("app restarting");
   }
 
-  void wake(){
+  void wake(bool request_wake=false){
     int pair[2];if(socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,pair)){reject("app unavailable");return;}
     int log=-1,egress=open_egress(spec.id,&log);if(egress<0){close(pair[0]);close(pair[1]);reject("app unavailable");return;}
     asleep=false;waking=true;int mine=pair[0];wake_began=now(CLOCK_MONOTONIC);touch();
-    control_channel.push({index,pair[1],{egress,log},encode(spec,index),[this,mine](pid_t worker){
+    control_channel.push({index,pair[1],{egress,log},encode(spec,index),[this,mine,request_wake](pid_t worker){
       waking=false;
       if(removed){close(mine);if(worker>=0)retire_async(worker);return;}
       if(worker<0){close(mine);asleep=true;failed();stopped("worker failed to start");watch_failed(reject("app unavailable",nullptr,others_take_work()));pump();return;}
+      if(request_wake){App* s=stats_owner();s->stats.request_woke(now(CLOCK_MONOTONIC));s->touch();}
       {App* s=stats_owner();s->stats.c.woke((uint64_t)((now(CLOCK_MONOTONIC)-wake_began)*1e6));s->touch();}
       use(worker,mine);ws_resume();pump();  // the open sockets first: a request may construct an object that lists them
     }});
@@ -3405,7 +3406,7 @@ struct App:Peer {
     size_t held=queue.size()+inflight.size();for(auto& c:copies)held+=c->inflight.size();  // (the app's requests: those in flight on its copies count too)
     if(held>=MAX_QUEUED || bytes+req->packet.size()>MAX_QUEUE){answer(req,"503 Service Unavailable","app queue full");return;}
     bytes+=req->packet.size();queue.push_back(req);req->queued=true;req->queued_at=now(CLOCK_MONOTONIC);
-    if(asleep){if(!restarting())wake();if(copies.empty())return;}
+    if(asleep){if(!restarting())wake(!req->internal);if(copies.empty())return;}
     pump();
   }
 };
@@ -4302,6 +4303,7 @@ static const char* state_name(const App& app){
 }
 static std::string stats_json(const App& app){
   std::string o="{\"id\":"+json_string(app.spec.id)+",\"inst\":"+std::to_string(app.index)+",\"state\":\""+state_name(app)+"\",\"c\":"+appstats::counters_json(app.stats.c);
+  o+=",\"request_wakes_60s\":"+std::to_string(app.stats.recent_request_wakes(now(CLOCK_MONOTONIC)));
   o+=",\"mem\":"+std::to_string(app.stats.mem_cur)+",\"pk\":"+std::to_string(app.stats.mem_peak)+",\"lim\":"+std::to_string((unsigned long long)app.spec.memory);
   o+=",\"next\":"+std::to_string(app.due_at<0?0ll:(long long)app.due_at);
   // Design 048: only on a host with the copies knob on, so a host without it prints what it always printed.
