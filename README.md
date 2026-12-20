@@ -138,6 +138,8 @@ curl http://visits.localhost:8787/    # Visit 1
 curl http://visits.localhost:8787/    # Visit 2
 ```
 
+Apps are routed by host name, so the address `http://127.0.0.1:8787/` on its own has no app and answers 404: use the app's host name (`visits.localhost` here, or the names in its `routes`). Apps start asleep, wake on the first request and sleep again after 5 idle minutes by default (`--reap-ms N` sets the idle time in milliseconds).
+
 `sproutd serve` takes a project (its directory or its `wrangler.json`, `wrangler.jsonc` or
 `wrangler.toml`), a folder of projects, or apps compiled already. It compiles each project
 whose source changed into `PROJECT/.sproutboat/build/sproutd/` (builds are also kept by
@@ -256,6 +258,9 @@ The full table is in [COMPATIBILITY.md](COMPATIBILITY.md).
   tables, inlined assets) has a 1 MiB region, and the shared runtime uses part of it, so an
   app has 526,128 bytes. An app over it is refused at compile with
   `static data exceeds module ABI region` ([#23](https://github.com/sproutboat/sproutd/issues/23)).
+  Files that the daemon serves from `assets.directory` (an app whose worker does not read them through
+  `assets.binding` or `run_worker_first`) are not compiled in and do not count: see the table in
+  [docs/operations.md](docs/operations.md), "What counts toward the 526,128 bytes of static data".
 
 ### Known issues
 
@@ -310,6 +315,7 @@ directory and the other apps' data and secrets) and no per-app user. Apps are no
 from opening their own sockets, so a hostile app can go around the egress rules, including
 `egress-deny`. Read [SECURITY.md](SECURITY.md) before you serve code you do not trust.
 If you cannot trust the code, run sproutd inside a VM or container of its own.
+To put it behind a host name on a server, read [docs/exposing.md](docs/exposing.md): the default bind, a reverse proxy that keeps the Host header, and Cloudflare Access.
 
 ## Repository
 
@@ -318,7 +324,7 @@ If you cannot trust the code, run sproutd inside a VM or container of its own.
 | `src/` | The daemon |
 | `build/` | Building the runtime and compiling app modules |
 | `test/` | Smoke tests, security proofs and benchmarks (run on Linux) |
-| `docs/` | operations, bindings, websockets |
+| `docs/` | operations, bindings, websockets, exposing |
 | `conformance/` | JavaScript conformance cases compared with workerd |
 | `inputs/`, `vendor/` | Pinned inputs, with origins in `inputs/PROVENANCE.md` |
 

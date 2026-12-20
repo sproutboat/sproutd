@@ -83,7 +83,9 @@ a person. The kit refuses:
   refused);
 - static assets the worker reads (`assets.binding`, or `run_worker_first`) that
   do not fit in the module's ~1 MiB of static data (sproutd has no asset store
-  behind the worker);
+  behind the worker). Files in `assets.directory` that the worker does not read are
+  not compiled in and have no such limit; the table is in
+  [operations.md](operations.md), "What counts toward the 526,128 bytes of static data";
 - an app whose compile changes the shared runtime's code (the generation's ABI
   check): it would change what every app on the daemon runs;
 - a kit file whose SHA-256 is not the one in `manifest.json`.
