@@ -177,6 +177,26 @@ What still does not work:
 The "Runtime compatibility" page in the project docs lists the npm packages that were run
 natively.
 
+### `createHash` and `createHmac` with WebCrypto
+
+`crypto.subtle` is available in a handler, and it gives the same bytes as `createHash` and `createHmac` for SHA-256. Both calls are async, and the result is an `ArrayBuffer` that you turn into hex yourself:
+
+```js
+const enc = new TextEncoder();
+const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+
+// createHash("sha256").update(data).digest("hex")
+const sha256 = async (data) => hex(await crypto.subtle.digest("SHA-256", enc.encode(data)));
+
+// createHmac("sha256", key).update(data).digest("hex")
+async function hmacSha256(key, data) {
+  const k = await crypto.subtle.importKey("raw", enc.encode(key), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return hex(await crypto.subtle.sign("HMAC", k, enc.encode(data)));
+}
+```
+
+Checked on a boat VM with sproutd 2026.12.18 (`sproutd serve`, an app compiled with `nodejs_compat`) against `openssl dgst -sha256` and `openssl dgst -sha256 -hmac`: the key `key` and the message `The quick brown fox jumps over the lazy dog` gave `f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8` for the HMAC and `d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592` for the digest, and a 2,500-character message with a 56-character key, and an empty message, matched too. `importKey` with an empty key made the request fail with a 500. Only SHA-256 was checked, and this page promises nothing new about `node:crypto`.
+
 ---
 
 ## Every known refusal reason
