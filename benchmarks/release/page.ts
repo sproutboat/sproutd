@@ -595,14 +595,16 @@ function idleSection(rows: Row[]): { md: string; metrics: Metric[] } | undefined
   const idle = rows.filter((r) => r.kind === "idle");
   if (!idle.length) return undefined;
   const metrics: Metric[] = [];
-  const groups = uniq(idle.map((r) => `${r.count}|${r.reapMs ?? ""}`));
+  // Rows from `idle --hot N` (a `hot` object) carry the hot apps' load, so they are their own metric, never mixed into the idle one.
+  const keyOf = (r: Row) => `${r.count}|${r.reapMs ?? ""}|${r.hot?.n ?? 0}`;
+  const groups = uniq(idle.map(keyOf));
   for (const g of groups) {
-    const rs = idle.filter((r) => `${r.count}|${r.reapMs ?? ""}` === g);
-    const [count, reap] = g.split("|");
+    const rs = idle.filter((r) => keyOf(r) === g);
+    const [count, reap, hot] = g.split("|");
     const engines = enginesOf(rs);
     addMetric(metrics, {
-      id: `idle:${count}:${reap || "off"}`,
-      name: `idle CPU ms/min, ${count} apps, reaping ${reap ? `after ${reap} ms` : "off"}`,
+      id: `idle:${count}:${reap || "off"}${hot !== "0" ? `:hot${hot}` : ""}`,
+      name: `${hot !== "0" ? "CPU under load" : "idle CPU"} ms/min, ${count} apps${hot !== "0" ? ` (${hot} hot)` : ""}, reaping ${reap ? `after ${reap} ms` : "off"}`,
       unit: "ms/min",
       lowerBetter: true,
       digits: 1,

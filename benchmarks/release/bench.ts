@@ -3,12 +3,12 @@
 //   bun bench.ts prepare PAYLOAD PACK [PACK...]     modules, workerd fixtures, and the expected answer of every program
 //   bun bench.ts density PAYLOAD --engine sproutd|workerd --count N --memory-max 1536M --trial T --out R.jsonl
 //   bun bench.ts cold    PAYLOAD --engine E --samples 100 --trial T --out R.jsonl
-//   bun bench.ts wake    PAYLOAD --engine E --count 1000 --trial T --out R.jsonl
+//   bun bench.ts wake    PAYLOAD --engine E --count 1000 --trial T --out R.jsonl [--first-timeline]
 //   bun bench.ts load    PAYLOAD --engine E --route hello|heavy|bare --rounds 3 --secs 10 --trial T --out R.jsonl
 //   bun bench.ts noisy   PAYLOAD --engine E --secs 10 --trial T --out R.jsonl
 //   bun bench.ts noisy-wide PAYLOAD --engine E --secs 10 --burners 1,4,8 --ballast-mib 96 --ballast-limit 128 --trial T --out R.jsonl
 //   bun bench.ts cpu     PAYLOAD --engine E --warmup 5 --requests 40 --trial T --out R.jsonl
-//   bun bench.ts idle    PAYLOAD --engine E --count 100 --secs 60 [--reap-ms 1000] --trial T --out R.jsonl
+//   bun bench.ts idle    PAYLOAD --engine E --count 100 --secs 60 [--reap-ms 1000] --trial T --out R.jsonl [--hot N [--hot-conns C]] [--cpu-split]
 //   bun bench.ts sizes   PAYLOAD --out R.jsonl
 //   bun bench.ts ramp    PAYLOAD --engine E --route hello|heavy --mode closed|open ...   (ramp.ts: connection ladder, open-loop rates)
 //   bun bench.ts soak    PAYLOAD --engine E --route hello|heavy --secs 3600 ...         (soak.ts: steady load, 10 s samples)
@@ -27,6 +27,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, sy
 import { join, resolve } from "node:path";
 import { PINS } from "./versions.ts";
 import { appendJsonl, cgroupOf, checkCap, cpuList, cpuUsec, get, option, pct, read, round, sample, scope, sleep, stopUnit, warmPageCache } from "./lib.ts";
+import { HOT_MARGIN_MS, HOT_WARM_SECS, cpuSplit, hotField, hotLoadgenArgs, hotPositions, parseHot, parseHotConns, procCpuUsec, slowest, timelinePath, timelineTsv, type FirstRequest } from "./hot.ts";
 import { burnerCounts, neighbourConfigs, noisyWide } from "./noisy-wide.ts";
 import { SCHEMA_VERSION, sha256File, startClock, timed } from "./schema.ts";
 
@@ -572,11 +573,22 @@ async function wake(p: Payload, engine: string, count: number, trial: number, ou
       row.serverReadyMs = round(performance.now() - tStart, 0);
     }
     const first: number[] = [], again: number[] = [];
+    // --first-timeline: one line per first request (request index, app, start offset from the first request, latency) in a file
+    // next to the results; the row keeps the slowest ten. Off: nothing is recorded and the row has no `firstTimeline`.
+    const timeline: FirstRequest[] | undefined = args.includes("--first-timeline") ? [] : undefined;
+    const tl0 = performance.now(), tl0At = new Date().toISOString();
     for (const q of progs) {
       const [a, pth] = path(q);
+      const startMs = timeline ? performance.now() - tl0 : 0;
       const r = await ask(s, a!, pth!);
       if (r.status !== 200 || r.body !== q.expected) throw new Error(`wake first ${q.index}: ${r.status} ${r.body.slice(0, 80)}`);
+      timeline?.push({ request: first.length, app: q.index, startMs, ms: r.ms });
       first.push(r.ms);
+    }
+    if (timeline) {
+      const file = timelinePath(outFile, count, trial);
+      writeFileSync(file, timelineTsv(timeline));
+      row.firstTimeline = { file: file.slice(file.lastIndexOf("/") + 1), n: timeline.length, startedAt: tl0At, slowest: slowest(timeline, 10) };
     }
     row.afterFirst = sample(s.cg!, mainPid(s));
     if (engine === "sproutd") {
@@ -621,8 +633,11 @@ async function wake(p: Payload, engine: string, count: number, trial: number, ou
 let loadgenDir = "";
 function loadgen(s: Server, app: string, path: string, conns: number, secs: number, warm = 2): Promise<any> {
   const target = s.engine === "sproutd" ? `127.0.0.1:${s.port}|${app}.localhost` : s.url(app).replace("http://", "");
+  return runLoadgen(["-c", String(conns), "-d", `${secs}s`, "-warm", `${warm}s`, "-path", path, "-target", target]);
+}
+function runLoadgen(lgArgs: string[]): Promise<any> {
   return new Promise((done, fail) => {
-    const lg = spawn("taskset", ["-c", CLIENT_CPUS, join(loadgenDir, "loadgen"), "-c", String(conns), "-d", `${secs}s`, "-warm", `${warm}s`, "-path", path, "-target", target], { stdio: ["ignore", "pipe", "inherit"] });
+    const lg = spawn("taskset", ["-c", CLIENT_CPUS, join(loadgenDir, "loadgen"), ...lgArgs], { stdio: ["ignore", "pipe", "inherit"] });
     let o = "";
     lg.stdout!.on("data", (d) => (o += d));
     lg.on("close", () => {
@@ -793,7 +808,15 @@ async function cpu(p: Payload, engine: string, warmup: number, requests: number,
 }
 
 // ---------- idle cost: N apps used once, then left alone; memory and CPU over a window ----------
+//   --hot N        while N of the apps (spread evenly over the list) are driven closed-loop by loadgen, the rest stay asleep; the
+//                  window and its memory rows are then taken under that load (see SCHEMA.md "idle"). 0 or absent: no load.
+//   --hot-conns C  loadgen workers for the hot apps (default N)
+//   --cpu-split    add `cpuSplit`: the window's CPU as the main process (the frontend) and everything else in the scope
 async function idleCost(p: Payload, engine: string, count: number, reapMs: number | undefined, secs: number, trial: number, outFile: string) {
+  const hot = parseHot(opt("hot"), count, engine, reapMs);
+  const hotConns = parseHotConns(opt("hot-conns"), hot);
+  if (hot > 0 && secs * 1000 <= 4 * HOT_MARGIN_MS) throw new Error("--secs is too short for --hot");
+  const split = args.includes("--cpu-split");
   const clock = startClock();
   const apps: AppList = p.programs.slice(0, count).map((q) => [String(q.index), q]);
   const s = await start(p, engine, apps, { memoryMax: "8G", reapMs });
@@ -804,12 +827,31 @@ async function idleCost(p: Payload, engine: string, count: number, reapMs: numbe
       if (r.body !== q.expected) throw new Error("idle: wrong answer");
     }
     await sleep(Math.max(5000, (reapMs ?? 0) + 4000));
-    const c0 = cpuUsec(s.cg!), m0 = sample(s.cg!, mainPid(s));
-    await sleep(secs * 1000);
-    const c1 = cpuUsec(s.cg!), m1 = sample(s.cg!, mainPid(s));
-    const row = { schema: SCHEMA_VERSION, kind: "idle", engine, count, reapMs: reapMs ?? null, secs, trial, ...timed(clock.startedAt, clock.startedAtMs), cpuMsPerMin: round(((c1 - c0) / 1000) * (60 / secs), 1), start: m0, end: m1 };
+    // With --hot the loadgen window opens HOT_WARM_SECS after it starts (the hot apps wake in that time) and lasts `secs`; the
+    // CPU and memory window sits inside it, so the load is steady at both ends.
+    const hotApps = hotPositions(count, hot).map((i) => apps[i]!);
+    const lg = hot
+      ? runLoadgen(hotLoadgenArgs({ conns: hotConns, secs, warmSecs: HOT_WARM_SECS, path: "/proof?x=11", targets: hotApps.map(([n]) => `127.0.0.1:${s.port}|${n}.localhost`) })).then(
+          (v) => ({ v }),
+          (e) => ({ e }),
+        )
+      : undefined;
+    if (hot) await sleep(HOT_WARM_SECS * 1000 + HOT_MARGIN_MS);
+    const t0 = performance.now(), c0 = cpuUsec(s.cg!), p0 = split ? procCpuUsec(read(`/proc/${mainPid(s)}/stat`)) : 0, m0 = sample(s.cg!, mainPid(s));
+    await sleep(hot ? secs * 1000 - 2 * HOT_MARGIN_MS : secs * 1000);
+    const c1 = cpuUsec(s.cg!), p1 = split ? procCpuUsec(read(`/proc/${mainPid(s)}/stat`)) : 0, m1 = sample(s.cg!, mainPid(s)), t1 = performance.now();
+    // Without load the window is `secs` as before; with load it is what was timed, a little shorter than `secs`.
+    const winSecs = hot ? (t1 - t0) / 1000 : secs;
+    const row: any = { schema: SCHEMA_VERSION, kind: "idle", engine, count, reapMs: reapMs ?? null, secs, trial, ...timed(clock.startedAt, clock.startedAtMs), cpuMsPerMin: round(((c1 - c0) / 1000) * (60 / winSecs), 1), start: m0, end: m1 };
+    if (split) row.cpuSplit = cpuSplit({ scopeUsec: c1 - c0, mainUsec: p1 - p0, secs: winSecs });
+    if (lg) {
+      const r = await lg;
+      if ("e" in r) throw new Error(`hot load: ${r.e}`);
+      row.hot = hotField({ n: hot, apps: hotApps.map(([n]) => n), conns: hotConns, warmSecs: HOT_WARM_SECS, windowSecs: winSecs, lg: r.v, workersStart: m0.workers, workersEnd: m1.workers });
+    }
     appendJsonl(outFile, row);
     console.log("idle", engine, count, reapMs ?? "-", trial, row.cpuMsPerMin, m1.pssMiB, m1.cgroupCurrentMiB, m1.processes);
+    if (row.hot) console.log("idle hot", row.hot.n, row.hot.status, row.hot.loadgen.rps, row.hot.loadgen.p50ms, row.hot.loadgen.p99ms, row.hot.loadgen.maxms, "workers", row.hot.workersStart, row.hot.workersEnd);
   } finally {
     await s.stop();
   }

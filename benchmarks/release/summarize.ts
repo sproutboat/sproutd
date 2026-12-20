@@ -161,13 +161,15 @@ if (cpuMem.length) {
 const idle = rows("idle");
 if (idle.length) {
   out.push("## Idle cost: apps used once, then a window with no requests", "");
-  const groups = [...new Set(idle.map((x) => `${x.engine}|${x.count}|${x.reapMs ?? ""}`))];
+  // Rows from `idle --hot N` (a `hot` object) are their own group: their CPU and memory include the hot apps' load.
+  const key = (x: any) => `${x.engine}|${x.count}|${x.reapMs ?? ""}|${x.hot?.n ?? 0}`;
+  const groups = [...new Set(idle.map(key))];
   out.push(table(["engine", "apps", "reaping", "CPU ms per minute", "PSS MiB", "scope MiB", "processes"], groups.map((g) => {
-    const [e, n, reap] = g.split("|");
-    const r = idle.filter((x) => `${x.engine}|${x.count}|${x.reapMs ?? ""}` === g);
-    return [e!, n!, reap ? `after ${reap} ms` : "off", cell(r.map((x) => x.cpuMsPerMin), 1), cell(r.map((x) => x.end.pssMiB)), cell(r.map((x) => x.end.cgroupCurrentMiB)), cell(r.map((x) => x.end.processes), 0)];
+    const [e, n, reap, hot] = g.split("|");
+    const r = idle.filter((x) => key(x) === g);
+    return [e!, hot !== "0" ? `${n} (${hot} hot)` : n!, reap ? `after ${reap} ms` : "off", cell(r.map((x) => x.cpuMsPerMin), 1), cell(r.map((x) => x.end.pssMiB)), cell(r.map((x) => x.end.cgroupCurrentMiB)), cell(r.map((x) => x.end.processes), 0)];
   })), "");
-  section("idle", groups.map((g) => { const r = idle.filter((x) => `${x.engine}|${x.count}|${x.reapMs ?? ""}` === g); return { engine: r[0].engine, apps: r[0].count, reapMs: r[0].reapMs, cpuMsPerMin: median(r.map((x) => x.cpuMsPerMin)), pssMiB: median(r.map((x) => x.end.pssMiB)), chargedMiB: median(r.map((x) => x.end.cgroupCurrentMiB)) }; }));
+  section("idle", groups.map((g) => { const r = idle.filter((x) => key(x) === g); return { engine: r[0].engine, apps: r[0].count, reapMs: r[0].reapMs, ...(r[0].hot ? { hot: r[0].hot.n } : {}), cpuMsPerMin: median(r.map((x) => x.cpuMsPerMin)), pssMiB: median(r.map((x) => x.end.pssMiB)), chargedMiB: median(r.map((x) => x.end.cgroupCurrentMiB)) }; }));
 }
 const sz = rows("sizes")[0];
 if (sz) {

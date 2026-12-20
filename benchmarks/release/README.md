@@ -69,6 +69,12 @@ runs or workerd versions.
 | `load2` | the two routes with the server on two physical cores | 3 x 10 s x 3 |
 | variants | `mem` and ladders with `versions-keep 0`; workerd with a bare one-line Worker | 3 trials |
 
+Three options of `bench.ts` are for runs by hand and are not in `run.ts`'s profiles; none changes a row unless it is given (fields in `SCHEMA.md`):
+
+- `idle --hot N [--hot-conns C]` (sproutd with `--reap-ms`): while N of the apps, spread evenly over the list, are driven closed-loop by `loadgen` by Host header, the other apps stay asleep; the CPU and memory window is taken under that load and the row gains `hot` (throughput, p50, p95, p99, max, and whether the rest stayed asleep).
+- `idle --cpu-split`: the window's CPU as the main process (the frontend) and everything else in the scope.
+- `wake --first-timeline`: one line per first request (request index, app, start offset, latency) in a `.tsv` next to the results file, and the ten slowest in the row.
+
 Every server runs in its own `systemd-run --user --scope` with `MemoryMax` and `MemorySwapMax=0`, pinned with `taskset` to CPU 2
 (its hyperthread sibling left idle); clients run on CPUs 4 to 7. The harness reads `memory.max` back and refuses a run whose cap
 is not in place. Every answer is compared with the answer Bun computed from the same handler body.
