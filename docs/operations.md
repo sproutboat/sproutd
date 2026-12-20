@@ -369,11 +369,13 @@ A module with no `build.json` (built without that file) is served as before: var
 | In the app | Counts toward 526,128 bytes? | What happened |
 |---|---|---|
 | Strings, tables and other data in the code | Yes | Over the limit the compile is refused with `static data exceeds module ABI region` (README, Limits). Not re-measured for this table |
-| Files in `assets.directory`, with no `assets.binding` and no `run_worker_first` | No | 5,000,012 bytes in two files (3,000,000 and 2,000,000 bytes): built in 7 s, both files served with the SHA-256 of the source, other paths answered by the worker |
+| Files in `assets.directory`, with no `assets.binding` and no `run_worker_first` | No | 5,000,012 bytes in two files (3,000,000 and 2,000,000 bytes): built, both files served with the SHA-256 of the source, other paths answered by the worker |
 | Files in `assets.directory`, with `assets.binding` or `run_worker_first` | Yes: the build copies every file into the module as the snapshot `env.ASSETS.fetch` reads | 5,000,012 bytes: refused before the compile, naming `assets.directory` (`4148512 bytes over its budget of 851797`). One text file of 300,000 and one of 400,000 bytes built and `env.ASSETS.fetch` returned them with the SHA-256 of the source. One of 425,000 bytes failed in the compiler with `static data exceeds module ABI region` |
 | `assets.binding` named in the wrangler file but never called by the worker | Yes, the same as the row above | Refused at 5,000,012 bytes, the same message |
 
-The check that names `assets.directory` allows more than the compiler takes (851,797 bytes here against a ceiling between 400,000 and 425,000 bytes for one text file), so an app between the two fails with the compiler's message. The ceiling depends on the size of the worker's own code.
+The check that names `assets.directory` allows more than the compiler takes (851,797 bytes here against a ceiling between 400,000 and 425,000 bytes for one text file), so an app between the two fails with the compiler's message. Both numbers are below the 526,128 bytes the limit is stated as, and I did not find where the difference goes; only one small worker was measured, so treat 400,000 bytes as the order of magnitude for baked assets, not as a rule.
+
+The 8 MB cap in the CLI docs ("Assets compile in, capped at 8 MB") belongs to `sproutboat build --standalone`, a single executable, and not to sproutd.
 
 To serve a large front end, keep it in `assets.directory`, leave out `assets.binding` and `run_worker_first`, and keep a `main` (a wrangler file with no `main` is refused: `the wrangler file has no \`main\``). The known gap: `sproutboat build --target sproutd` does not copy the assets directory beside the module, so copy it next to the wrangler file before `sproutd serve DIR`. `sproutd serve ./app` on the project itself serves the directory where it is.
 

@@ -72,7 +72,7 @@ Leave `originRequest.httpHostHeader` unset: it is the setting that replaces the 
 service, and its default is empty ([origin parameters](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/origin-parameters/)).
 In a dashboard-managed tunnel, leave the "HTTP Host Header" field of the public hostname empty. The ingress file format
 is in [configuration file](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/local-management/configuration-file/),
-and creating the tunnel in [create a tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/).
+and creating the tunnel in [create a locally managed tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/local-management/create-local-tunnel/).
 
 Not run: the Cloudflare Tunnel snippet needs a Cloudflare account and tunnel credentials. It follows the pages above and
 was not tested against sproutd.
@@ -84,8 +84,9 @@ With a tunnel, sproutd can stay on loopback and the machine needs no open inboun
 To ask people to sign in before a request reaches the app, add a self-hosted Access application for the same public
 host name, with an Allow policy ([self-hosted applications](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/self-hosted-public-app/);
 its page says applications are deny by default until a policy allows). Access decides who reaches the host name. sproutd
-does not see the login, and anything that reaches the listener another way, such as a second port from `dev.port` on a
-public address, is not covered. Keep the listener on loopback.
+does not see the login. Access only covers requests that arrive through Cloudflare, so use it with the tunnel and keep the
+listener on loopback: a request that reaches sproutd another way, for example straight to sproutd on a public
+address, or to a second port from `dev.port`, does not pass through Access. A Caddy site on a public address is such a path.
 
 ## Limits
 
