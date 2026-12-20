@@ -1,7 +1,7 @@
 # Exposing sproutd
 
 This page is for putting `sproutd serve` behind a hostname on a server. It lists what the default install does and
-does not do, and gives two reverse proxy recipes. Read [Security](../README.md#security) first: `sproutd serve` is not a
+does not do, gives two reverse proxy recipes, and says how an app reaches a private address ([Reaching private services](#reaching-private-services)). Read [Security](../README.md#security) first: `sproutd serve` is not a
 sandbox, it is not multi-tenant, and apps run as your user.
 
 ## What the default install does
@@ -87,6 +87,42 @@ its page says applications are deny by default until a policy allows). Access de
 does not see the login. Access only covers requests that arrive through Cloudflare, so use it with the tunnel and keep the
 listener on loopback: a request that reaches sproutd another way, for example straight to sproutd on a public
 address, or to a second port from `dev.port`, does not pass through Access. A Caddy site on a public address is such a path.
+
+## Reaching private services
+
+On a self-hosted box, an app reaches a database or an internal API by its private address with `fetch()` or with
+`connect()` from `cloudflare:sockets` (compatibility date 2026-11-17 or later). There is no VPC or tunnel layer between
+the app and the address. These are the facts checked on a boat VM with sproutd 2026.12.18 (the egress and wrangler-field source did not
+change between that tag and main at 351a132), with one listener bound on the VM and one on a second private address.
+
+- **The default refuses private addresses.** `fetch()` to a loopback, private or reserved address fails with
+  `fetch() refused: 10.99.0.2 resolves to 10.99.0.2, a private or reserved address (10.0.0.0/8). An operator can allow it
+  with SB_EGRESS_ALLOW=10.99.0.2`. Checked: `127.0.0.1`, `localhost`, `[::1]`, `10.x`, `172.17.x` and `192.168.x`
+  addresses. The same default refuses port 25, and refuses this machine's own public address except on ports 80 and 443.
+- **`connect()` is refused by the same default, with a shorter message.** `connect()` to `127.0.0.1:5432` and to a
+  private address fails with `Error: proxy request failed, cannot connect to the specified address`. The message does
+  not name the egress rule, and nothing was written to the app's log.
+- **Allow an address with `egress-allow`.** `egress-allow ADDRESS[,ADDRESS]` (or `*`) is a line of the daemon's config.
+  `sproutd serve` writes its own config to `STATE/serve.conf` at every start, so put the line in a drop-in file beside it,
+  `STATE/serve.conf.d/egress.conf` (mode 0600 here), and restart `sproutd
+  serve`. Checked this way: `fetch()` and `connect()` reached listed addresses. Setting `SB_EGRESS_ALLOW` in the
+  environment of `sproutd serve`, as the refusal text says, did not change anything: `fetch()` was still refused.
+- **A listed address skips the other egress rules too.** Checked: this machine's own public IPv6 address on port 9102
+  answered once it was listed, and port 25 on a listed address was no longer refused (the connection failed only because
+  nothing listened there).
+- **`egress-deny ADDRESS-OR-CIDR`** names more addresses that count as this machine's own. Checked: on its own it changed
+  nothing for the addresses tried (private ones were refused already), and an address on both lists was reachable.
+- **Postgres works over `connect()`.** With `egress-allow 127.0.0.1`, an app with `"compatibility_flags": ["nodejs_compat"]` and
+  compatibility date 2026-12-01 connected to PostgreSQL 16.16 on the same VM (`127.0.0.1:5432`, `scram-sha-256` password
+  login), ran a query with a parameter and an insert, and closed, with `pg` 8.23.1 and with `postgres` (postgres.js) 3.4.11.
+  Not checked: TLS to the database, a database on another machine, a connection pool, long-lived connections.
+- **`vpc_services` and `vpc_networks` bindings are not implemented.** `sproutd build` refuses a wrangler file that declares
+  either (``vpc_services: sproutd has no engine for `vpc_services` ...``, exit 1). `sproutd serve` accepts an app that is
+  compiled already and names one, says once at start with `--verbose` that the field is declared and the daemon has no
+  engine for it, and the binding is undefined in the app: `env.VPC` has type `undefined`, `Object.keys(env)` is empty, and
+  `env.VPC.fetch(...)` throws `TypeError: Cannot get property of null`. An uncaught one is a 500 `Internal Server Error`
+  with `Uncaught (in fetch) TypeError: Cannot get property of null` in the app's log. Neither text names the field.
+  Cloudflare's `hyperdrive` field behaves the same way.
 
 ## Limits
 
