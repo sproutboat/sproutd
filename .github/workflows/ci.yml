@@ -243,6 +243,9 @@ jobs:
       # An app's own listen port: what may be asked for and who keeps a port when two ask (src/app-ports.h).
       - name: "C++ test: app ports"
         run: c++ -std=c++17 -Wall -Wextra -Werror -o "$RUNNER_TEMP/app-ports-test" test/app-ports-test.cpp && "$RUNNER_TEMP/app-ports-test"
+      # Which runtime ABI a compiled app was built for, read from module.so and module-a.so (src/module-abi.h).
+      - name: "C++ test: module ABI"
+        run: c++ -std=c++17 -Wall -Wextra -Werror -o "$RUNNER_TEMP/module-abi-test" test/module-abi-test.cpp && "$RUNNER_TEMP/module-abi-test"
       # What the frontend accepts of a worker's reply (src/reply-rules.h).
       - name: "C++ test: reply rules"
         run: c++ -std=c++17 -Wall -Wextra -Werror -o "$RUNNER_TEMP/reply-rules-test" test/reply-rules-test.cpp && "$RUNNER_TEMP/reply-rules-test"
@@ -485,7 +488,7 @@ jobs:
           for t in \
             host-routes-test fork-guard-test config-dropin-test state-root-test gate-client-test not-owner-test shard-test \
             log-stamp-test egress-limit-test isolation-test parent-guard-test app-copies-test \
-            sproutd-wrangler-test assets-serve-test listen-probe-test app-ports-test reply-rules-test body-hold-test; do
+            sproutd-wrangler-test assets-serve-test listen-probe-test app-ports-test reply-rules-test body-hold-test module-abi-test; do
             c++ -std=c++17 -Wall -Wextra -g -O1 -fno-omit-frame-pointer \
               -fsanitize=address,undefined -o "$RUNNER_TEMP/$t" "test/$t.cpp"
             "$RUNNER_TEMP/$t"

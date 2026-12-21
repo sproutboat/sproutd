@@ -26,6 +26,7 @@
 #pragma once
 #include "app-ports.h"
 #include "assets-serve.h"
+#include "module-abi.h"
 #include "sha256.h"
 #include "sproutd-wrangler.h"
 #include <algorithm>
@@ -296,6 +297,29 @@ struct Scan {
   std::map<std::string, std::string> why_held;  // held directory -> what is wrong (`POST /reload/ID` answers with it)
 };
 
+// The line for an app whose module was built for another runtime ABI (src/module-abi.h), or "" to serve it. Such an app is held with this
+// reason (named, and an earlier version of it keeps serving) instead of reaching a worker that aborts with status 134 and is started
+// again on each request. The runtime's ABI is read once; a module's again only when its file changes.
+static std::string other_abi_refusal(const Options& o, const Desired& d) {
+  static std::string runtime_dir;
+  static std::vector<std::string> runtime;
+  if (runtime_dir != o.runtime) {
+    runtime_dir = o.runtime;
+    std::string bytes;
+    runtime = read_file(o.runtime + "/module-a.so", bytes) ? moduleabi::abi_strings(bytes) : std::vector<std::string>();
+  }
+  static std::map<std::string, std::pair<std::string, std::vector<std::string>>> seen;  // module path -> (stamp, its ABI strings)
+  auto& e = seen[d.module];
+  const std::string stamp = stamp_of(d.module);
+  if (e.first != stamp) {
+    std::string bytes;
+    e.first = stamp;
+    e.second = read_file(d.module, bytes) ? moduleabi::abi_strings(bytes) : std::vector<std::string>();
+  }
+  const moduleabi::Check c = moduleabi::compare(e.second, runtime);
+  return c.verdict == moduleabi::Verdict::other ? moduleabi::refusal(d.id, d.module, c, d.release) : "";
+}
+
 // Every target, now.
 static Scan scan(const Options& o) {
   Scan s;
@@ -313,7 +337,8 @@ static Scan scan(const Options& o) {
     Desired d;
     std::string problem;
     bool building = false;
-    if (read_app(dir, wrangler, o.experimental, d, problem, building)) add(std::move(d), dir);
+    // A module built for another runtime ABI is held like a broken file, with the reason (sproutd#200).
+    if (read_app(dir, wrangler, o.experimental, d, problem, building) && (problem = other_abi_refusal(o, d)).empty()) add(std::move(d), dir);
     else if (building) s.building.insert(dir);
     else { s.problems.push_back(problem); s.held.insert(dir); s.why_held[dir] = problem; }
   };

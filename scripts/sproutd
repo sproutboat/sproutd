@@ -555,6 +555,16 @@ projects_of() {
   esac
 }
 
+# has_prebuilt TARGET: the target is, or a folder that holds, an app compiled already (kind_of prebuilt), which is served with no compile.
+has_prebuilt() {
+  [ -d "$1" ] || return 1
+  case $(kind_of "$1") in
+    prebuilt) return 0 ;;
+    other) for hp_sub in "$1"/*/; do [ -d "$hp_sub" ] && [ "$(kind_of "${hp_sub%/}")" = prebuilt ] && return 0; done ;;
+  esac
+  return 1
+}
+
 # Serve options that take a value (src/sproutd-serve.h serve_main), so a value is never taken for a TARGET.
 takes_value() {
   case $1 in
@@ -622,14 +632,41 @@ cmd_serve() {
   done
   IFS=$IFS_SAVE
 
-  failed=0
+  # One project that does not compile does not stop the others (sproutd#200): each compiles in a subshell, so an error in
+  # one (a die included) is that project's, and the rest are served. The kit is looked up here once, for the watch loop too.
+  if [ -n "$(printf '%s' "$projects" | tr -d '\n')" ]; then KIT=$(need_kit project 2>/dev/null && printf '%s\n' "$KIT") || KIT=; fi
+  failed='' tried='' served=0
   while IFS="$(printf '\t')" read -r dir wrangler; do
     [ -n "$dir" ] || continue
-    ensure_built "$dir" "$wrangler" || failed=1
+    if ( ensure_built "$dir" "$wrangler" ); then served=1; continue; else code=$?; fi
+    [ "$code" -lt 128 ] || exit "$code"  # interrupted
+    failed=$failed$dir$nl
+    # A failed project keeps its previous build on disk (a compile writes to the cache, and only a success replaces the build).
+    if [ -f "$dir/.sproutboat/build/sproutd/module.so" ]; then served=1; fi
+    # The watch loop waits for this project's next change before it compiles it again.
+    if [ -n "$KIT" ] && source_hash "$dir" "$KIT" "$wrangler"; then tried=$tried$dir$(printf '\t')$hash$nl; fi
   done <<EOF
 $projects
 EOF
-  [ "$failed" = 0 ] || exit 1
+  if [ -n "$failed" ]; then
+    IFS=$nl
+    for t in $targets; do IFS=$IFS_SAVE; if has_prebuilt "$t"; then served=1; fi; IFS=$nl; done
+    IFS=$IFS_SAVE
+    # Nothing to serve at all: the errors above say why, and the exit says it to a service manager.
+    [ "$served" = 1 ] || exit 1
+    if [ "$watch" = 1 ]; then again="it compiles again on the next save"; else again="then run sproutd serve again"; fi
+    IFS=$nl
+    for dir in $failed; do
+      IFS=$IFS_SAVE
+      if [ -f "$dir/.sproutboat/build/sproutd/module.so" ]; then
+        say "sproutd: $(app_name "$dir") did not compile: its previous build is served instead. Fix the error above; $again."
+      else
+        say "sproutd: $(app_name "$dir") is not served: it did not compile. Fix the error above; $again."
+      fi
+      IFS=$nl
+    done
+    IFS=$IFS_SAVE
+  fi
 
   [ -x "$DAEMON" ] || die "the daemon is not at $DAEMON (SPROUTD_DAEMON=PATH names it)"
   if [ "$watch" = 0 ]; then exec "$DAEMON" serve "$@"; fi
@@ -637,7 +674,7 @@ EOF
   # --watch: the daemon in the foreground, a loop beside it that recompiles a project whose source changed. The daemon
   # picks up the new module.so on its own (it watches PROJECT/.sproutboat/build/sproutd).
   parent=$$
-  watch_loop "$parent" "$targets" &
+  watch_loop "$parent" "$targets" "$tried" &
   wpid=$!
   # On the way out the loop stops its compiles and inotifywait (a moment), and this waits for that.
   trap 'kill "$wpid" 2>/dev/null || :; wait "$wpid" 2>/dev/null || :' EXIT
@@ -972,6 +1009,12 @@ watch_loop() {
   parent=$1 targets=$2
   set +e
   state=$(mktemp -d "${TMPDIR:-/tmp}/sproutd-watch.XXXXXX") || exit 1
+  # A project whose compile failed at the start ("DIR<TAB>HASH" lines) is not compiled again until its source changes.
+  while IFS="$(printf '\t')" read -r tdir thash; do
+    [ -n "$tdir" ] && printf '%s\n' "$thash" > "$state/$(printf '%s' "$tdir" | sha_in).tried"
+  done <<EOF
+$3
+EOF
   trap watch_cleanup EXIT
   trap 'exit 0' TERM INT HUP
   if sleep 0.1 2>/dev/null; then NAP=0.1 NAPS=10; fi

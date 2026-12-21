@@ -189,12 +189,15 @@ test("unchanged source compiles nothing, even with no bun; a change compiles aga
   writeFileSync(join(p, "node_modules/dep/index.js"), "x");
   expect(run(l, ["serve", "./visits"]).err).toBe("");
 
-  // An edit needs a compile, and so bun.
+  // An edit needs a compile, and so bun. Without one the previous build is served, and the line says so (sproutd#200).
   const first = readFileSync(join(p, "src/index.js"), "utf8");
   writeFileSync(join(p, "src/index.js"), first + "\n// edited\n");
   const noBun = run(l, ["serve", "./visits"]);
-  expect(noBun.code).toBe(1);
-  expect(noBun.out).toBe("");
+  expect(noBun.code).toBe(0);
+  expect(noBun.out).toBe("DAEMON sproutd serve ./visits\n");
+  expect(noBun.err).toContain("no compiler installed to compile visits");
+  expect(noBun.err).toContain("sproutd: visits did not compile: its previous build is served instead. Fix the error above; then run sproutd serve again.");
+  expect(readFileSync(join(p, ".sproutboat/build/sproutd/module.so"), "utf8")).not.toContain("// edited");
   mkdirSync(l.privateBun);
   writeFileSync(join(l.privateBun, "bun"), stubBun("1.4.5"));
   chmodSync(join(l.privateBun, "bun"), 0o755);
@@ -329,6 +332,61 @@ test("a compile error: the kit's reason with its file:line, the COMPATIBILITY.md
   expect(r.err).toContain("See COMPATIBILITY.md: https://github.com/sproutboat/sproutd/blob/main/COMPATIBILITY.md");
   expect(existsSync(join(l.dir, "visits/.sproutboat/build/sproutd/module.so"))).toBe(false);
   expect(existsSync(join(l.dir, "home/.cache/sproutd/apps")) ? readdirSync(join(l.dir, "home/.cache/sproutd/apps")).filter((f) => !f.startsWith(".")) : []).toEqual([]);
+});
+
+// sproutd#200: one project that does not compile does not stop the others.
+test("a folder with one broken project: the others are served, and the broken one is named with what to do", () => {
+  const l = layout();
+  project(join(l.dir, "apps"), "good");
+  project(join(l.dir, "apps"), "visits", "BROKEN");
+  const r = run(l, ["serve", "./apps"]);
+  expect(r.code).toBe(0);
+  expect(r.out).toBe("DAEMON sproutd serve ./apps\n");
+  expect(r.err).toMatch(/sproutd: compiled good in \d+ s/);
+  expect(r.err).toContain("sproutd: visits did not compile:");
+  expect(r.err).toContain("src/index.js:3:7: unexpected token");
+  expect(r.err.trimEnd().split("\n").at(-1)).toBe("sproutd: visits is not served: it did not compile. Fix the error above; then run sproutd serve again.");
+  expect(existsSync(join(l.dir, "apps/visits/.sproutboat/build/sproutd/module.so"))).toBe(false);
+});
+
+test("a broken project beside an app compiled already: the compiled one is served", () => {
+  const l = layout();
+  project(join(l.dir, "apps"), "visits", "BROKEN");
+  mkdirSync(join(l.dir, "apps/notes"));
+  for (const f of ["module.so", "wrangler.jsonc", "build.json"]) writeFileSync(join(l.dir, "apps/notes", f), "x");
+  const r = run(l, ["serve", "./apps"]);
+  expect(r.code).toBe(0);
+  expect(r.out).toBe("DAEMON sproutd serve ./apps\n");
+  expect(r.err).toContain("sproutd: visits is not served: it did not compile.");
+  // The same as two targets.
+  const two = run(l, ["serve", "./apps/visits", "./apps/notes"]);
+  expect(two.code).toBe(0);
+  expect(two.out).toBe("DAEMON sproutd serve ./apps/visits ./apps/notes\n");
+});
+
+test("nothing to serve: every project broken and none built before exits 1, and the daemon is not started", () => {
+  const l = layout();
+  project(join(l.dir, "apps"), "one", "BROKEN");
+  project(join(l.dir, "apps"), "two", "BROKEN");
+  const r = run(l, ["serve", "./apps"]);
+  expect(r.code).toBe(1);
+  expect(r.out).toBe("");
+  expect(r.err).toContain("sproutd: one did not compile:");
+  expect(r.err).toContain("sproutd: two did not compile:");
+  expect(r.err).not.toContain("is not served"); // the errors say it, and the exit says it to a service manager
+});
+
+test("a project with no compile kit is named; a prebuilt app beside it is still served", () => {
+  const l = layout();
+  rmSync(l.kit, { recursive: true });
+  project(join(l.dir, "apps"), "visits");
+  mkdirSync(join(l.dir, "apps/notes"));
+  for (const f of ["module.so", "wrangler.jsonc", "build.json"]) writeFileSync(join(l.dir, "apps/notes", f), "x");
+  const r = run(l, ["serve", "./apps"]);
+  expect(r.code).toBe(0);
+  expect(r.out).toBe("DAEMON sproutd serve ./apps\n");
+  expect(r.err).toContain("no compile kit found to compile visits");
+  expect(r.err).toContain("sproutd: visits is not served: it did not compile.");
 });
 
 /** A project whose only config is a wrangler.toml (the stub kit copies the file; the real kit writes the JSON of it). */
@@ -882,6 +940,23 @@ test("a failed compile keeps the last build serving, is not retried until the so
   await s.stop();
 }, 60_000);
 
+test("--watch: a project broken at the start does not stop the others, waits for a save, and is built once fixed", async () => {
+  const l = layout();
+  const good = project(join(l.dir, "apps"), "good", srcOf("g1"));
+  const p = project(join(l.dir, "apps"), "visits", "BROKEN");
+  const s = session(l, ["./apps"], { SPROUTD_WATCH: "poll" });
+  await s.up();
+  expect(readModule(good)).toBe(moduleOf("g1"));
+  expect(s.err()).toContain("sproutd: visits is not served: it did not compile. Fix the error above; it compiles again on the next save.");
+  const n = starts(l).filter((c) => c.name === "visits").length;
+  expect(n).toBe(1);
+  await sleep(2500);
+  expect(starts(l).filter((c) => c.name === "visits")).toHaveLength(n); // the same broken source is not compiled again
+  writeSrc(p, "v2");
+  await waitFor("the fix", () => readModule(p) === moduleOf("v2"));
+  await s.stop();
+}, 60_000);
+
 test("two projects: one restarts while the other still builds and swaps in", async () => {
   const l = layout();
   const a = project(join(l.dir, "apps"), "a", srcOf("a1"));
@@ -1180,7 +1255,8 @@ test("a deleted shared file is a change, not an error in the hash: the compile s
   expect(bothCompiled(run(l, ["serve", "./mono/apps"]).err)).toBe(true);
   rmSync(m.shared);
   const gone = run(l, ["serve", "./mono/apps"]);
-  expect(gone.code).toBe(1);
+  expect(gone.code).toBe(0); // b still compiles, and a keeps its previous build (sproutd#200)
+  expect(gone.out).toBe("DAEMON sproutd serve ./mono/apps\n");
   expect(gone.err).toContain("sproutd: a did not compile:");
   expect(gone.err).toContain("Could not resolve: ../../../shared/util.js");
   expect(gone.err).not.toMatch(/No such file|cannot open/);
