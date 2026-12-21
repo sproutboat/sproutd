@@ -44,6 +44,16 @@ int main() {
   check(compare({a14}, {}).verdict == Verdict::unknown, "a runtime with no ABI string decides nothing");
   check(compare({a14}, {a14, a18}).verdict == Verdict::unknown, "a runtime with two decides nothing");
 
+  // A module whose own ABI string has no NUL before it (another linker layout) and that holds an app hash of 64 digits: the
+  // runtime would admit it, so it must not be refused. holds() finds the runtime's digits followed by a NUL anywhere.
+  const std::string empty_sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+  const std::string glued = elf + z(empty_sha.c_str()) + "x" + z(a18.c_str());
+  check(abi_strings(glued).size() == 1 && abi_strings(glued)[0] == empty_sha, "the glued ABI string is not read as one");
+  check(holds(glued, a18) && !holds(glued, a14) && !holds(glued, ""), "holds finds the runtime's digits and their NUL anywhere");
+  check(!holds(elf + a18, a18), "but not without the NUL after them");
+  check(compare(abi_strings(glued), {a18}, holds(glued, a18)).verdict == Verdict::same, "such a module is the same ABI, not refused");
+  check(compare(abi_strings(glued), {a18}, false).verdict == Verdict::other, "without holds() it would have been refused");
+
   // The line: the app, why, and what to do.
   const std::string flat = refusal("visits", "/srv/apps/visits/module.so", other, "");
   check(flat == "app visits: /srv/apps/visits/module.so was built for runtime ABI 9ce9a348; this sproutd runs ABI 95408437, so it cannot start here: build it again with this sproutd (sproutd build, or sproutd serve on its project)", "the line for a folder", flat);

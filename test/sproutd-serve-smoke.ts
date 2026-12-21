@@ -11,6 +11,8 @@
 // Section 15: an app's own listen port (wrangler dev.port) beside hostname routing: two apps on two ports and one by hostname, a clash, a privileged port and the main
 // port refused (a warning on the reload row: the app is deployed all the same), the main port (an info line, no listener), a reload that adds, moves and removes ports,
 // keep-alive connections, a restart, a port another program holds and the public-bind warning.
+// Section 14b: an app built for another runtime ABI (sproutd#200): the stand-in runtime carries an ABI string, and a module that holds another one is held by name,
+// with no worker, the reason on reload by its id, and an earlier release still answering after a switch of current.
 // Section 14: releases (apps/NAME/current -> releases/TS, secrets.env in the app folder), POST /reload/ID and its rows, a switch of current under load and a request in flight
 // across it, and the daemon's probation (a build rolled back by the daemon is shown on GET /apps and is not deployed again while the folder holds it).
 // The runs of the other sections pass --verbose, so what they read from stderr (the notes, the isolation report, the admin API line) is there.
@@ -22,6 +24,7 @@ import net from "node:net";
 import { networkInterfaces } from "node:os";
 import { join, resolve } from "node:path";
 import { missingClosed } from "./closed-files";
+import { abiStrings } from "./module-abi-strings";
 
 const dir = resolve(process.argv[2] ?? "");
 const fixture = join(dir, "proof/serve-module.so");
@@ -44,7 +47,12 @@ rmSync(scratch, { recursive: true, force: true });
 mkdirSync(scratch, { recursive: true });
 const runtime = join(scratch, "rt");
 mkdirSync(runtime);
-symlinkSync(fixture, join(runtime, "module-a.so"));
+// The stand-in runtime is a copy of the fixture with an ABI string after its last byte (the loader ignores bytes past what the ELF headers name), as a real
+// module-a.so carries its ABI for its own check (src/module-abi.h). The text modules of the other sections hold no such string and are served as before.
+const RUNTIME_ABI = createHash("sha256").update("sproutd serve smoke runtime").digest("hex");
+const OTHER_ABI = createHash("sha256").update("sproutd serve smoke other runtime").digest("hex");
+writeFileSync(join(runtime, "module-a.so"), Buffer.concat([readFileSync(fixture), Buffer.from(`\0${RUNTIME_ABI}\0`)]));
+if (abiStrings(readFileSync(join(runtime, "module-a.so"))).join() !== RUNTIME_ABI) throw new Error("the stand-in runtime must hold exactly one ABI string");
 writeFileSync(join(runtime, "libsprout-native.so"), "");
 mkdirSync(join(scratch, "bin"));
 const sproutd = join(scratch, "bin/sproutd");
@@ -1072,6 +1080,68 @@ function keepAlive(port: number) {
     isClosed: () => closed,
     close: () => sock.destroy(),
   };
+}
+
+// ---- 14b. an app built for another runtime ABI (sproutd#200) ----
+// A module holding OTHER_ABI between NULs is one built by another sproutd: serve holds it with one line (the app, both ABIs, what to do), starts no worker for it, answers
+// POST /reload/ID with the reason (by the id the line prints, also when the folder has another name), keeps an earlier release serving after a switch of current to such a
+// release, says a second hold again, and serves the app once its module is for this ABI, with no restart.
+{
+  const otherAbi = (first: string) => `${first}\n\0${OTHER_ABI}\0`;
+  const root = join(scratch, "apps-abi");
+  const release = (ts: string, text: string) => {
+    const d = join(root, "web", "releases", ts);
+    mkdirSync(d, { recursive: true });
+    writeFileSync(join(d, "module.so"), text);
+    writeFileSync(join(d, "wrangler.jsonc"), `{"name":"web","routes":["web.test/*"],"workers_dev":false}`);
+  };
+  const point = (ts: string) => {
+    const tmp = join(root, "web", `.current.${Math.random().toString(36).slice(2)}`);
+    symlinkSync(join("releases", ts), tmp);
+    renameSync(tmp, join(root, "web", "current"));
+  };
+  release("w1", "web w1\n");
+  point("w1");
+  app(root, "good", "good v1", `{"name":"good","routes":["good.test/*"],"workers_dev":false}`);
+  mkdirSync(join(root, "old-build"), { recursive: true });
+  writeFileSync(join(root, "old-build", "module.so"), otherAbi("legacy v1"));
+  writeFileSync(join(root, "old-build", "wrangler.jsonc"), `{"name":"legacy","routes":["legacy.test/*"],"workers_dev":false}`);
+  const stateDir = join(scratch, "state-abi");
+  const r = await serve(["--rescan-ms", "200"], root, {}, stateDir);
+  const g = (host: string) => get(r.port, host, "/");
+  const line = (id: string) => new RegExp(`skipped: app ${id}: \\S+ was built for runtime ABI ${OTHER_ABI.slice(0, 8)}; this sproutd runs ABI ${RUNTIME_ABI.slice(0, 8)}, so it cannot start here: `, "g");
+  const said = (id: string) => (r.stderr().match(line(id)) ?? []).length;
+  try {
+    check("abi: the apps beside one built for another ABI are served", (await g("good.test")).body === "good v1" && (await g("web.test")).body === "web w1");
+    check("abi: it is skipped with one line naming the app, both ABIs and what to do", said("legacy") === 1 && r.stderr().includes("build it again with this sproutd (sproutd build, or sproutd serve on its project)"), r.stderr().slice(-1500));
+    for (let i = 0; i < 10; i++) await g("legacy.test");
+    const rows = ((await api(stateDir, "GET", "/apps")).json ?? []) as any[];
+    check("abi: no worker is started for it: no initialization failure, no row, its route not served", !/initialization failed/.test(r.stderr()) && !rows.some((a) => a.id === "legacy") && (await g("legacy.test")).status === 404, r.stderr().slice(-1500));
+    const byId = await api(stateDir, "POST", "/reload/legacy");
+    check("abi: POST /reload/ID by the app's id (its folder has another name) answers refused with the reason", byId.status === 200 && byId.json?.result === "refused" && /built for runtime ABI/.test(byId.json?.reason ?? ""), byId.text);
+    const cliHeld = cli(stateDir, "reload", "legacy");
+    check("abi: `sproutd reload ID` exits 1 for it", cliHeld.status === 1, cliHeld.stdout + cliHeld.stderr);
+
+    release("w2", otherAbi("web w2"));
+    point("w2");
+    check("abi: a switch of current to a release of another ABI is held and said, with the deploy wording, and the earlier release keeps answering",
+      await until("w2 held", () => said("web") === 1, 10000) && r.stderr().includes("deploy it again (sproutboat deploy --host)") && (await g("web.test")).body === "web w1", r.stderr().slice(-1500));
+    const relHeld = await api(stateDir, "POST", "/reload/web");
+    check("abi: POST /reload/ID of the held release answers refused with the reason, and the earlier release still answers", relHeld.json?.result === "refused" && /built for runtime ABI/.test(relHeld.json?.reason ?? "") && (await g("web.test")).body === "web w1", relHeld.text);
+
+    release("w3", "web w3\n");
+    point("w3");
+    check("abi: a release for this ABI is served again", await until("w3", async () => (await g("web.test")).body === "web w3", 10000));
+    release("w4", otherAbi("web w4"));
+    point("w4");
+    check("abi: a second hold of the same app is said again", await until("w4 held", () => said("web") === 2, 10000) && (await g("web.test")).body === "web w3", r.stderr().slice(-1500));
+
+    drop(root, "old-build", "legacy v2");
+    check("abi: rebuilt for this ABI, the app is served by the next scan with no restart", await until("legacy", async () => (await g("legacy.test")).body === "legacy v2", 10000));
+    check("abi: no worker ever failed to start in this run", !/initialization failed/.test(r.stderr()), r.stderr().slice(-1500));
+  } finally {
+    await r.stop();
+  }
 }
 
 // ---- 15. an app's own listen port (wrangler dev.port): beside the hostname routing on the main listener ----

@@ -22,7 +22,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Ent
 
 ### Fixed
 
-- One app that cannot run no longer stops the others (#200). `sproutd serve` serves every project that compiles and names each one that did not, with what to do: a project that keeps an earlier build serves that build, one with none is not served. It exits 1 only when nothing can be served. An app built by another sproutd version (another runtime ABI, read from its `module.so`, so modules built by 2026.12.14 and 2026.12.18 are covered too) is no longer started only to fail with `status=134`: it is skipped with a line that names the app, both ABIs and the command to run (`sproutd build`, or `sproutboat deploy --host` for a deployed release). When such a module replaces one that was serving, the one serving stays.
+- One app that cannot run no longer stops the others (#200). `sproutd serve` serves every project that compiles and names each one that did not, with what to do: a project that keeps an earlier build has it served if this sproutd can run it, one with none is not served. A compile killed by a signal is that project's failure too. It exits 1 only when nothing can be served. An app built by another sproutd version (another runtime ABI, read from its `module.so`, so modules built by 2026.12.14 and 2026.12.18 are covered too) is no longer started only to fail with `status=134`: it is skipped with a line that names the app, both ABIs and the command to run (`sproutd build`, or `sproutboat deploy --host` for a deployed release). When such a module replaces one that was serving, the one serving stays.
 
 ## [2026.12.18] - 2026-12-18
 

@@ -6,7 +6,9 @@
 // the same way, for the check that refuses a module of another ABI with abort() (status 134). Modules built before this
 // change (2026.12.14, 2026.12.18) carry the string too, so they are read the same way: no build.json field is needed.
 // The answer is "other" only on clear evidence: exactly one such string in the runtime, at least one in the module, and
-// none of the module's equal to the runtime's. Anything less is "unknown", and the app is started as before.
+// none of the module's equal to the runtime's. Anything less is "unknown", and the app is started as before. The runtime itself
+// only needs its 64 digits and a NUL after them (strcmp), so a module that holds those bytes anywhere is "same" (holds()), whatever
+// byte the linker put before them.
 #pragma once
 #include <string>
 #include <vector>
@@ -40,10 +42,15 @@ struct Check {
   std::string module_abi, runtime_abi;  // the first 8 hex digits, as the release notes and the Cloud write an ABI; "" when not known
 };
 
-inline Check compare(const std::vector<std::string>& module, const std::vector<std::string>& runtime) {
+// Whether BYTES hold ABI followed by a NUL, at any place: what the runtime's strcmp needs to admit the module.
+inline bool holds(const std::string& bytes, const std::string& abi) { return !abi.empty() && bytes.find(abi + std::string(1, '\0')) != std::string::npos; }
+
+// MODULE_HOLDS_RUNTIME: holds(the module's bytes, the runtime's string), which makes the verdict "same".
+inline Check compare(const std::vector<std::string>& module, const std::vector<std::string>& runtime, bool module_holds_runtime = false) {
   Check c;
   if (runtime.size() != 1 || module.empty()) return c;
   c.runtime_abi = runtime[0].substr(0, 8);
+  if (module_holds_runtime) { c.verdict = Verdict::same; return c; }
   for (const auto& m : module) if (m == runtime[0]) { c.verdict = Verdict::same; return c; }
   c.verdict = Verdict::other;
   if (module.size() == 1) c.module_abi = module[0].substr(0, 8);

@@ -603,6 +603,8 @@ cmd_serve() {
   TARGET may also be a project (its wrangler.json, wrangler.jsonc or wrangler.toml, and its source) or a folder of projects: each one whose
   source changed is compiled first (with sproutd's own Bun), into PROJECT/.sproutboat/build/sproutd/. Apps compiled
   already (module.so, wrangler.jsonc, build.json) are served as they are.
+  A project that does not compile is named, and the others are served; a previous build of it is served if it has one. serve
+  exits 1 only when nothing can be served.
   -w, --watch                    Recompile a project when its source changes; a failed compile keeps the last build serving.
                                  A save while a project compiles stops that compile and starts again from the newest
                                  source (other projects keep compiling). Projects compile one at a time, or two when 2.5 GiB of
@@ -639,7 +641,9 @@ cmd_serve() {
   while IFS="$(printf '\t')" read -r dir wrangler; do
     [ -n "$dir" ] || continue
     if ( ensure_built "$dir" "$wrangler" ); then served=1; continue; else code=$?; fi
-    [ "$code" -lt 128 ] || exit "$code"  # interrupted
+    # Only an interrupt (the compile's own trap exits 130 on INT, TERM and HUP) stops serve: a compile killed for memory (137) or
+    # one that crashed is that project's failure, as in the watch loop.
+    [ "$code" != 130 ] || exit 130
     failed=$failed$dir$nl
     # A failed project keeps its previous build on disk (a compile writes to the cache, and only a success replaces the build).
     if [ -f "$dir/.sproutboat/build/sproutd/module.so" ]; then served=1; fi
@@ -654,12 +658,14 @@ EOF
     IFS=$IFS_SAVE
     # Nothing to serve at all: the errors above say why, and the exit says it to a service manager.
     [ "$served" = 1 ] || exit 1
+    # With no compile kit nothing compiles on a save either: the watch loop is not started, and the line says to serve again.
+    if [ -z "$KIT" ]; then watch=0; fi
     if [ "$watch" = 1 ]; then again="it compiles again on the next save"; else again="then run sproutd serve again"; fi
     IFS=$nl
     for dir in $failed; do
       IFS=$IFS_SAVE
       if [ -f "$dir/.sproutboat/build/sproutd/module.so" ]; then
-        say "sproutd: $(app_name "$dir") did not compile: its previous build is served instead. Fix the error above; $again."
+        say "sproutd: $(app_name "$dir") did not compile: its previous build is kept, and served if this sproutd can run it. Fix the error above; $again."
       else
         say "sproutd: $(app_name "$dir") is not served: it did not compile. Fix the error above; $again."
       fi
