@@ -100,8 +100,8 @@ handler that spins on a message is still killed.
 
 - A worker with an open socket (or a body still flowing) is busy: it is never reaped, as an
   open stream is not. Density is unaffected for apps without sockets; an app with an open
-  socket is simply an active app, which the density gate already assumes (1,000 active apps
-  per 1,536M). An open socket costs the frontend about one uWS socket plus whatever the
+  socket is simply an active app, which the density gate already assumes (950 active apps
+  per 1,536M; see [bindings.md](bindings.md)). An open socket costs the frontend about one uWS socket plus whatever the
   client has not read.
 - A redeploy swaps once in-flight requests and streams are done (as before) and closes open
   sockets with 1012 (service restart): sockets are long-lived, so waiting for them would
