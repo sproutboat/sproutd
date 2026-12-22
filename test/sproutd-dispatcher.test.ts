@@ -99,7 +99,7 @@ function layout(privateBun = true, pathBun: string | null = null) {
   symlinkSync(join(dir, "share/sproutd/current/daemon/bin/sproutd"), join(dir, "bin/sproutd"));
   if (privateBun) {
     mkdirSync(join(ver, "bun"));
-    writeFileSync(join(ver, "bun/bun"), stubBun("1.4.5"));
+    writeFileSync(join(ver, "bun/bun"), stubBun("1.5.0"));
     chmodSync(join(ver, "bun/bun"), 0o755);
   }
   // The tools a run may use: the system's (sh, find, sort, ...) and, when asked, a bun on PATH that reports pathBun.
@@ -196,7 +196,7 @@ test("unchanged source compiles nothing, even with no bun; a change compiles aga
   expect(noBun.code).toBe(1);
   expect(noBun.out).toBe("");
   mkdirSync(l.privateBun);
-  writeFileSync(join(l.privateBun, "bun"), stubBun("1.4.5"));
+  writeFileSync(join(l.privateBun, "bun"), stubBun("1.5.0"));
   chmodSync(join(l.privateBun, "bun"), 0o755);
   expect(run(l, ["serve", "./visits"]).err).toMatch(COMPILED("visits"));
   expect(readFileSync(join(p, ".sproutboat/build/sproutd/module.so"), "utf8")).toContain("// edited");
@@ -211,12 +211,58 @@ test("unchanged source compiles nothing, even with no bun; a change compiles aga
   expect(readFileSync(join(p, ".sproutboat/build/sproutd/module.so"), "utf8")).not.toContain("// edited");
 });
 
-test("the kit's version is part of the hash: a new kit compiles again", () => {
+test("a kit manifest with no abi/compileIdentity falls back to hashing the whole manifest: a new one compiles again", () => {
   const l = layout();
   project(l.dir, "visits");
   run(l, ["serve", "./visits"]);
   writeFileSync(join(l.kit, "manifest.json"), `{"version":"2026.12.11"}\n`);
   expect(run(l, ["serve", "./visits"]).err).toMatch(COMPILED("visits"));
+  expect(compiles(l)).toBe(2);
+});
+
+test("design 069: a build-id-only kit release reuses the build and kit cache; an app ABI or compiler/driver change compiles again", () => {
+  const l = layout();
+  const manifest = (extra: Record<string, string>) =>
+    JSON.stringify({ version: "2026.12.10", abi: "a".repeat(64), compileIdentity: "c".repeat(64), buildId: "b".repeat(64), ...extra }) + "\n";
+  writeFileSync(join(l.kit, "manifest.json"), manifest({}));
+  project(l.dir, "visits");
+  expect(run(l, ["serve", "./visits"]).err).toMatch(COMPILED("visits"));
+  expect(compiles(l)).toBe(1);
+  const cache = () => readFileSync(l.log + ".cache", "utf8");
+  const firstCache = cache();
+  // The next release changes only its date and build id: same app ABI, same compiler/driver identity -> no compile.
+  writeFileSync(join(l.kit, "manifest.json"), manifest({ version: "2026.12.11", buildId: "d".repeat(64) }));
+  expect(run(l, ["serve", "./visits"]).err).toBe("");
+  expect(compiles(l)).toBe(1);
+  // A needed compile on the new kit reuses the same kit cache directory (Zig, BearSSL headers, admission results).
+  writeFileSync(join(l.dir, "visits/src/index.js"), "export default { fetch() { return new Response('edited') } }");
+  expect(run(l, ["serve", "./visits"]).err).toMatch(COMPILED("visits"));
+  expect(cache()).toBe(firstCache);
+  // A changed app ABI compiles again and keys a different kit cache directory.
+  writeFileSync(join(l.kit, "manifest.json"), manifest({ version: "2026.12.11", buildId: "d".repeat(64), abi: "e".repeat(64) }));
+  expect(run(l, ["serve", "./visits"]).err).toMatch(COMPILED("visits"));
+  const abiCache = cache();
+  expect(abiCache).not.toBe(firstCache);
+  // A changed compiler/driver identity compiles again too, with another kit cache directory.
+  writeFileSync(join(l.kit, "manifest.json"), manifest({ version: "2026.12.11", buildId: "d".repeat(64), abi: "e".repeat(64), compileIdentity: "f".repeat(64) }));
+  expect(run(l, ["serve", "./visits"]).err).toMatch(COMPILED("visits"));
+  expect(cache()).not.toBe(abiCache);
+  expect(compiles(l)).toBe(4);
+});
+
+test("design 069: an x86-64 kit and an arm64 kit with the same app ABI and compiler/driver identity do not share built modules or the kit cache", () => {
+  const l = layout();
+  const manifest = (extra: Record<string, string>) =>
+    JSON.stringify({ version: "2026.12.10", abi: "a".repeat(64), compileIdentity: "c".repeat(64), buildId: "b".repeat(64), ...extra }) + "\n";
+  writeFileSync(join(l.kit, "manifest.json"), manifest({ target: "x86_64-linux-gnu.2.31" }));
+  project(l.dir, "visits");
+  expect(run(l, ["serve", "./visits"]).err).toMatch(COMPILED("visits"));
+  const cache = () => readFileSync(l.log + ".cache", "utf8");
+  const x86Cache = cache();
+  expect(compiles(l)).toBe(1);
+  writeFileSync(join(l.kit, "manifest.json"), manifest({ target: "aarch64-linux-gnu.2.31" }));
+  expect(run(l, ["serve", "./visits"]).err).toMatch(COMPILED("visits"));
+  expect(cache()).not.toBe(x86Cache);
   expect(compiles(l)).toBe(2);
 });
 
@@ -257,7 +303,7 @@ test("compiles with sproutd's own Bun by default, even with an old bun on PATH",
 });
 
 test("a serve-only install (no own Bun): one clear line on how to get a compiler, and nothing is served", () => {
-  const l = layout(false, "1.4.5");
+  const l = layout(false, "1.5.0");
   project(l.dir, "visits");
   const r = run(l, ["serve", "./visits"]);
   expect(r.code).toBe(1);
@@ -269,14 +315,14 @@ test("a serve-only install (no own Bun): one clear line on how to get a compiler
   expect(compiles(l)).toBe(0);
 });
 
-test("--use-system-bun (or SPROUTD_USE_SYSTEM_BUN=1): the bun on PATH, refused below 1.4.5, newer ones pass", () => {
-  for (const [v, ok] of [["1.3.14", false], ["1.4.4", false], ["1.4.5", true], ["1.4.10", true], ["1.5.0-canary.1", true], ["2.0.0", true]] as const) {
+test("--use-system-bun (or SPROUTD_USE_SYSTEM_BUN=1): the bun on PATH, refused below 1.5.0, newer ones pass", () => {
+  for (const [v, ok] of [["1.3.14", false], ["1.4.4", false], ["1.4.5", false], ["1.4.10", false], ["1.5.0", true], ["1.5.0-canary.1", true], ["2.0.0", true]] as const) {
     const l = layout(false, v);
     project(l.dir, "visits");
     const r = run(l, ["serve", "--use-system-bun", "./visits"]);
     expect([v, r.code]).toEqual([v, ok ? 0 : 1]);
     if (ok) expect(r.out).toBe("DAEMON sproutd serve ./visits\n"); // the flag is the front command's
-    else expect(r.err).toContain(`needs Bun 1.4.5 or later, and ${join(l.dir, "tools/bun")} is ${v}`);
+    else expect(r.err).toContain(`needs Bun 1.5.0 or later, and ${join(l.dir, "tools/bun")} is ${v}`);
   }
   const env = layout(false, "1.4.4");
   project(env.dir, "visits");
@@ -673,20 +719,20 @@ test("SPROUTD_TARGET, SPROUTD_LINK_SPLIT_KB and SPROUTD_ZIG change the module, s
     writeFileSync(z, `#!/bin/sh\n[ "$1" = version ] && { echo ${version}; exit 0; }\nexit 1\n`);
     chmodSync(z, 0o755);
   };
-  mkzig("0.16.0");
+  mkzig("0.17.1");
   expect(run(l, ["serve", "./visits"], { SPROUTD_ZIG: z }).err).toMatch(COMPILED("visits"));
   expect(run(l, ["serve", "./visits"], { SPROUTD_ZIG: z }).err).toBe("");
-  mkzig("0.16.1");
+  mkzig("0.17.2");
   expect(run(l, ["serve", "./visits"], { SPROUTD_ZIG: z }).err).toMatch(COMPILED("visits"));
   expect(compiles(l)).toBe(5);
 });
 
 test("a Bun that is not sproutd's own is part of the hash by its version", () => {
-  const l = layout(true, "1.4.5");
+  const l = layout(true, "1.5.0");
   project(l.dir, "visits");
   expect(run(l, ["serve", "--use-system-bun", "./visits"]).err).toMatch(COMPILED("visits"));
   expect(run(l, ["serve", "--use-system-bun", "./visits"]).err).toBe("");
-  writeFileSync(join(l.dir, "tools/bun"), stubBun("1.4.6"));
+  writeFileSync(join(l.dir, "tools/bun"), stubBun("1.5.1"));
   expect(run(l, ["serve", "--use-system-bun", "./visits"]).err).toMatch(COMPILED("visits"));
   // sproutd's own Bun is pinned by the release: no version lookup, so no bun is needed to find a build up to date.
   expect(compiles(l)).toBe(2);

@@ -3,7 +3,7 @@
 > [!WARNING]
 > **sproutd is alpha.** Use it for small apps you trust on one Linux x86-64 or arm64 server with glibc. Do not use it yet for untrusted code, large server-rendered frameworks, CPU-heavy workloads (about 2.7 times workerd's time), or apps that need the unsupported features below.
 >
-> Partial or limited (full table: [COMPATIBILITY.md](COMPATIBILITY.md)): compatibility breadth (35 of 41 Cloudflare Workers examples and 8 of 26 real templates and Hono apps match workerd), `nodejs_compat` (a subset of Node modules), static assets (by default; `_headers`, `_redirects`, `.assetsignore` and `base_path` still need `--experimental`), the Cache API, `HTMLRewriter`, Analytics Engine, streams, and computed `import()`/`require()`. Not supported: WebAssembly, `eval`/`new Function`, CommonJS entries, `XMLHttpRequest`, image resizing, Workflows, Tail Workers, Secrets Store, Containers, Browser Rendering, Hyperdrive, Workers VPC (`vpc_services`, `vpc_networks`), Vectorize, Workers AI and Email. Static data is limited to 526,128 bytes per app.
+> Partial or limited (full table: [COMPATIBILITY.md](COMPATIBILITY.md)): compatibility breadth (35 of 41 Cloudflare Workers examples and 8 of 26 real templates and Hono apps match workerd), `nodejs_compat` (a subset of Node modules), static assets (by default; `_headers`, `_redirects`, `.assetsignore` and `base_path` still need `--experimental`), the Cache API, `HTMLRewriter`, Analytics Engine, streams, and computed `import()`/`require()`. Not supported: WebAssembly, `eval`/`new Function`, CommonJS entries, `XMLHttpRequest`, image resizing, Workflows, Tail Workers, Secrets Store, Containers, Browser Rendering, Hyperdrive, Workers VPC (`vpc_services`, `vpc_networks`), Vectorize, Workers AI and Email. Static data is limited per app by what the shared runtime of the generation leaves (526,128 bytes on the generation of v2026.12.18).
 >
 > Report bugs at [Issues](https://github.com/sproutboat/sproutd/issues). Report security problems privately as [SECURITY.md](SECURITY.md) describes (`security@sproutboat.com`).
 
@@ -39,7 +39,7 @@ curl -fsSL https://sproutboat.com/sproutd/install.sh | sh
 The script ([scripts/install.sh](scripts/install.sh)) finds the newest final release when it runs
 (a release candidate is never it; `--version 2026.12.14` or `SPROUTD_VERSION=2026.12.14` installs a
 specific one), downloads the daemon and the compile kit from that GitHub release and checks both against the release's SHA-256 files. The installer
-brings its own Bun for compiling: it downloads Bun 1.4.5 from Bun's GitHub release and checks it
+brings its own Bun for compiling: it downloads Bun 1.5.0 from Bun's GitHub release and checks it
 against a pinned SHA-256. It installs everything under `~/.local` (`--prefix DIR` for another
 place), with no sudo. `sproutd` goes to `~/.local/bin`; the daemon, the compile kit and Bun go
 to `~/.local/share/sproutd/current`, and Bun is not put on your `PATH`. With `--no-bun` the
@@ -53,7 +53,7 @@ curl http://hello.localhost:8787/
 
 `sproutd` compiles the project first, with its own Bun (the first compile also downloads Zig).
 A later start with unchanged source compiles nothing. `--use-system-bun` compiles with the
-`bun` on your `PATH` instead (1.4.5 or later).
+`bun` on your `PATH` instead (1.5.0 or later).
 
 To run sproutd as a service on a server, install it, then:
 
@@ -85,7 +85,7 @@ sproutd-VERSION-linux-x64/bin/sproutd serve --use-system-bun ./hello
 
 `bin/sproutd` finds the daemon beside it and the kit in `sproutd-kit-VERSION` next to the
 daemon's directory. A hand install has no Bun of its own, so it compiles with
-`--use-system-bun` (Bun 1.4.5 or later on `PATH`).
+`--use-system-bun` (Bun 1.5.0 or later on `PATH`).
 
 [RELEASING.md](RELEASING.md) shows how to verify a release's provenance.
 
@@ -256,11 +256,15 @@ The full table is in [COMPATIBILITY.md](COMPATIBILITY.md).
   the arm64 build alongside it. There is no macOS or Windows daemon: compile there, serve on Linux.
 - **About 1 MiB of static data per app.** Data compiled into a module (strings, large
   tables, inlined assets) has a 1 MiB region, and the shared runtime uses part of it, so an
-  app has 526,128 bytes. An app over it is refused at compile with
+  app has what the generation leaves: 526,128 bytes on the generation of v2026.12.18, a figure
+  that belongs to that generation (each generation records where its shared data ends, and the
+  compile kit reads it from there). An app over it is refused at compile with
   `static data exceeds module ABI region` ([#23](https://github.com/sproutboat/sproutd/issues/23)).
+  When the app bakes assets (`assets.binding` or `run_worker_first`), the compile kit names the
+  assets and the room of its generation in the refusal (field `assets.directory`).
   Files that the daemon serves from `assets.directory` (an app whose worker does not read them through
   `assets.binding` or `run_worker_first`) are not compiled in and do not count: see the table in
-  [docs/operations.md](docs/operations.md), "What counts toward the 526,128 bytes of static data".
+  [docs/operations.md](docs/operations.md), "What counts toward the static data of a module".
 
 ### Known issues
 

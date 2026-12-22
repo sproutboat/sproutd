@@ -25,7 +25,11 @@
 //   compile      kit/compile.ts, the entry (run it with bun);
 //   LICENSE      sproutd's Apache-2.0 text;  NOTICE  the third-party notices of what is inside;
 //   THIRD-PARTY.md  the long form of NOTICE (copyright lines, licence texts, pins);
-//   manifest.json  { version, abi, target, generationDigests, runtime, hostTargets, files }.
+//   manifest.json  { version, abi, interfaceSha256, buildId?, layoutContract?, target, compileIdentity, generationDigests, runtime, hostTargets, files }.
+//   `abi` is the 64-hex app ABI; `interfaceSha256` is the sha256 of the generation's app-0/interface.json
+//   (required); `buildId` and `layoutContract` are provenance passed through from the
+//   generation manifest when present (never compared against modules); `compileIdentity` is the
+//   compiler/driver identity the local build cache keys on beside `abi` (docs/kit.md).
 //
 // The generation's app-0 files and native-host/manifest.json are copied with the build machine
 // taken out (absolute paths become placeholders, createdUTC becomes a fixed value), so the pack is
@@ -57,7 +61,7 @@ import { recordedProvider } from "./provider";
 /** The hosts one tarball serves: the compile is a link for the kit's own target (manifest.json "target") on every one of them. */
 export const HOST_TARGETS = ["linux-x64", "linux-arm64", "macos-arm64", "macos-x64"];
 
-/** The lane the entry runs in: Bun, at the version the compiler and Bun.build need (release.yml pins 1.4.5). */
+/** The lane the entry runs in: Bun, at the version the compiler and Bun.build need (release.yml pins 1.5.0). */
 export const RUNTIME = "bun>=1.3";
 
 /** The compile driver, copied into the kit as it is in this repo (no fork of the logic, see docs/kit.md). */
@@ -67,12 +71,14 @@ export const DRIVER_FILES = [
   "build/link-app.ts",
   "build/split-unit.ts",
   "build/deps.ts",
+  "vendor/toolchain/a21/compile/app-abi.ts",
   "vendor/toolchain/a21/compile/c-text.ts",
   "vendor/toolchain/a21/compile/common-identity.ts",
   "vendor/toolchain/a21/compile/index.ts",
   "vendor/toolchain/a21/compile/pack.ts",
   "vendor/toolchain/a21/compile/python-json.ts",
   "vendor/toolchain/a21/compile/scan.ts",
+  "vendor/toolchain/a21/compile/sprout-app-abi.ts",
 ];
 
 // The source pipeline the kit compiles with is the runtime's own, not a copy: `@sproutboat/runtime`'s
@@ -345,6 +351,8 @@ export function kitName(version: string, arch: "x86_64" | "aarch64" = TARGET_ARC
 /** What the compile reads from a generation: the template app, the frozen ABI, the module it links against and the compiler. */
 export const GENERATION_REQUIRED = [
   "manifest.json",
+  "app-0/interface.json",
+  "app-0/app-abi.json",
   "app-0/metadata.json",
   "app-0/metadata.json.bin",
   "app-0/worker.js",
@@ -413,26 +421,87 @@ export function generationFiles(generation: string): string[] {
   return files;
 }
 
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+/** The generation's app ABI, build id and layout contract, as its manifest records them (old manifests have no buildId/layoutContract). */
+export type GenerationProvenance = { abi: string; buildId?: string; layoutContract?: number };
+
+/** Read and validate generation/manifest.json: `abi` is required (64 hex, the app ABI); `buildId` and `layoutContract` are optional provenance. */
+export function generationProvenance(generation: string): GenerationProvenance {
+  const manifest = JSON.parse(readFileSync(join(generation, "manifest.json"), "utf8")) as Record<string, unknown>;
+  if (!isRecord(manifest)) throw new Error(`${generation}/manifest.json is not a JSON object`);
+  if (typeof manifest.abi !== "string" || !SHA256_HEX.test(manifest.abi)) throw new Error(`${generation}/manifest.json has no abi`);
+  const out: GenerationProvenance = { abi: manifest.abi };
+  if (manifest.buildId !== undefined) {
+    if (typeof manifest.buildId !== "string" || !SHA256_HEX.test(manifest.buildId))
+      throw new Error(`${generation}/manifest.json: buildId is not a 64-hex SHA-256`);
+    out.buildId = manifest.buildId;
+  }
+  if (manifest.layoutContract !== undefined) {
+    const layout = manifest.layoutContract;
+    if (typeof layout !== "number" || !Number.isInteger(layout) || layout < 1)
+      throw new Error(`${generation}/manifest.json: layoutContract is not a positive integer (the SPROUT_APP_LAYOUT_CONTRACT number)`);
+    out.layoutContract = layout;
+  }
+  return out;
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && Object(value) === value && !Array.isArray(value);
+
+/** Files whose hashes shape what the compiler emits, beyond the app ABI: the driver, kit entry, runtime pipeline and compiler tree. */
+export const COMPILE_IDENTITY_PREFIXES = ["build/", "vendor/", "runtime/", "generation/compiler/"];
+export function isCompileIdentityFile(rel: string): boolean {
+  return rel === "compile" || COMPILE_IDENTITY_PREFIXES.some((prefix) => rel.startsWith(prefix));
+}
+
 /**
- * The generation's four digests, checked against the release's inputs/expected.json (the build's own acceptance). An open
+ * The compiler/driver identity of a packed kit: sha256 over the sorted [path, sha256] pairs of the files that shape what a
+ * compile emits besides the app ABI. A build-id-only change (prelude, shared C, common data) leaves it and the app ABI
+ * unchanged, so the local build cache can reuse a kit's compiled app across that change (docs/kit.md).
+ */
+export function compileIdentity(files: Record<string, string>): string {
+  const picked = Object.keys(files).filter(isCompileIdentityFile).sort();
+  return sha256(JSON.stringify(picked.map((rel) => [rel, files[rel]])));
+}
+
+/**
+ * The generation's four digests, checked against the release's inputs/expected.json (the build's own acceptance), plus the
+ * optional buildId/layoutContract provenance fields when the generation manifest carries them. An open
  * generation (the provider its manifest records) checks native-host against `native-host-open`, as build/build.ts does: the open
  * host differs from the hardened one by design, and the other three digests are the same.
  */
 export function generationDigests(generation: string, expectedFile = expectedFileFor(TARGET_ARCH), allowNew = false) {
-  const manifest = JSON.parse(readFileSync(join(generation, "manifest.json"), "utf8")) as { abi?: string };
-  if (typeof manifest.abi !== "string" || !/^[0-9a-f]{64}$/.test(manifest.abi)) throw new Error(`${generation}/manifest.json has no abi`);
-  const got: Record<string, string> = {
-    abi: manifest.abi,
+  const provenance = generationProvenance(generation);
+  const manifest = JSON.parse(readFileSync(join(generation, "manifest.json"), "utf8")) as { interfaceSha256?: unknown };
+  if (typeof manifest.interfaceSha256 !== "string" || !SHA256_HEX.test(manifest.interfaceSha256)) {
+    throw new Error(`${generation}/manifest.json has no interfaceSha256 (069 interface dump)`);
+  }
+  const declaredInterfaceSha256 = manifest.interfaceSha256;
+  const interfaceFile = join(generation, "app-0/interface.json");
+  if (!existsSync(interfaceFile)) throw new Error(`${generation} has no app-0/interface.json (069 interface dump)`);
+  const interfaceSha256 = sha256(readFileSync(interfaceFile));
+  if (interfaceSha256 !== declaredInterfaceSha256) {
+    throw new Error(`${generation}/app-0/interface.json sha256 ${interfaceSha256.slice(0, 12)} differs from manifest.json interfaceSha256 ${declaredInterfaceSha256.slice(0, 12)}`);
+  }
+  // Design 069: the app ABI is the sha256 of app-0/app-abi.json (its spec and export table, which pack.ts checks imports against).
+  const appAbiFile = join(generation, "app-0/app-abi.json");
+  if (!existsSync(appAbiFile)) throw new Error(`${generation} has no app-0/app-abi.json (069 app ABI spec)`);
+  const appAbiSha256 = sha256(readFileSync(appAbiFile));
+  if (appAbiSha256 !== provenance.abi) throw new Error(`${generation}/app-0/app-abi.json sha256 ${appAbiSha256.slice(0, 12)} is not the manifest abi ${provenance.abi.slice(0, 12)}`);
+  const got: Record<string, string | number> = { abi: provenance.abi, interfaceSha256 };
+  if (provenance.buildId !== undefined) got.buildId = provenance.buildId;
+  if (provenance.layoutContract !== undefined) got.layoutContract = provenance.layoutContract;
+  Object.assign(got, {
     "module-a.so": sha256(readFileSync(join(generation, "native-host/module-a.so"))),
     "libsprout-native.so": sha256(readFileSync(join(generation, "native-host/libsprout-native.so"))),
     "native-host": sha256(readFileSync(join(generation, "native-host/native-host"))),
-  };
-  const pins = JSON.parse(readFileSync(expectedFile, "utf8")) as { generation: Record<string, string>; "native-host-open"?: string };
+  });
+  const pins = JSON.parse(readFileSync(expectedFile, "utf8")) as { generation: Record<string, string | number>; "native-host-open"?: string };
   const expected = { ...pins.generation };
   if (recordedProvider(generation) === "open") expected["native-host"] = pins["native-host-open"] ?? "unpinned-open-build";
   const differs = Object.entries(expected).filter(([key, want]) => got[key] !== want);
   if (differs.length > 0 && !allowNew) {
-    const lines = differs.map(([key, want]) => `${key}: built ${(got[key] ?? "?").slice(0, 12)}, expected ${want.slice(0, 12)}`);
+    const lines = differs.map(([key, want]) => `${key}: built ${String(got[key] ?? "?").slice(0, 12)}, expected ${String(want).slice(0, 12)}`);
     throw new Error(`the generation differs from ${relative(ROOT, expectedFile)} (update the pins and that file together, the archived Porffor upgrade notes):\n  ${lines.join("\n  ")}`);
   }
   return { got, expected, matchesExpected: differs.length === 0 };
@@ -544,14 +613,19 @@ export async function pack(options: PackOptions) {
     }
 
     // Every file, by SHA-256: the compile refuses a kit that does not match.
+    const packedFiles = Object.fromEntries(copied.map((rel) => [rel, sha256(readFileSync(join(kit, rel)))]));
     const manifest = {
       version,
       abi: got.abi,
+      interfaceSha256: got.interfaceSha256,
+      ...(got.buildId !== undefined ? { buildId: got.buildId } : {}),
+      ...(got.layoutContract !== undefined ? { layoutContract: got.layoutContract } : {}),
       target: TARGET,
+      compileIdentity: compileIdentity(packedFiles),
       generationDigests: got,
       runtime: RUNTIME,
       hostTargets: HOST_TARGETS,
-      files: Object.fromEntries(copied.map((rel) => [rel, sha256(readFileSync(join(kit, rel)))])),
+      files: packedFiles,
     };
     writeFileSync(join(kit, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
 
@@ -572,6 +646,7 @@ export async function pack(options: PackOptions) {
       sha256: digest,
       version,
       abi: got.abi,
+      interfaceSha256: got.interfaceSha256,
       matchesExpected,
       files: copied.length + 1,
     };

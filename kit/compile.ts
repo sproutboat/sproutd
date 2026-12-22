@@ -51,11 +51,20 @@ export type Refusal = { reason: string; field: string };
 /** The kit manifest, written by build/kit.ts. Paths are relative to the kit root, `/`-separated. */
 export type KitManifest = {
   version: string;
+  /** The 64-hex app ABI modules compile against (design 069). The 8-hex generation tag is its first 8 digits. */
   abi: string;
+  /** SHA-256 of the generation's app-0/interface.json (069 interface dump); hashed into abi as well. Required: checkKit refuses a kit without it. */
+  interfaceSha256?: string;
+  /** Optional build provenance from the generation manifest: never compared against modules. */
+  buildId?: string;
+  /** Optional SproutAppV1 layout contract version from the generation manifest: validated as a positive integer, printed, never compared. */
+  layoutContract?: number;
+  /** The compiler/driver identity of the kit's files (build/kit.ts compileIdentity): the local build cache keys on it with `abi`. */
+  compileIdentity?: string;
   /** The Zig target the kit's modules are linked for (build/deps.ts TARGETS). Kits from before the arm64 build have none: x86-64. */
   target?: string;
-  /** The generation's four digests, from the release's inputs/expected.json (inputs/expected-aarch64.json in the arm64 kit). */
-  generationDigests: Record<string, string>;
+  /** The generation's digests, from the release's inputs/expected.json (inputs/expected-aarch64.json in the arm64 kit). */
+  generationDigests: Record<string, string | number>;
   /** The lane the entry runs in: bun, >= the version it needs. */
   runtime: string;
   /** Deploy machines this one tarball serves (Zig is fetched per host at first use). */
@@ -123,6 +132,15 @@ export function checkKit(kitRoot: string): KitManifest {
   if (!isString(manifest.version) || !/^\d{4}\.\d{2}\.\d{2}(\.[1-9]\d*)?(-rc\.[1-9]\d*)?$/.test(manifest.version))
     refuse("kit", `${path}: version is not a date version (YYYY.MM.DD[.N][-rc.K])`);
   if (!isString(manifest.abi) || !/^[0-9a-f]{64}$/.test(manifest.abi)) refuse("kit", `${path}: abi is not a SHA-256`);
+  if (!isString(manifest.interfaceSha256) || !/^[0-9a-f]{64}$/.test(manifest.interfaceSha256))
+    refuse("kit", `${path}: interfaceSha256 is not a SHA-256`);
+  const declaredInterfaceSha256 = manifest.interfaceSha256;
+  if (manifest.buildId !== undefined && (!isString(manifest.buildId) || !/^[0-9a-f]{64}$/.test(manifest.buildId)))
+    refuse("kit", `${path}: buildId is not a SHA-256`);
+  if (manifest.layoutContract !== undefined && (!Number.isInteger(manifest.layoutContract) || manifest.layoutContract < 1))
+    refuse("kit", `${path}: layoutContract is not a positive integer (the SPROUT_APP_LAYOUT_CONTRACT number of sprout-app-abi.h)`);
+  if (manifest.compileIdentity !== undefined && (!isString(manifest.compileIdentity) || !/^[0-9a-f]{64}$/.test(manifest.compileIdentity)))
+    refuse("kit", `${path}: compileIdentity is not a SHA-256`);
   if (!Array.isArray(manifest.hostTargets) || manifest.hostTargets.length === 0)
     refuse("kit", `${path}: hostTargets is empty`);
   if (manifest.target !== undefined && !KIT_TARGETS.includes(manifest.target as string))
@@ -152,9 +170,22 @@ export function checkKit(kitRoot: string): KitManifest {
     "runtime/PROVENANCE.md",
     "build/a21/compile-app.ts",
     "generation/manifest.json",
+    "generation/app-0/interface.json",
+    "generation/app-0/app-abi.json",
     "generation/app-0/shared-prelude.js",
   ].filter((rel) => !existsSync(join(kitRoot, rel)));
   for (const rel of missing) bad.push(`${rel}: missing from the kit`);
+  const interfaceFile = join(kitRoot, "generation/app-0/interface.json");
+  if (existsSync(interfaceFile)) {
+    const got = sha256(readFileSync(interfaceFile));
+    if (got !== declaredInterfaceSha256) bad.push(`generation/app-0/interface.json: sha256 ${got.slice(0, 12)}, manifest ${declaredInterfaceSha256.slice(0, 12)}`);
+  }
+  // Design 069: the kit's app ABI is the sha256 of the generation's app-0/app-abi.json (the spec pack.ts checks imports against).
+  const appAbiFile = join(kitRoot, "generation/app-0/app-abi.json");
+  if (existsSync(appAbiFile)) {
+    const got = sha256(readFileSync(appAbiFile));
+    if (got !== manifest.abi) bad.push(`generation/app-0/app-abi.json: sha256 ${got.slice(0, 12)}, manifest abi ${manifest.abi.slice(0, 12)}`);
+  }
   if (bad.length > 0) {
     const head = bad.slice(0, 6).join("; ");
     const more = bad.length > 6 ? ` (and ${bad.length - 6} more)` : "";
@@ -162,6 +193,26 @@ export function checkKit(kitRoot: string): KitManifest {
       "kit",
       `the kit does not match its manifest.json, so it may have been edited or truncated: ${head}${more}. Download sproutd-kit-${manifest.version}${manifest.target?.startsWith("aarch64") ? "-linux-arm64" : ""}.tar.gz again`,
     );
+  }
+  // The generation manifest inside the kit is the source of the app ABI: it must agree with the kit's own `abi`, and any
+  // interfaceSha256/buildId/layoutContract the kit repeats must agree with it too (an old kit manifest without them is still accepted).
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(join(kitRoot, "generation/manifest.json"), "utf8"));
+    if (!isObject(parsed)) refuse("kit", "generation/manifest.json is not a JSON object");
+    const genAbi = parsed.abi;
+    if (!isString(genAbi) || !/^[0-9a-f]{64}$/.test(genAbi)) refuse("kit", "generation/manifest.json has no 64-hex abi");
+    if (genAbi !== manifest.abi)
+      refuse("kit", `generation/manifest.json is for app abi ${genAbi.slice(0, 8)}, but the kit manifest says ${manifest.abi.slice(0, 8)}`);
+    for (const key of ["interfaceSha256", "buildId", "layoutContract"] as const) {
+      if (manifest[key] !== undefined && parsed[key] !== undefined && manifest[key] !== parsed[key])
+        refuse("kit", `generation/manifest.json ${key} does not match the kit manifest`);
+    }
+    // The asset budget is derived from it: absent is allowed (no pre-check), present must be a plausible offset into the region.
+    if (parsed.commonDataEnd !== undefined && (!Number.isInteger(parsed.commonDataEnd) || (parsed.commonDataEnd as number) < 0 || (parsed.commonDataEnd as number) >= MODULE_STATIC_LIMIT))
+      refuse("kit", `generation/manifest.json commonDataEnd is not an integer below ${MODULE_STATIC_LIMIT} (where the shared runtime's static data ends)`);
+  } catch (error) {
+    if (error instanceof CompileRefusal) throw error;
+    refuse("kit", `generation/manifest.json is not JSON: ${String(error).slice(0, 200)}`);
   }
   return manifest!;
 }
@@ -493,10 +544,21 @@ const hasBindings = (b: Bindings): boolean =>
 // the build keeps a margin below it (as sproutboat's standalone build does).
 export const MODULE_STATIC_LIMIT = 1_048_576;
 export const MODULE_STATIC_MARGIN = 65_536;
-/** Measured static data of a module with no strings of its own, rounded up. */
-export const MODULE_STATIC_BASE = 131_072;
+// What the shared runtime already uses of that region is not a constant: it is a property of the generation,
+// `commonDataEnd` in the kit's own generation/manifest.json (written by the generation build, where the common
+// data ends and the app's data starts). The asset budget is derived from it, so a kit never carries a figure
+// measured on another generation. A manifest without `commonDataEnd` gets no pre-check: the compiler decides,
+// and `staticDataRefusal` words its answer.
 /** What one baked file costs besides its bytes: its key and manifest entry. */
 const STATIC_PER_FILE = 88;
+
+/** Where the generation's shared data ends, from the kit's generation/manifest.json; undefined when the manifest does not say. */
+export function generationCommonDataEnd(kitRoot: string): number | undefined {
+  const parsed: unknown = JSON.parse(readFileSync(join(kitRoot, "generation/manifest.json"), "utf8"));
+  return isObject(parsed) && typeof parsed.commonDataEnd === "number" ? parsed.commonDataEnd : undefined;
+}
+
+const grouped = (n: number): string => n.toLocaleString("en-US");
 
 const CONTENT_TYPES: Record<string, string> = {
   html: "text/html; charset=utf-8",
@@ -558,7 +620,12 @@ export function walkAssets(dir: string): Record<string, { hash: string; size: nu
  * files that do not fit in the module's static data are a refusal, not a
  * warning. `dir` is the directory the files came from, for the inputs file; it is not part of the module.
  */
-export function planAssets(project: WranglerProject, wranglerDir: string, ownBytes: number): (BakedAssets & { dir: string }) | undefined {
+export function planAssets(
+  project: WranglerProject,
+  wranglerDir: string,
+  ownBytes: number,
+  commonDataEnd?: number,
+): (BakedAssets & { dir: string; stats: AssetStats }) | undefined {
   const field = project.config.assets;
   if (!isObject(field) || !isString(field.directory)) return undefined;
   const first = field.run_worker_first;
@@ -569,13 +636,24 @@ export function planAssets(project: WranglerProject, wranglerDir: string, ownByt
     refuse("assets.directory", `${dir} is not a directory: the worker reads env.${isString(field.binding) ? field.binding : "ASSETS"}, so the files must exist beside the wrangler file when the kit compiles`);
   const files = walkAssets(dir);
   let bakedBytes = 0;
-  for (const [key, entry] of Object.entries(files)) bakedBytes += entry.size + Buffer.byteLength(key, "utf8") + STATIC_PER_FILE;
-  const budget = MODULE_STATIC_LIMIT - MODULE_STATIC_MARGIN - MODULE_STATIC_BASE - ownBytes;
-  if (bakedBytes > budget)
-    refuse(
-      "assets.directory",
-      `the assets (${Object.keys(files).length} files, ${bakedBytes} bytes as static data) do not fit in the module: ${bakedBytes - budget} bytes over its budget of ${budget}. sproutd has no asset store behind the worker; serve fewer files, or do not bind them (the frontend still serves the directory)`,
-    );
+  const sizes: { path: string; size: number }[] = [];
+  for (const [key, entry] of Object.entries(files)) {
+    bakedBytes += entry.size + Buffer.byteLength(key, "utf8") + STATIC_PER_FILE;
+    sizes.push({ path: key, size: entry.size });
+  }
+  sizes.sort((a, b) => b.size - a.size || (a.path < b.path ? -1 : 1));
+  const stats: AssetStats = { count: sizes.length, bakedBytes, largest: sizes.slice(0, 3) };
+  // The budget is what the generation leaves: the region, less the shared runtime's data (read from the kit's
+  // manifest), less the margin, less the app's own code and strings. With no `commonDataEnd` there is no
+  // pre-check; the compiler refuses an app that does not fit and `staticDataRefusal` words it.
+  if (commonDataEnd !== undefined) {
+    const budget = MODULE_STATIC_LIMIT - MODULE_STATIC_MARGIN - commonDataEnd - ownBytes;
+    if (bakedBytes > budget)
+      refuse(
+        "assets.directory",
+        `the assets (${grouped(stats.count)} files, ${grouped(bakedBytes)} bytes as static data) do not fit in the module: ${grouped(bakedBytes - budget)} bytes over its budget of ${grouped(Math.max(budget, 0))}. ${regionSentence(commonDataEnd)}, and the budget keeps ${grouped(MODULE_STATIC_MARGIN)} bytes back and takes off the app's own code and strings (${grouped(ownBytes)} bytes here). ${largestSentence(stats)}${SERVE_FEWER}`,
+      );
+  }
   const content: Record<string, string> = {};
   for (const key of Object.keys(files)) content[key] = readFileSync(join(dir, key.slice(1))).toString("latin1");
   return {
@@ -586,7 +664,34 @@ export function planAssets(project: WranglerProject, wranglerDir: string, ownByt
     },
     files: content,
     dir,
+    stats,
   };
+}
+
+/** What planAssets counted: the files, their bytes as static data, and the largest few. */
+export type AssetStats = { count: number; bakedBytes: number; largest: { path: string; size: number }[] };
+
+const SERVE_FEWER = "Serve fewer files, or do not bind them (the frontend still serves the directory)";
+const regionSentence = (commonDataEnd: number): string =>
+  `This generation leaves ${grouped(MODULE_STATIC_LIMIT - commonDataEnd)} bytes of the ${grouped(MODULE_STATIC_LIMIT)}-byte static region after the shared runtime's ${grouped(commonDataEnd)}`;
+const largestSentence = (stats: AssetStats): string =>
+  `Largest files: ${stats.largest.map((f) => `${f.path} ${grouped(f.size)}`).join(", ")}. `;
+
+/**
+ * The compiler's "static data exceeds module ABI region", in the words of the app, for an app that baked assets: the
+ * refusal names them (field `assets.directory`) and the generation's real room. Undefined when the compiler said
+ * something else or the app has no baked assets (its message stays the compiler's own). `commonDataEnd` is
+ * undefined for a kit whose manifest does not carry it: the room is then not stated.
+ */
+export function staticDataRefusal(compiler: string, stats: AssetStats | undefined, commonDataEnd: number | undefined, abi: string): CompileRefusal | undefined {
+  if (stats === undefined || !compiler.includes("static data exceeds module ABI region")) return undefined;
+  const region = commonDataEnd === undefined ? `The static region is ${grouped(MODULE_STATIC_LIMIT)} bytes and the shared runtime uses part of it` : regionSentence(commonDataEnd);
+  return new CompileRefusal([
+    {
+      field: "assets.directory",
+      reason: `the assets (${grouped(stats.count)} files, ${grouped(stats.bakedBytes)} bytes as static data) do not fit in the module for generation ${abi.slice(0, 8)}: the compiler refused the module's static data. ${region}, and the app's own code and strings use part of what is left. ${largestSentence(stats)}${SERVE_FEWER}`,
+    },
+  ]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1065,10 +1170,12 @@ export async function compile(argv: string[], kitRoot: string = import.meta.dir)
   const bundler = await loadBundler(kitRoot);
   const projectDir = dirname(resolve(args.wrangler));
   const { code: bundle, inputs } = await bundleApp(project, bundler, projectDir);
+  const commonDataEnd = generationCommonDataEnd(kitRoot);
   const baked = planAssets(
     project,
     dirname(resolve(args.wrangler)),
     Buffer.byteLength(bundle, "utf8") + Buffer.byteLength(JSON.stringify(project.baked), "utf8"),
+    commonDataEnd,
   );
   // The wrapper gets the manifest and the files; where they came from is for the inputs file.
   const assets = baked === undefined ? undefined : { manifest: baked.manifest, files: baked.files };
@@ -1099,14 +1206,32 @@ export async function compile(argv: string[], kitRoot: string = import.meta.dir)
     if (child.exitCode !== 0 || status !== "admitted") {
       if (status === "abi_rejected") {
         const changed = Array.isArray(verdict?.changed) ? verdict.changed.join(", ") : "the shared runtime";
-        const units = Array.isArray(verdict?.changedUnits) && verdict.changedUnits.length ? ` (units: ${verdict.changedUnits.join(", ")})` : "";
+        // compile-app prints the changed units as `units`.
+        const changedUnits = Array.isArray(verdict?.units) ? verdict.units : Array.isArray(verdict?.changedUnits) ? verdict.changedUnits : [];
+        const units = changedUnits.length ? ` (units: ${changedUnits.join(", ")})` : "";
+        if (isString(verdict?.bun))
+          refuse("abi", `the app compiles the shared runtime differently from this generation in: ${changed}${units}, and ${verdict.bun}: run the compile with the Bun the generation was built with`);
         refuse(
           "abi",
           `the app compiles the shared runtime differently from this generation in: ${changed}${units}. The module would change the runtime every app shares, so it is refused; fix the app's use of the shared code`,
         );
       }
+      if (status === "import_rejected") {
+        const imports = Array.isArray(verdict?.imports) ? verdict.imports : [];
+        const listed = imports
+          .slice(0, 8)
+          .map((r: unknown) => (isObject(r) && isString(r.symbol) ? `${r.symbol}${isString(r.reason) ? ` (${r.reason})` : ""}` : String(r)))
+          .join("; ");
+        refuse(
+          "abi",
+          `the app binds to ${imports.length || "some"} symbol(s) outside generation ${manifest.abi.slice(0, 8)}'s app ABI${listed ? `: ${listed}` : ""}. A module that did could break on a later generation of the same app ABI, so it is refused`,
+        );
+      }
       if (status === "compile_failed") {
         const compiler = Array.isArray(verdict?.compiler) ? verdict.compiler.join("\n") : "";
+        // The compiler's own words name neither the assets nor the room; with baked assets the refusal does.
+        const staticData = staticDataRefusal(compiler, baked?.stats, commonDataEnd, manifest.abi);
+        if (staticData !== undefined) throw staticData;
         refuse(
           "compile",
           `the app did not compile for generation ${manifest.abi.slice(0, 8)}${compiler ? `:\n${compiler}` : ""}${verdict?.log ? `\nlog: ${String(verdict.log)}` : ""}`,

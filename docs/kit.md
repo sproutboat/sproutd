@@ -34,7 +34,7 @@ bun ./compile --wrangler ./my-app/wrangler.jsonc --out ./my-app/dist
 sproutd serve ./my-app/dist
 ```
 
-`bun` (1.3 or later; the release builds with 1.4.5) must be on `PATH`: the
+`bun` (1.3 or later; the release builds with 1.5.0) must be on `PATH`: the
 kit runs its compile driver and the Porffor compiler on it. Nothing else is
 needed; Zig is fetched on first use (below).
 
@@ -82,10 +82,15 @@ a person. The kit refuses:
   `compatibility_date` (a missing or older one is raised to the floor, not
   refused);
 - static assets the worker reads (`assets.binding`, or `run_worker_first`) that
-  do not fit in the module's ~1 MiB of static data (sproutd has no asset store
-  behind the worker). Files in `assets.directory` that the worker does not read are
+  do not fit in the module's static data (sproutd has no asset store
+  behind the worker). The budget is derived from the generation the kit carries:
+  the 1,048,576-byte region, less the shared runtime's data (`commonDataEnd` in the
+  kit's `generation/manifest.json`), less a 65,536-byte margin, less the app's own
+  code and strings. A kit whose generation manifest does not state `commonDataEnd`
+  skips that check and lets the compiler refuse. Either way the refusal names the
+  assets (field `assets.directory`), and the room when the manifest states it. Files in `assets.directory` that the worker does not read are
   not compiled in and have no such limit; the table is in
-  [operations.md](operations.md), "What counts toward the 526,128 bytes of static data";
+  [operations.md](operations.md), "What counts toward the static data of a module";
 - an app whose compile changes the shared runtime's code (the generation's ABI
   check): it would change what every app on the daemon runs;
 - a kit file whose SHA-256 is not the one in `manifest.json`.
@@ -142,7 +147,7 @@ default is `<kit>/.zig/`, so the kit must be writable unless `--cache` is given.
 
 ```
 sproutd-kit-<version>/
-  manifest.json      { version, abi, generationDigests, runtime, hostTargets, files: { path: sha256 } }
+  manifest.json      { version, abi, interfaceSha256, buildId?, layoutContract?, target, compileIdentity, generationDigests, runtime, hostTargets, files: { path: sha256 } }
   compile            the entry (kit/compile.ts; run it with bun)
   LICENSE, NOTICE    how the kit may be copied: sproutd's Apache-2.0 text, and the notices of the
                      third-party code inside (Porffor, BearSSL, and the runtime files from the
@@ -187,7 +192,7 @@ none of it is read to compile an app. `build/kit.ts` asserts it.
 Zig is not in the tarball: it is ~55 MB per host, and nothing else in the kit is
 host-specific: the link targets the kit's own target (`x86_64-linux-gnu.2.31` or `aarch64-linux-gnu.2.31`) from
 whatever machine runs the compile, so one tarball per target serves all of them. The first
-`compile` fetches Zig 0.16.0 for the running host into `.zig/`, checks it against
+`compile` fetches Zig 0.17.1 for the running host into `.zig/`, checks it against
 the SHA-256 pinned in `build/deps.ts` (the same pins the release build uses, and
 the ones ziglang.org publishes), and keeps Zig's licence files with it. The
 hosts `hostTargets` names are `linux-x64`, `linux-arm64`, `macos-arm64` and
@@ -195,9 +200,9 @@ hosts `hostTargets` names are `linux-x64`, `linux-arm64`, `macos-arm64` and
 `https://ziglang.org/download/community-mirrors.txt` (one attempt each), then
 ziglang.org with the retries; every source is checked against the pinned
 SHA-256. `SPROUTD_ZIG_MIRROR` pins one base that serves
-`<mirror>/0.16.0/<archive>` as `ziglang.org/download` does instead of the
+`<mirror>/0.17.1/<archive>` as `ziglang.org/download` does instead of the
 community list (a base with credentials, a query or a fragment in it is
-refused, since the download URL is printed), `SPROUTD_ZIG` names a Zig 0.16.0
+refused, since the download URL is printed), `SPROUTD_ZIG` names a Zig 0.17.1
 binary and skips the download, and `SPROUTD_ZIG_ARCHIVE` names a verified Zig
 archive on disk. Every pinned-input download gives up after 150 seconds per
 attempt with a message naming the URL; the final source gets three attempts by
@@ -214,7 +219,15 @@ across hosts depends on the toolchains and is not claimed.
 {
   "version": "2026.12.22",
   "abi": "3e9dad53…",
-  "generationDigests": { "abi": "…", "module-a.so": "…", "libsprout-native.so": "…", "native-host": "…" },
+  "interfaceSha256": "5d02c1e8…",
+  "buildId": "7a1c9f02…",
+  "layoutContract": 2,
+  "target": "x86_64-linux-gnu.2.31",
+  "compileIdentity": "b41e0c77…",
+  "generationDigests": {
+    "abi": "…", "interfaceSha256": "…", "buildId": "…", "layoutContract": 2,
+    "module-a.so": "…", "libsprout-native.so": "…", "native-host": "…"
+  },
   "runtime": "bun>=1.3",
   "hostTargets": ["linux-x64", "linux-arm64", "macos-arm64", "macos-x64"],
   "files": { "compile": "…", "generation/manifest.json": "…" }
@@ -223,9 +236,55 @@ across hosts depends on the toolchains and is not claimed.
 
 `abi` and `generationDigests` are the generation's four digests from the
 release's `inputs/expected.json`; a module compiled by this kit loads on a daemon
-with the same ABI and no other. `compile` checks every hash in `files` before it
-starts and refuses a kit that does not match, so a truncated download or an
-edited file is caught before a compile is spent.
+with the same app ABI and no other. The 8-hex generation tag is the first 8 hex
+digits of `abi`.
+
+Design 069 splits what changed underneath from what app code depends on. `abi`
+is the 64-hex app ABI: the sha256 of the generation's `app-0/app-abi.json`, which
+holds the sha256 of `app-0/interface.json` (also the manifest's `interfaceSha256`),
+the Porffor series and upstream commit, the sha256 of `porf.h` and
+`sprout-app-abi.h`, the `SproutAppV1` layout constants and calling convention, and
+the export table: the functions of the compiler-owned units (builtins, tz, intl,
+temporal) with their C prototypes, flags and lengths in link order, the builtins
+data image and zero size, and every global an app can name with its C type. The
+compile refuses an app whose own code declares a symbol outside the export table
+(an extern global, a function of another unit or a unit base), defines a
+symbol that is not its own, or holds a line of a shape the compiler does not
+write (an `#include` from inline C, for one), so a module can only bind to
+what `abi` covers: the refusal is `{"field":"abi"}` naming the symbols
+(`compile-app.ts` prints `import_rejected`). The packer also refuses a
+generation whose `app-abi.json` does not describe its own header, layout and
+calling convention, and an app whose compile gives a different export table. The kit refuses an `app-0/app-abi.json` whose
+sha256 is not `abi`. `buildId` (64 hex) is the build provenance: prelude,
+shared C files, shared data/static ranges, common bases, common function
+count/list, common data/zero/name ends, the Porffor tree (upstream commit and
+series), the two preludes and the Bun version that ran the compiler. `buildId` is never compared against
+modules and is never a versions-index tag. `layoutContract` is the
+`SproutAppV1` layout contract version, spelled as the number of
+`SPROUT_APP_LAYOUT_CONTRACT` in `sprout-app-abi.h` (a positive integer, not a string). All three are copied from the generation's
+`manifest.json`; a kit or generation manifest from before design 069 has no
+`buildId` or `layoutContract` and is still accepted, and `generationDigests`
+carries the two provenance fields only when the generation manifest has them, so
+an older `inputs/expected*.json` without them still matches (a pin may add
+`buildId`; the release freeze updates both files together).
+
+`compileIdentity` is the compiler/driver identity of the kit: SHA-256 over the
+sorted `[path, sha256]` pairs of `compile`, `build/**`, `vendor/**`, `runtime/**`
+and `generation/compiler/**`. `scripts/sproutd` keys both the local build cache
+(`project_hash`) and the kit cache directory (`kit-<hash>`, Zig, BearSSL headers,
+admission results) on the kit's `abi` and `compileIdentity` (plus the options
+that shape the module and `BUN_ID` for a non-bundled Bun) rather than the whole
+`manifest.json`. A kit release that changes only the build id therefore reuses
+already-compiled apps and the cache directory; an app ABI or compiler/driver
+change compiles again. A kit manifest without both fields falls back to hashing
+the whole manifest, as before.
+
+`compile` checks every hash in `files` before it starts and refuses a kit that
+does not match, so a truncated download or an edited file is caught before a
+compile is spent. It also refuses malformed `buildId`/`layoutContract`/`compileIdentity`
+fields and a `generation/manifest.json` whose `abi` (or repeated provenance)
+disagrees with the kit manifest; compile diagnostics keep naming the 8-hex app
+ABI.
 
 ## Building the kit
 

@@ -137,7 +137,7 @@ jobs:
       - name: Set up Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: 1.4.5
+          bun-version: 1.5.0
       - name: Install dependencies
         run: bun install --frozen-lockfile
       - name: Typecheck scripts
@@ -168,6 +168,9 @@ jobs:
           cmp .sproutboat-packages/packages/toolchain/vendor/porffor-patched.json vendor/toolchain/vendor/porffor-patched.json
       - name: Test template base inputs
         run: bun test test/a21-base-inputs.test.ts
+      # The anchor demand list (build/a21/gen-names.ts) names every member the node:* runtime writes, so no app name can wake runtime code the generation dropped. Parser only, no compile.
+      - name: Test anchor demand names
+        run: bun test test/a21-demand-names.test.ts
       # The pinned-input downloads: the Zig mirror base and the download timeout. No network.
       - name: Test pinned-input downloads
         run: bun test test/deps-download.test.ts
@@ -218,6 +221,8 @@ jobs:
         run: c++ -std=c++17 -Wall -Wextra -Werror -o "$RUNNER_TEMP/config-dropin-test" test/config-dropin-test.cpp && "$RUNNER_TEMP/config-dropin-test"
       - name: "C++ test: state root permissions"
         run: c++ -std=c++17 -Wall -Wextra -Werror -o "$RUNNER_TEMP/state-root-test" test/state-root-test.cpp && "$RUNNER_TEMP/state-root-test"
+      - name: "C++ test: manifest app ABI vs build id"
+        run: c++ -std=c++17 -Wall -Wextra -Werror -o "$RUNNER_TEMP/manifest-abi-test" test/manifest-abi-test.cpp && "$RUNNER_TEMP/manifest-abi-test"
       - name: "C++ test: store gate client"
         run: c++ -std=c++17 -Wall -Wextra -Werror -o "$RUNNER_TEMP/gate-client-test" test/gate-client-test.cpp && "$RUNNER_TEMP/gate-client-test"
       - name: "C++ test: not-owner answer"
@@ -340,7 +345,7 @@ jobs:
       - name: Set up Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: 1.4.5
+          bun-version: 1.5.0
       - name: Download release-files artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -352,7 +357,7 @@ jobs:
         run: |
           set -eu
           seed=
-          for f in "$SPROUTD_CACHE"/archives/zig-*-linux-0.16.0.tar.xz; do
+          for f in "$SPROUTD_CACHE"/archives/zig-*-linux-0.17.1.tar.xz; do
             if [ -f "$f" ]; then seed=$f; break; fi
           done
           if [ -n "$seed" ]; then export SPROUTD_ZIG_ARCHIVE="$seed"; fi
@@ -414,7 +419,7 @@ jobs:
         run: |
           set -eu
           seed=
-          for f in "$SPROUTD_CACHE"/archives/zig-*-linux-0.16.0.tar.xz; do
+          for f in "$SPROUTD_CACHE"/archives/zig-*-linux-0.17.1.tar.xz; do
             if [ -f "$f" ]; then seed=$f; break; fi
           done
           if [ -n "$seed" ]; then export SPROUTD_ZIG_ARCHIVE="$seed"; fi
@@ -456,7 +461,7 @@ jobs:
       - name: Set up Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: 1.4.5
+          bun-version: 1.5.0
       - name: Adapter black-box suite
         working-directory: .
         run: SPROUTD_ADAPTER_BIN="$PWD/deploy/api-rs/target/release/sproutd-api" bun test deploy/adapter
@@ -483,7 +488,7 @@ jobs:
         run: |
           set -euo pipefail
           for t in \
-            host-routes-test fork-guard-test config-dropin-test state-root-test gate-client-test not-owner-test shard-test \
+            host-routes-test fork-guard-test config-dropin-test state-root-test manifest-abi-test gate-client-test not-owner-test shard-test \
             log-stamp-test egress-limit-test isolation-test parent-guard-test app-copies-test \
             sproutd-wrangler-test assets-serve-test listen-probe-test app-ports-test reply-rules-test body-hold-test; do
             c++ -std=c++17 -Wall -Wextra -g -O1 -fno-omit-frame-pointer \
@@ -504,7 +509,7 @@ jobs:
       - name: Set up Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: 1.4.5
+          bun-version: 1.5.0
       # gitleaks and cargo-deny: pinned releases, each checked against its SHA-256 before it is unpacked.
       - name: Install gitleaks 8.30.1 and cargo-deny 0.22.3
         run: |

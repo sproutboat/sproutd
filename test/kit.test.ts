@@ -7,11 +7,12 @@
 // kit's decisions and refusals against a fake kit and a wrangler file.
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { PORFFOR_PACKAGES_COMMIT } from "../build/deps";
-import { FORBIDDEN, RUNTIME_WRAP, expectedFileFor, kitName, pack, generationFile, generationFiles, buildPathsIn, normaliseBuildDetail } from "../build/kit";
+import { dirname, join } from "node:path";
+import { PORFFOR_PACKAGES_COMMIT, ROOT } from "../build/deps";
+import { SPROUT_APP_LAYOUT_CONTRACT } from "../vendor/toolchain/a21/compile/sprout-app-abi";
+import { DRIVER_FILES, FORBIDDEN, RUNTIME_WRAP, expectedFileFor, kitName, pack, generationFile, generationFiles, buildPathsIn, normaliseBuildDetail } from "../build/kit";
 import {
   CompileRefusal,
   buildInfo,
@@ -35,8 +36,14 @@ import {
   writeLayout,
 } from "../kit/compile";
 
+// The asset budget's functions are reached as a namespace so a tree without them fails per test, not at load.
+import * as kit from "../kit/compile";
+
 const scratch = () => mkdtempSync(join(tmpdir(), "sproutd-kit-test-"));
 const sha256 = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
+// A generation's app ABI is the sha256 of its app-0/app-abi.json (design 069): the fixtures carry a small stand-in.
+const APP_ABI_TEXT = '{"format":1}\n';
+const APP_ABI = sha256(APP_ABI_TEXT);
 
 function write(path: string, body: string) {
   mkdirSync(join(path, ".."), { recursive: true });
@@ -464,7 +471,9 @@ describe("the kit checks its own files", () => {
     const root = scratch();
     write(join(root, "compile"), "#!/usr/bin/env bun\n");
     write(join(root, "build/a21/compile-app.ts"), "export {};\n");
-    write(join(root, "generation/manifest.json"), '{"abi":"x"}\n');
+    write(join(root, "generation/app-0/interface.json"), '{"format":1}\n');
+    write(join(root, "generation/app-0/app-abi.json"), APP_ABI_TEXT);
+    write(join(root, "generation/manifest.json"), JSON.stringify({ abi: APP_ABI, interfaceSha256: sha256(readFileSync(join(root, "generation/app-0/interface.json"))) }) + "\n");
     write(join(root, "generation/app-0/shared-prelude.js"), "// prelude\n");
     write(join(root, "runtime/wrap.ts"), "export function wrapNativeFetchHandler() { return \"\"; }\n");
     write(join(root, "runtime/bundle.ts"), "export async function bundleHandler() { return { code: \"\" }; }\n");
@@ -472,10 +481,10 @@ describe("the kit checks its own files", () => {
     write(join(root, "runtime/node-shims.ts"), "export const NODE_SHIMS = {};\n");
     write(join(root, "runtime/PROVENANCE.md"), "runtime\n");
     const files: Record<string, string> = {};
-    for (const rel of ["compile", "runtime/wrap.ts", "runtime/bundle.ts", "runtime/node-shims.ts", "runtime/compat.ts", "runtime/PROVENANCE.md", "build/a21/compile-app.ts", "generation/manifest.json", "generation/app-0/shared-prelude.js"]) files[rel] = sha256(readFileSync(join(root, rel)));
+    for (const rel of ["compile", "runtime/wrap.ts", "runtime/bundle.ts", "runtime/node-shims.ts", "runtime/compat.ts", "runtime/PROVENANCE.md", "build/a21/compile-app.ts", "generation/manifest.json", "generation/app-0/interface.json", "generation/app-0/app-abi.json", "generation/app-0/shared-prelude.js"]) files[rel] = sha256(readFileSync(join(root, rel)));
     write(
       join(root, "manifest.json"),
-      JSON.stringify({ version: "2026.12.22", abi: "a".repeat(64), generationDigests: { abi: "a".repeat(64) }, runtime: "bun>=1.3", hostTargets: ["linux-x64"], files }),
+      JSON.stringify({ version: "2026.12.22", abi: APP_ABI, interfaceSha256: files["generation/app-0/interface.json"], generationDigests: { abi: APP_ABI }, runtime: "bun>=1.3", hostTargets: ["linux-x64"], files }),
     );
     return root;
   }
@@ -483,6 +492,47 @@ describe("the kit checks its own files", () => {
   test("an untouched kit passes", () => {
     const manifest = checkKit(fakeKit());
     expect(manifest.version).toBe("2026.12.22");
+  });
+
+  test("the optional design 069 provenance fields (buildId, layoutContract, compileIdentity) are validated and carried", () => {
+    const root = fakeKit();
+    const m = JSON.parse(readFileSync(join(root, "manifest.json"), "utf8"));
+    const provenance = { buildId: "b".repeat(64), layoutContract: 2, compileIdentity: "c".repeat(64) };
+    write(join(root, "manifest.json"), JSON.stringify({ ...m, ...provenance }));
+    expect(checkKit(root)).toMatchObject(provenance);
+    for (const [bad, reason] of [
+      [{ buildId: "not-a-sha" }, /buildId is not a SHA-256/],
+      [{ buildId: "B".repeat(64) }, /buildId is not a SHA-256/],
+      [{ layoutContract: "" }, /layoutContract is not a positive integer/],
+      [{ layoutContract: "2" }, /layoutContract is not a positive integer/],
+      [{ layoutContract: 0 }, /layoutContract is not a positive integer/],
+      [{ layoutContract: 2.5 }, /layoutContract is not a positive integer/],
+      [{ compileIdentity: "xyz" }, /compileIdentity is not a SHA-256/],
+    ] as const) {
+      const r = fakeKit();
+      const base = JSON.parse(readFileSync(join(r, "manifest.json"), "utf8"));
+      write(join(r, "manifest.json"), JSON.stringify({ ...base, ...bad }));
+      const error = refusal(() => checkKit(r));
+      expect(error.refusals[0]!.field).toBe("kit");
+      expect(error.refusals[0]!.reason).toMatch(reason);
+    }
+  });
+
+  test("a generation manifest whose app abi or buildId disagrees with the kit manifest is refused", () => {
+    const root = fakeKit();
+    const m = JSON.parse(readFileSync(join(root, "manifest.json"), "utf8"));
+    const other = '{"abi":"' + "b".repeat(64) + '"}\n';
+    write(join(root, "generation/manifest.json"), other);
+    m.files["generation/manifest.json"] = sha256(other);
+    write(join(root, "manifest.json"), JSON.stringify(m));
+    expect(refusal(() => checkKit(root)).refusals[0]!.reason).toMatch(/generation\/manifest\.json is for app abi bbbbbbbb/);
+    const r2 = fakeKit();
+    const m2 = JSON.parse(readFileSync(join(r2, "manifest.json"), "utf8"));
+    const gen = '{"abi":"' + APP_ABI + '","buildId":"' + "d".repeat(64) + '"}\n';
+    write(join(r2, "generation/manifest.json"), gen);
+    m2.files["generation/manifest.json"] = sha256(gen);
+    write(join(r2, "manifest.json"), JSON.stringify({ ...m2, buildId: "b".repeat(64) }));
+    expect(refusal(() => checkKit(r2)).refusals[0]!.reason).toMatch(/buildId does not match the kit manifest/);
   });
 
   test("a later release of the same day (YYYY.MM.DD.N) passes; .0, leading zeros and letters are refused", () => {
@@ -541,6 +591,35 @@ describe("the kit checks its own files", () => {
     rmSync(join(root, "generation/manifest.json"));
     expect(refusal(() => checkKit(root)).refusals[0]!.reason).toMatch(/generation\/manifest.json: missing/);
   });
+
+  test("a kit interface that disagrees with its interfaceSha256 is refused", () => {
+    const root = fakeKit();
+    write(join(root, "generation/app-0/interface.json"), '{"format":1,"changed":true}\n');
+    const error = refusal(() => checkKit(root));
+    expect(error.refusals[0]!.field).toBe("kit");
+    expect(error.refusals[0]!.reason).toMatch(/generation\/app-0\/interface\.json/);
+  });
+
+  test("a kit whose app-abi.json is not its app ABI is refused, even when the file list was rewritten to match", () => {
+    const root = fakeKit();
+    const edited = '{"format":1,"changed":true}\n';
+    write(join(root, "generation/app-0/app-abi.json"), edited);
+    const m = JSON.parse(readFileSync(join(root, "manifest.json"), "utf8"));
+    m.files["generation/app-0/app-abi.json"] = sha256(edited);
+    write(join(root, "manifest.json"), JSON.stringify(m));
+    expect(refusal(() => checkKit(root)).refusals[0]!.reason).toMatch(/generation\/app-0\/app-abi\.json: sha256 .*, manifest abi/);
+  });
+
+  test("the generation manifest the template writes (design 069 fields) passes checkKit", () => {
+    const root = fakeKit();
+    const gen = JSON.parse(readFileSync(join(root, "generation/manifest.json"), "utf8"));
+    const buildId = "e".repeat(64);
+    write(join(root, "generation/manifest.json"), JSON.stringify({ ...gen, buildId, bunVersion: "1.5.0", layoutContract: SPROUT_APP_LAYOUT_CONTRACT }) + "\n");
+    const m = JSON.parse(readFileSync(join(root, "manifest.json"), "utf8"));
+    m.files["generation/manifest.json"] = sha256(readFileSync(join(root, "generation/manifest.json")));
+    write(join(root, "manifest.json"), JSON.stringify({ ...m, buildId, layoutContract: SPROUT_APP_LAYOUT_CONTRACT }));
+    expect(checkKit(root)).toMatchObject({ abi: APP_ABI, buildId, layoutContract: SPROUT_APP_LAYOUT_CONTRACT });
+  });
 });
 
 describe("the packer's file set", () => {
@@ -549,6 +628,8 @@ describe("the packer's file set", () => {
     // Required, read, and carried.
     for (const rel of [
       "manifest.json",
+      "app-0/interface.json",
+      "app-0/app-abi.json",
       "app-0/metadata.json",
       "app-0/metadata.json.bin",
       "app-0/worker.js",
@@ -572,6 +653,8 @@ describe("the packer's file set", () => {
 
   test("the generation's compile set is carried, the daemon and the rest are not", () => {
     const files = generationFiles(fakeGeneration());
+    expect(files).toContain("app-0/interface.json");
+    expect(files).toContain("app-0/app-abi.json");
     expect(files).toContain("app-0/metadata.json.bin");
     expect(files).toContain("app-0/c/porf.h");
     expect(files).toContain("compiler/compiler/render.js");
@@ -597,6 +680,46 @@ describe("the packer's file set", () => {
   });
 });
 
+describe("the driver files the kit carries", () => {
+  // Every relative module the compile driver loads must be in DRIVER_FILES, or a kit made from this tree dies at
+  // startup with `Cannot find module`. The set is derived from the source: the entry's static imports and
+  // re-exports, followed transitively inside the compile folder.
+  const COMPILE_DIR = "vendor/toolchain/a21/compile";
+  const specifiers = (text: string) =>
+    [...text.matchAll(/(?:^|[\s;}])(?:import|export)\b[^"'`;]*?\bfrom\s*["'](\.{1,2}\/[^"']+)["']|(?:^|[\s;])import\s*["'](\.{1,2}\/[^"']+)["']|\bimport\(\s*["'](\.{1,2}\/[^"']+)["']\s*\)/g)].map((m) => (m[1] ?? m[2] ?? m[3])!);
+  const reachable = (entry: string): string[] => {
+    const seen = new Set<string>();
+    const walk = (rel: string) => {
+      if (seen.has(rel)) return;
+      seen.add(rel);
+      for (const spec of specifiers(readFileSync(join(ROOT, rel), "utf8"))) {
+        const target = join(dirname(rel), spec);
+        if (!target.startsWith(`${COMPILE_DIR}/`)) continue;
+        const file = [target, `${target}.ts`, `${target}/index.ts`].find((candidate) => existsSync(join(ROOT, candidate)) && statSync(join(ROOT, candidate)).isFile());
+        if (file === undefined) throw new Error(`${rel} imports ${spec}, which is not a file`);
+        walk(file);
+      }
+    };
+    walk(entry);
+    return [...seen].sort();
+  };
+
+  test("the walk finds the modules the index re-exports", () => {
+    const modules = reachable(`${COMPILE_DIR}/index.ts`);
+    for (const name of ["app-abi", "c-text", "common-identity", "pack", "python-json", "scan", "sprout-app-abi"]) expect(modules).toContain(`${COMPILE_DIR}/${name}.ts`);
+  });
+
+  test("every module the compile index reaches is in DRIVER_FILES", () => {
+    const missing = reachable(`${COMPILE_DIR}/index.ts`).filter((rel) => !DRIVER_FILES.includes(rel));
+    expect(missing).toEqual([]);
+  });
+
+  test("every DRIVER_FILES entry exists in the repo and is listed once", () => {
+    for (const rel of DRIVER_FILES) expect(existsSync(join(ROOT, rel))).toBe(true);
+    expect(new Set(DRIVER_FILES).size).toBe(DRIVER_FILES.length);
+  });
+});
+
 describe("static assets", () => {
   test("the walk keys are /-rooted and typed; dotfiles and _headers are config", () => {
     const dir = scratch();
@@ -609,6 +732,64 @@ describe("static assets", () => {
     expect(files["/index.html"]!.type).toBe("text/html; charset=utf-8");
     expect(files["/sub/app.js"]!.type).toBe("text/javascript; charset=utf-8");
     expect(contentType("x.unknown")).toBe("application/octet-stream");
+  });
+
+  // The budget is 1,048,576 - 65,536 - commonDataEnd - ownBytes, with commonDataEnd read from the generation the kit carries.
+  const assetProject = (bytes: number) => {
+    const { dir, file } = project({ assets: { directory: "public", binding: "ASSETS" } });
+    write(join(dir, "public/big.bin"), "x".repeat(bytes));
+    return { project: readProject(file), dir };
+  };
+  /** The old rule: a fixed 131,072 for the shared runtime, whatever the generation. */
+  const OLD_BUDGET = 1_048_576 - 65_536 - 131_072;
+
+  test("500,000 bytes on a generation whose common data ends at 651,360: refused with the room, though the old fixed rule passed it", () => {
+    const { project: p, dir } = assetProject(500_000);
+    const own = 1_000;
+    expect(500_000 + "/big.bin".length + 88 <= OLD_BUDGET - own).toBe(true);
+    const error = refusal(() => kit.planAssets(p, dir, own, 651_360));
+    expect(error.refusals[0]!.field).toBe("assets.directory");
+    expect(error.refusals[0]!.reason).toContain("(1 files, 500,096 bytes as static data) do not fit in the module: 169,416 bytes over its budget of 330,680");
+    expect(error.refusals[0]!.reason).toContain("leaves 397,216 bytes of the 1,048,576-byte static region after the shared runtime's 651,360");
+    expect(error.refusals[0]!.reason).toContain("Largest files: /big.bin 500,000");
+  });
+
+  test("300,000 bytes on the same generation is planned", () => {
+    const { project: p, dir } = assetProject(300_000);
+    const plan = kit.planAssets(p, dir, 1_000, 651_360);
+    expect(plan?.stats).toEqual({ count: 1, bakedBytes: 300_096, largest: [{ path: "/big.bin", size: 300_000 }] });
+  });
+
+  test("the edge is the derived budget: room fits, one byte more is refused, and a smaller common data end gives more room", () => {
+    const own = 2_000;
+    const edge = 1_048_576 - 65_536 - 651_360 - own; // 331,680 - 2,000
+    const fits = assetProject(edge - "/big.bin".length - 88);
+    expect(kit.planAssets(fits.project, fits.dir, own, 651_360)?.stats.bakedBytes).toBe(edge);
+    const over = assetProject(edge - "/big.bin".length - 88 + 1);
+    expect(refusal(() => kit.planAssets(over.project, over.dir, own, 651_360)).refusals[0]!.reason).toContain("1 bytes over its budget of 329,680");
+    expect(kit.planAssets(over.project, over.dir, own, 522_448)).toBeDefined();
+  });
+
+  test("a generation that does not state commonDataEnd gets no pre-check and no guessed constant", () => {
+    const { project: p, dir } = assetProject(1_000_000);
+    expect(kit.planAssets(p, dir, 1_000, undefined)?.stats.count).toBe(1);
+  });
+
+  test("the compiler's static data refusal names the assets and the room, only for an app with baked assets", () => {
+    const stats = { count: 3, bakedBytes: 500_271, largest: [{ path: "/big.bin", size: 480_000 }, { path: "/a.js", size: 12_000 }] };
+    const lines = "error: static data exceeds module ABI region\n339 |   if (off >= 1048576) throw new Error('static data exceeds module ABI region');";
+    const error = kit.staticDataRefusal(lines, stats, 651_360, "65e6d887" + "0".repeat(56))!;
+    expect(error.refusals).toEqual([
+      {
+        field: "assets.directory",
+        reason:
+          "the assets (3 files, 500,271 bytes as static data) do not fit in the module for generation 65e6d887: the compiler refused the module's static data. This generation leaves 397,216 bytes of the 1,048,576-byte static region after the shared runtime's 651,360, and the app's own code and strings use part of what is left. Largest files: /big.bin 480,000, /a.js 12,000. Serve fewer files, or do not bind them (the frontend still serves the directory)",
+      },
+    ]);
+    expect(error.refusals[0]!.reason).not.toMatch(/—/);
+    expect(kit.staticDataRefusal(lines, undefined, 651_360, "x")).toBeUndefined();
+    expect(kit.staticDataRefusal("error: something else", stats, 651_360, "x")).toBeUndefined();
+    expect(kit.staticDataRefusal(lines, stats, undefined, "x")!.refusals[0]!.reason).toContain("The static region is 1,048,576 bytes and the shared runtime uses part of it");
   });
 });
 
@@ -646,12 +827,17 @@ describe("what the packer takes out of a generation", () => {
 
 describe("the compile's exit codes", () => {
   /** A kit just real enough to pass checkKit, so the refusal under test is the one the CLI reports. */
-  function runnableKit() {
+  function runnableKit(options: { commonDataEnd?: unknown; compileApp?: string } = {}) {
     const root = scratch();
     const source = readFileSync(join(import.meta.dir, "../kit/compile.ts"));
     writeFileSync(join(root, "compile"), source);
-    write(join(root, "build/a21/compile-app.ts"), "export {};\n");
-    write(join(root, "generation/manifest.json"), '{"abi":"x"}\n');
+    write(join(root, "build/a21/compile-app.ts"), options.compileApp ?? "export {};\n");
+    write(join(root, "generation/app-0/interface.json"), '{"format":1}\n');
+    write(join(root, "generation/app-0/app-abi.json"), APP_ABI_TEXT);
+    write(
+      join(root, "generation/manifest.json"),
+      JSON.stringify({ abi: APP_ABI, interfaceSha256: sha256(readFileSync(join(root, "generation/app-0/interface.json"))), ...("commonDataEnd" in options ? { commonDataEnd: options.commonDataEnd } : {}) }) + "\n",
+    );
     write(join(root, "generation/app-0/shared-prelude.js"), "// prelude\n");
     write(join(root, "runtime/wrap.ts"), "export function wrapNativeFetchHandler() { return \"\"; }\n");
     write(join(root, "runtime/bundle.ts"), "export async function bundleHandler() { return { code: \"\" }; }\n");
@@ -660,11 +846,11 @@ describe("the compile's exit codes", () => {
     write(join(root, "runtime/PROVENANCE.md"), "runtime\n");
     write(join(root, "bearssl/bearssl-1234567.tar.gz"), "not really an archive\n");
     const files: Record<string, string> = {};
-    for (const rel of ["compile", "runtime/wrap.ts", "runtime/bundle.ts", "runtime/node-shims.ts", "runtime/compat.ts", "runtime/PROVENANCE.md", "build/a21/compile-app.ts", "generation/manifest.json", "generation/app-0/shared-prelude.js", "bearssl/bearssl-1234567.tar.gz"])
+    for (const rel of ["compile", "runtime/wrap.ts", "runtime/bundle.ts", "runtime/node-shims.ts", "runtime/compat.ts", "runtime/PROVENANCE.md", "build/a21/compile-app.ts", "generation/manifest.json", "generation/app-0/interface.json", "generation/app-0/app-abi.json", "generation/app-0/shared-prelude.js", "bearssl/bearssl-1234567.tar.gz"])
       files[rel] = sha256(readFileSync(join(root, rel)));
     write(
       join(root, "manifest.json"),
-      JSON.stringify({ version: "2026.12.22", abi: "a".repeat(64), generationDigests: { abi: "a".repeat(64) }, runtime: "bun>=1.3", hostTargets: ["linux-x64"], files }),
+      JSON.stringify({ version: "2026.12.22", abi: APP_ABI, interfaceSha256: files["generation/app-0/interface.json"], generationDigests: { abi: APP_ABI }, runtime: "bun>=1.3", hostTargets: ["linux-x64"], files }),
     );
     return root;
   }
@@ -706,6 +892,84 @@ describe("the compile's exit codes", () => {
     const result = run(runnableKit(), ["--wrangler"]);
     expect(result.code).toBe(2);
     expect(result.objects[0]).toMatchObject({ field: "arguments" });
+  });
+
+  // The asset budget comes from the generation the kit carries (commonDataEnd in its generation/manifest.json).
+  // The stand-in compiler driver says what the real one says when the module's static data is too large.
+  const STATIC_DATA_DRIVER = `console.log(JSON.stringify({ status: "compile_failed", compiler: ["error: static data exceeds module ABI region", "339 |   if (off >= 1048576) throw new Error('static data exceeds module ABI region');"], log: "/tmp/x" }));\nprocess.exit(1);\n`;
+  /** An app that reads env.ASSETS, with one file of `bytes` bytes in public/. */
+  const assetApp = (bytes: number) => {
+    const app = project({ assets: { directory: "public", binding: "ASSETS" } });
+    write(join(app.dir, "public/big.bin"), "x".repeat(bytes));
+    return app;
+  };
+
+  test("an app with 500,000 bytes of assets is refused before the compile, with the generation's room: the old fixed rule would have passed it", () => {
+    const kit = runnableKit({ commonDataEnd: 651_360 });
+    const { file } = assetApp(500_000);
+    const result = run(kit, ["--wrangler", file, "--out", join(scratch(), "out")]);
+    expect(result.code).toBe(2);
+    expect(result.objects).toHaveLength(1);
+    const reason = String(result.objects[0]!.reason);
+    expect(result.objects[0]).toMatchObject({ field: "assets.directory" });
+    expect(reason).toContain("(1 files, 500,096 bytes as static data)");
+    expect(reason).toContain("leaves 397,216 bytes of the 1,048,576-byte static region after the shared runtime's 651,360");
+    expect(reason).toContain("Largest files: /big.bin 500,000");
+    expect(reason).not.toMatch(/—/);
+  });
+
+  test("an app with 300,000 bytes of assets passes the pre-check and goes on to the compiler", () => {
+    const kit = runnableKit({ commonDataEnd: 651_360 });
+    const { file } = assetApp(300_000);
+    const result = run(kit, ["--wrangler", file, "--out", join(scratch(), "out")]);
+    // The stand-in driver is `export {}`: the compile driver 'fails' (exit 1), which is after the pre-check and not a refusal.
+    expect(result.objects.filter((o) => o.field === "assets.directory")).toEqual([]);
+    expect(result.stderr).toContain("the compile driver failed");
+  });
+
+  test("a manifest without commonDataEnd skips the pre-check; the compiler's refusal is worded with the assets and no invented room", () => {
+    const kit = runnableKit({ compileApp: STATIC_DATA_DRIVER });
+    const { file } = assetApp(500_000);
+    const result = run(kit, ["--wrangler", file, "--out", join(scratch(), "out")]);
+    expect(result.code).toBe(2);
+    expect(result.objects).toHaveLength(1);
+    expect(result.objects[0]).toMatchObject({ field: "assets.directory" });
+    const reason = String(result.objects[0]!.reason);
+    expect(reason).toContain("the compiler refused the module's static data");
+    expect(reason).toContain("(1 files, 500,096 bytes as static data)");
+    expect(reason).toContain("Largest files: /big.bin 500,000");
+    expect(reason).not.toContain("leaves");
+    expect(reason).not.toContain("log:");
+  });
+
+  test("the compiler's static data refusal on assets that passed the pre-check names the assets and the real room", () => {
+    const kit = runnableKit({ commonDataEnd: 651_360, compileApp: STATIC_DATA_DRIVER });
+    const { file } = assetApp(300_000);
+    const result = run(kit, ["--wrangler", file, "--out", join(scratch(), "out")]);
+    expect(result.code).toBe(2);
+    expect(result.objects[0]).toMatchObject({ field: "assets.directory" });
+    const reason = String(result.objects[0]!.reason);
+    expect(reason).toContain("leaves 397,216 bytes of the 1,048,576-byte static region after the shared runtime's 651,360");
+    expect(reason).toContain("Largest files: /big.bin 300,000");
+  });
+
+  test("with no baked assets the compiler's own message stands", () => {
+    const kit = runnableKit({ commonDataEnd: 651_360, compileApp: STATIC_DATA_DRIVER });
+    const { file } = project({});
+    const result = run(kit, ["--wrangler", file, "--out", join(scratch(), "out")]);
+    expect(result.code).toBe(2);
+    expect(result.objects[0]).toMatchObject({ field: "compile" });
+    expect(String(result.objects[0]!.reason)).toContain("static data exceeds module ABI region");
+  });
+
+  test("a commonDataEnd that is not an integer below the region is a kit refusal", () => {
+    for (const bad of ["651360", -1, 1.5, 1_048_576, null]) {
+      const { file } = project({});
+      const result = run(runnableKit({ commonDataEnd: bad }), ["--wrangler", file, "--out", join(scratch(), "out")]);
+      expect(result.code).toBe(2);
+      expect(result.objects[0]).toMatchObject({ field: "kit" });
+      expect(String(result.objects[0]!.reason)).toContain("commonDataEnd");
+    }
   });
 });
 
