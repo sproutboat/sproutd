@@ -1,6 +1,6 @@
 # Pre-publish gate
 
-`build/prepublish-check.ts` is the last check before a release is cut. It runs
+`build/prepublish-check.ts` runs in CI on every pull request (drafts included) and every push to `main` (the `Pre-publish gate` job in `.github/workflows/ci.yml`). It runs
 five checks on the **working tree** (not history; the repository starts from a
 fresh first commit) and prints a short report. It never edits product code and never prints a matched secret:
 gitleaks findings are printed as `file:line` and rule id only.

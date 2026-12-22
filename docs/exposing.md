@@ -15,7 +15,9 @@ sandbox, it is not multi-tenant, and apps run as your user.
   [operations.md](operations.md), section 6).
 - **One more port for each `dev.port`.** An app whose wrangler file sets `"dev": {"port": N}` is also served on port N, on
   the same addresses as the main port. With `--listen` on a public address that is another public door, and the firewall
-  is yours.
+  is yours. Ports below 1024 and ports held by another app or another program are refused with a warning (the app stays
+  served by hostname), and a `dev.port` equal to the main listener's port opens no extra listener; see
+  [operations.md](operations.md), section 6 ("An app's own port").
 - **Routing is by host name.** The daemon picks the app from the `Host` header. A request to the bare address answers
   404.
 
