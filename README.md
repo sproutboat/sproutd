@@ -204,8 +204,9 @@ prints one JSON document with every field.
 `sproutd stats` refreshes a per-app view each second with worker PSS memory, request rate,
 and request-caused wakes in the last 60 seconds. Request rate is the difference in the
 daemon's cumulative request counter between refreshes, divided by monotonic elapsed time;
-the first reading starts at `0.0`. `sproutd stats --no-stream` samples for one second,
-prints one view, and exits. Stop the live view with Ctrl-C.
+the first reading starts at `0.0`. `sproutd stats --no-stream` (or output that is not a
+terminal, including `TERM=dumb`) samples for one second, prints one snapshot, and exits.
+Stop the live view with Ctrl-C.
 
 `sproutd serve -h` lists every option and every wrangler field it reads. Full details are in
 [docs/operations.md](docs/operations.md), section 6.
