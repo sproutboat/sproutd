@@ -20,6 +20,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Ent
 
 ## [Unreleased]
 
+### Changed
+
+- `sproutd serve` takes the limit ranges the daemon takes: `--cpu-ms` 10 to 600000, `--wall-ms` 100 to 600000 and `--memory-mb` 8 to 4096. It took 1 to 600000, 1 to 3600000 and 1 to 65536, and the daemon refused the values outside the daemon's ranges at its start. A value outside the range is now refused at the command line, and the message names the flag, the value given and the range.
+
+### Fixed
+
+- `sproutd build --out DIR` now copies an `assets.directory` that is inside the project too, to the same relative path under `DIR` (`./public` becomes `DIR/public`), so `sproutd serve DIR` finds it on another machine. Before, only a directory outside the project was copied, and serving the output folder skipped the app for the missing directory. The copy carries the `.sproutd-assets-copy` marker, as the copy of an outside directory does. The output wrangler file is rewritten only when its value would not resolve from `DIR` (an absolute path, a symlink or a `..` segment), and then only that one value changes. With `--out` a folder inside the project (`--out ./app/dist`), the copy goes to `./app/dist/public`, and an assets folder that already sits under `--out` is copied once more beneath it. With `--out` equal to the project, nothing is copied. A build now stops with "refusing to replace" when the target in `--out` is a folder that sproutd did not make, such as an assets copy made by hand (the workaround from issue #4): remove that copy step, or build into a clean folder.
+
 ## [2026.12.18] - 2026-12-18
 
 ### Added
