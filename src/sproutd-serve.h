@@ -1956,8 +1956,8 @@ static int client_main(const std::string& command, int argc, char** argv) {
   while (!token.empty() && (token.back() == '\n' || token.back() == '\r')) token.pop_back();
   int status = 0;
   std::string body;
-  auto call = [&](const char* method, const std::string& path, bool stream = false, bool quiet = false) {
-    if (!api_request(socket_path, token, method, path, status, body, stream)) { if (!quiet) fail("no serve answers on " + socket_path); return false; }
+  auto call = [&](const char* method, const std::string& path, bool stream = false, bool stream_text = false, bool quiet = false) {
+    if (!api_request(socket_path, token, method, path, status, body, stream, stream_text)) { if (!quiet) fail("no serve answers on " + socket_path); return false; }
     if (status == 401) { if (!quiet) fail("the admin token was refused (" + token_path + " is not the token of the serve on " + socket_path + ")"); return false; }
     return true;
   };
@@ -2028,14 +2028,28 @@ static int client_main(const std::string& command, int argc, char** argv) {
       return true;
     };
     auto render = [&](const std::vector<Sample>& rows,long launcher,long daemon_pid,long total_kib,int awake,bool clear){
-      if(clear && !getenv("NO_COLOR"))printf("\033[2J\033[H");
+      std::string out;
+      const char* eol = clear ? "\033[K\n" : "\n";
+      if(clear)out+="\033[H";
       size_t app_width=3,state_width=5;
       for(const auto& r:rows){app_width=std::max(app_width,r.id.size());state_width=std::max(state_width,r.state.size());}
-      printf("%-*s  %-*s  %6s  %8s  %10s  %9s\n",(int)app_width,"APP",(int)state_width,"STATE","PID","MEMORY","REQUESTS/s","WAKES/min");
-      for(const auto& r:rows){const std::string rate=appstats::request_rate_text(r.rate);printf("%-*s  %-*s  %6s  %8s  %10s  %9llu\n",(int)app_width,r.id.c_str(),(int)state_width,r.state.c_str(),r.pid>0?std::to_string(r.pid).c_str():"",r.kib>=0?mib_text(r.kib).c_str():r.pid>0?"n/a":"",rate.c_str(),(unsigned long long)r.wakes);}
-      printf("total (launcher + daemon + fork server + %d awake apps): %s\n",awake,total_kib>=0?mib_text(total_kib).c_str():"unknown");
+      char line[512];
+      snprintf(line,sizeof(line),"%-*s  %-*s  %6s  %8s  %10s  %9s",(int)app_width,"APP",(int)state_width,"STATE","PID","MEMORY","REQUESTS/s","WAKES/min");
+      out+=line;out+=eol;
+      for(const auto& r:rows){
+        const std::string rate=appstats::request_rate_text(r.rate);
+        snprintf(line,sizeof(line),"%-*s  %-*s  %6s  %8s  %10s  %9llu",(int)app_width,r.id.c_str(),(int)state_width,r.state.c_str(),r.pid>0?std::to_string(r.pid).c_str():"",r.kib>=0?mib_text(r.kib).c_str():r.pid>0?"n/a":"",rate.c_str(),(unsigned long long)r.wakes);
+        out+=line;out+=eol;
+      }
+      snprintf(line,sizeof(line),"total (launcher + daemon + fork server + %d awake apps): %s",awake,total_kib>=0?mib_text(total_kib).c_str():"unknown");
+      out+=line;out+=eol;
+      if(clear)out+="\033[J";
+      fwrite(out.data(),1,out.size(),stdout);
       fflush(stdout);
     };
+    std::vector<Sample> rows;long launcher=-1,daemon_pid=-1,total_kib=-1;int awake=0;
+    const char* term = getenv("TERM");
+    const bool stream = !no_stream && isatty(STDOUT_FILENO) && (!term || std::string(term) != "dumb");
     std::vector<Sample> rows;long launcher=-1,daemon_pid=-1,total_kib=-1;int awake=0;
     const bool stream = !no_stream && isatty(STDOUT_FILENO);
     if(!stream){

@@ -228,9 +228,8 @@ try {
   const statsCli = cli(s.state, "stats");
   check("stats CLI piped output falls back to one clean snapshot", statsCli.status === 0 && /^APP +STATE +PID +MEMORY +REQUESTS\/s +WAKES\/min$/m.test(statsCli.stdout) && (statsCli.stdout.match(/^APP /gm) ?? []).length === 1 && !statsCli.stdout.includes("\u001b[") && statsCli.stdout.includes("total (launcher + daemon + fork server +"), statsCli.stdout.slice(0, 400) + statsCli.stderr);
   // This smoke uses captured pipe output; it does not exercise the TTY streaming screen-clear path.
-  const statsNoColor = spawnSync(sproutd, ["stats", "--state", s.state], { encoding: "utf8", timeout: 20000, env: { ...process.env, NO_COLOR: "1" } });
-  check("stats CLI honors NO_COLOR", statsNoColor.status === 0 && !statsNoColor.stdout.includes("\u001b[") && (statsNoColor.stdout.match(/^APP /gm) ?? []).length === 1, statsNoColor.stdout.slice(0, 300) + statsNoColor.stderr);
-  const statsSnapshot = cli(s.state, "stats", "--no-stream");
+  const statsDumbTerm = spawnSync(sproutd, ["stats", "--state", s.state], { encoding: "utf8", timeout: 20000, env: { ...process.env, TERM: "dumb" } });
+  check("stats CLI prints one snapshot for TERM=dumb", statsDumbTerm.status === 0 && !statsDumbTerm.stdout.includes("\u001b[") && (statsDumbTerm.stdout.match(/^APP /gm) ?? []).length === 1, statsDumbTerm.stdout.slice(0, 300) + statsDumbTerm.stderr);  const statsSnapshot = cli(s.state, "stats", "--no-stream");
   check("stats --no-stream prints one clean snapshot and exits", statsSnapshot.status === 0 && /^APP +STATE +PID +MEMORY +REQUESTS\/s +WAKES\/min$/m.test(statsSnapshot.stdout) && (statsSnapshot.stdout.match(/^APP /gm) ?? []).length === 1 && !statsSnapshot.stdout.includes("\u001b["), statsSnapshot.stdout.slice(0, 300) + statsSnapshot.stderr);
   const badStats = cli(s.state, "stats", "--unknown");
   check("stats with an unknown option shows the updated usage", badStats.status === 2 && badStats.stderr.includes("stats [--no-stream]"), badStats.stderr);
