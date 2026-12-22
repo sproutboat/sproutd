@@ -856,12 +856,41 @@ try {
   const q = await serve(["--default-output", "--rescan-ms", "200"], root);
   try {
     const lines = q.stderr().split("\n").filter(Boolean);
-    check("the default output is the serving line and one line per app, and nothing else",
-      lines.length === 3 && /^sproutd: serving 2 app\(s\) on http:\/\/127\.0\.0\.1:\d+$/.test(lines[0]) && /^sproutd: {3}hello <- \S/.test(lines[1]) && /^sproutd: {3}plain <- \S/.test(lines[2]), JSON.stringify(lines));
+    check("the default output is the serving line, one address line per app and one hint line, and nothing else",
+      lines.length === 4 && /^sproutd: serving 2 app\(s\) on http:\/\/127\.0\.0\.1:\d+$/.test(lines[0]) && new RegExp(`^sproutd: {3}hello -> http://hello\\.test:${q.port}/$`).test(lines[1]) && /^sproutd: {3}plain -> http:\/\/\S+:\d+\/$/.test(lines[2]) &&
+        /^sproutd: apps are routed by host name: .*answers 404$/.test(lines[3]), JSON.stringify(lines));
     check("the default output has no isolation report, no admin API line, no provider notice and no notes",
       !/isolation|admin API|sandbox:|open provider|build\.json|state /.test(q.stderr()), q.stderr().slice(0, 400));
     check("the output has no colour", noColour(q.stderr()));
     check("the app still answers, and the admin socket is there", (await get(q.port, "hello.test", "/")).body === "hello v1" && existsSync(join(q.state, "admin.path")));
+    // An unknown Host is the plain 404 of every daemon: status 404, the body `app not found`, and no host name of any app in the body or in a header.
+    const bare = (hostLine: string, version = "1.1") => new Promise<{ status: number; head: string; body: string }>((done) => {
+      const sock = net.connect(q.port, "127.0.0.1");
+      const chunks: Buffer[] = [];
+      const timer = setTimeout(() => sock.destroy(), 8000);
+      sock.on("data", (d: Buffer) => chunks.push(d));
+      const end = () => {
+        clearTimeout(timer);
+        const all = Buffer.concat(chunks).toString("latin1");
+        const cut = all.indexOf("\r\n\r\n");
+        done({ status: Number(/^HTTP\/1\.[01] (\d+)/.exec(all)?.[1] ?? 0), head: cut < 0 ? all : all.slice(0, cut), body: cut < 0 ? "" : all.slice(cut + 4) });
+      };
+      sock.on("close", end);
+      sock.on("error", () => sock.destroy());
+      sock.write(`GET / HTTP/${version}\r\n${hostLine}Connection: close\r\n\r\n`);
+    });
+    for (const [what, hostLine, version] of [["an IP address Host", `Host: 127.0.0.1:${q.port}\r\n`], ["Host: localhost", `Host: localhost:${q.port}\r\n`], ["an empty Host", "Host: \r\n", "1.1"], ["another name", `Host: nope.test:${q.port}\r\n`]] as const) {
+      const a = await bare(hostLine, version);
+      const names = /hello\.test|plain\.localhost/i;
+      check(`${what} answers the plain 404 (app not found), with no host name in the body or in any header`,
+        a.status === 404 && a.body === "app not found" && !names.test(a.body) && !names.test(a.head.split("\r\n").slice(1).join("\n")), JSON.stringify(a));
+    }
+    // No Host header at all never reaches the routing: the HTTP parser answers it (400, unchanged by this serve output), and the answer names no app either.
+    for (const version of ["1.1", "1.0"]) {
+      const a = await bare("", version);
+      check(`no Host header (HTTP/${version}) is answered by the parser, with no host name in the body or in any header`,
+        (a.status === 400 || a.status === 404) && !/hello\.test|plain\.localhost/i.test(a.head + a.body), JSON.stringify(a));
+    }
     const iso = cli(q.state, "isolation");
     const isoJson = cli(q.state, "isolation", "--json");
     check("isolation prints the phrase once (no 'ok isolation isolation'), and --json has the raw report", /^✓ isolation\s+shared user, open mode \(not running: .*\)$/m.test(iso.stdout) && !iso.stdout.includes("ok isolation") && !iso.stdout.includes("isolation isolation") && isoJson.status === 0 && JSON.parse(isoJson.stdout).isolation.includes("shared-uid"), iso.stdout + isoJson.stdout);
@@ -892,6 +921,28 @@ try {
   check("the isolation pin's refusal is printed without --verbose", pin.status !== 0 && /pinned to full/.test(pin.stderr) && /shared-uid/.test(pin.stderr) && !pin.stderr.includes("\x1b"), `${pin.status} ${pin.stderr.slice(0, 400)}`);
   const bad = spawnSync(sproutd, ["serve", root, "--runtime", runtime, "--bogus"], { encoding: "utf8", timeout: 20000 });
   check("a bad option is refused as before, and --verbose is a known option", bad.status === 2 && bad.stderr.includes("unknown option --bogus") && /--verbose/.test(spawnSync(sproutd, ["serve", "-h"], { encoding: "utf8", timeout: 20000 }).stdout), bad.stderr.slice(0, 200));
+}
+
+// ---- 13b. a compiled app that declares vpc_services or vpc_networks: said at every start, not only with --verbose ----
+// The daemon has no engine for them, and the app reads the binding as undefined (`Cannot get property of null`, no field name), so the start names the field.
+// The other fields with no engine (hyperdrive here) stay behind --verbose.
+{
+  const root = join(scratch, "apps-vpc");
+  app(root, "vpcapp", "vpc v1", `{"name": "vpcapp", "routes": ["vpcapp.test/*"], "vpc_services": [{"binding": "VPC", "service_id": "x"}], "vpc_networks": [{"binding": "NET", "tunnel_id": "y"}], "hyperdrive": [{"binding": "DB", "id": "z"}]}`);
+  const q = await serve(["--default-output", "--rescan-ms", "200"], root);
+  try {
+    const text = q.stderr();
+    check("without --verbose the start names vpc_services and vpc_networks, once each",
+      text.split("sproutd: vpcapp: `vpc_services` is declared, and this daemon has no engine for it: the binding is undefined in the app\n").length === 2 && text.split("sproutd: vpcapp: `vpc_networks` is declared, and this daemon has no engine for it: the binding is undefined in the app\n").length === 2, text.slice(0, 600));
+    check("without --verbose the other fields with no engine stay quiet", !text.includes("hyperdrive"), text.slice(0, 600));
+    check("the app still answers", (await get(q.port, "vpcapp.test", "/")).body === "vpc v1");
+  } finally { await q.stop().catch(() => 0); }
+  const v = await serve(["--rescan-ms", "200"], root);  // serve() adds --verbose
+  try {
+    const text = v.stderr();
+    check("--verbose adds the hyperdrive note and does not say the vpc fields twice",
+      /^sproutd: vpcapp: `hyperdrive` is declared, and this daemon has no engine for it$/m.test(text) && text.split("`vpc_services` is declared").length === 2, text.slice(0, 600));
+  } finally { await v.stop().catch(() => 0); }
 }
 
 // ---- 14. releases (apps/NAME/current -> releases/TS), reload of one app, the daemon's probation ----
@@ -1105,7 +1156,7 @@ function keepAlive(port: number) {
       r.stderr().includes(`port ${P1} is held by app "aa"; app "dd" cannot have it`) && (await on(P1, "dd.test")).body === "aa v1", r.stderr().split("\n").filter((l) => l.includes("dd")).join("|"));
     check("the refused app is still served by hostname", (await main("dd.test")).body === "dd v1");
     check("a port below 1024 is refused with the reason, the app is served by hostname", /ff: port 80 is below 1024/.test(r.stderr()) && (await main("ff.test")).body === "ff v1", r.stderr().split("\n").filter((l) => l.includes("ff")).join("|"));
-    check("the start lines show each port beside the routes", r.stderr().includes(`aa <- aa.test and http://127.0.0.1:${P1}`) && r.stderr().includes(`bb <- bb.test and http://127.0.0.1:${P2}`), r.stderr().split("\n").filter((l) => l.includes("<-")).join("|"));
+    check("the start lines show each port beside the routes", new RegExp(`aa -> http://aa\\.test:\\d+/ and http://127\\.0\\.0\\.1:${P1}/`).test(r.stderr()) && new RegExp(`bb -> http://bb\\.test:\\d+/ and http://127\\.0\\.0\\.1:${P2}/`).test(r.stderr()), r.stderr().split("\n").filter((l) => l.includes("->")).join("|"));
     // The reload row of the refused app carries a warning with both names; a refused port is no refusal of the app: nothing else changed, so "unchanged", and the CLI exits 0.
     const dd = await api(stateDir, "POST", "/reload/dd");
     const ddWarn = dd.json?.warnings?.[0];
@@ -1177,7 +1228,7 @@ function keepAlive(port: number) {
     const outlived = await held.get("hh.test");
     check("a connection that outlived its port is answered 404 and is never routed by its Host", outlived?.status === 404 && outlived.body === "app not found", JSON.stringify(outlived));
     held.close();
-    check("the daemon said which ports it opened", r.stderr().includes("aa: listening on port") || r.stderr().includes(`aa <- aa.test and http://127.0.0.1:${P1}`));
+    check("the daemon said which ports it opened", r.stderr().includes("aa: listening on port") || new RegExp(`aa -> http://aa\\.test:\\d+/ and http://127\\.0\\.0\\.1:${P1}/`).test(r.stderr()));
   } finally { await r.stop().catch(() => 0); }
 
   // A restart: the ports come back from the wrangler files, with the main listener on another port.
