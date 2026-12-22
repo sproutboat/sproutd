@@ -1280,7 +1280,9 @@ cmd_service_install() {
   chmod 700 "$svc_state"
   # ExecStart goes through current, so an upgrade is a new current and a restart. KillMode=mixed: SIGTERM goes to the daemon
   # alone, which drains its own workers (5 s of delay and up to 10 s of drain, see docs/operations.md); what is left after
-  # TimeoutStopSec is killed. Restart=on-failure with a pause, so a taken port does not spin.
+  # TimeoutStopSec is killed. Restart=on-failure with a pause, so a taken port does not spin. OOMPolicy=continue: when the kernel kills
+  # one process of the unit for memory (a compile, a worker), systemd leaves the rest running instead of stopping the whole unit, so
+  # the other apps stay up (systemd 243 or later; an older one ignores the line with a warning in the journal).
   svc_want=$(cat <<EOF
 [Unit]
 Description=sproutd, the Workers-compatible runtime
@@ -1293,6 +1295,7 @@ ExecStart=$svc_share/current/daemon/bin/sproutd serve $svc_apps --state $svc_sta
 Restart=on-failure
 RestartSec=2
 KillMode=mixed
+OOMPolicy=continue
 TimeoutStopSec=20
 SyslogIdentifier=sproutd
 

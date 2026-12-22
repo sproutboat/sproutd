@@ -476,6 +476,7 @@ ExecStart=%PREFIX%/share/sproutd/current/daemon/bin/sproutd serve %PREFIX%/share
 Restart=on-failure
 RestartSec=2
 KillMode=mixed
+OOMPolicy=continue
 TimeoutStopSec=20
 SyslogIdentifier=sproutd
 
@@ -486,6 +487,7 @@ WantedBy=default.target
 - It listens on `127.0.0.1:8787`. `--listen [HOST:]PORT` changes it (`--listen 0.0.0.0:8080` for every interface). There is no TLS: put a proxy in front of anything that is not on the machine. A re-run without `--listen` keeps the address the installed unit has.
 - `ExecStart` goes through `current`, so an upgrade is a new `current` and a restart.
 - `KillMode=mixed` sends SIGTERM to the daemon alone. It answers `/ready` 503 for 5 s, drains for at most 10 s ([section 6](#6-open-mode-sproutd-serve-as-a-normal-user), "Readiness and stopping") and exits; `TimeoutStopSec=20` covers both with room. A stop takes about 5 s when no request is in flight.
+- `OOMPolicy=continue`: when the kernel kills one process of the service for memory, such as the compile of one large app, systemd leaves the rest running. Without it, systemd stops the whole service, so every app goes down and the service restarts. It needs systemd 243 or later. An older systemd ignores the line with a warning in the journal, and the service works as before.
 - The output goes to the user's journal: `journalctl --user -u sproutd -f`. `sproutd logs ID` and `sproutd tail ID` work as before.
 
 **Linger.** A user service stops when its user's last login ends and does not start at boot, unless linger is on for that user. `install` checks it, tries `loginctl enable-linger` as the user (many systems allow that), and if that is refused it prints the one line that needs sudo and does not run it:
