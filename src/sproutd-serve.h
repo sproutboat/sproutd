@@ -26,6 +26,7 @@
 #pragma once
 #include "app-ports.h"
 #include "assets-serve.h"
+#include "limit-ranges.h"
 #include "sha256.h"
 #include "sproutd-wrangler.h"
 #include <algorithm>
@@ -149,7 +150,7 @@ static bool ok_reply(const std::string& reply) { return !reply.compare(0, 2, "ok
 struct Desired {
   std::string id, dir, module, wrangler;
   std::string release;  // the release directory's name when the app is served from `current/` (empty for the flat layout)
-  std::vector<std::string> routes, services, notes;
+  std::vector<std::string> routes, services, notes, alerts;  // alerts: notes that are said without --verbose
   std::string assets;  // the daemon's config token for the app's static assets (assetsrv::encode), empty for none
   // The app's environment (wrangler vars, .dev.vars, secrets.env, merged: the daemon's secrets file as text; empty for none).
   std::string env_text;
@@ -254,6 +255,7 @@ static bool read_app(const std::string& dir, const std::string& wrangler_overrid
   d.cpu_ms = c.cpu_ms;
   d.port = c.dev_port;
   d.notes = c.notes;
+  d.alerts = c.alerts;
   // The environment: the file's string vars, then .dev.vars (Wrangler's local secrets file), then secrets.env (the daemon's format), later ones winning.
   sproutd::EnvList vars = c.vars, dev_vars, secrets_env;
   const std::string dev_path = dir + "/.dev.vars", secrets_path = dir + "/secrets.env";
@@ -443,6 +445,17 @@ struct Serve {
     for (const auto& n : doomed) unlink((mods + "/" + n).c_str());
   }
 
+  // The address of each route: HOST or HOST/PREFIX on this serve's port, as a browser or curl takes it ("visits.localhost" -> "http://visits.localhost:8787/").
+  static std::string urls(const std::vector<std::string>& routes, long port) {
+    if (routes.empty()) return "(no host name)";
+    std::string out;
+    for (const auto& r : routes) {
+      const size_t slash = r.find('/');
+      const std::string host = r.substr(0, slash);
+      out += (out.empty() ? "" : " ") + std::string("http://") + host + ":" + std::to_string(port) + (slash == std::string::npos ? "/" : r.substr(slash) + (r.back() == '/' ? "" : "/"));
+    }
+    return out;
+  }
   static std::string join(const std::vector<std::string>& v, const char* sep) { std::string out; for (const auto& s : v) { if (!out.empty()) out += sep; out += s; } return out; }
   std::string limits_words(const Desired& d) const {
     std::string w;
@@ -496,7 +509,10 @@ struct Serve {
 
   void report(const Scan& s) {
     for (const auto& p : s.problems) if (reported.insert(p).second) say("skipped: " + p);
-    for (const auto& [id, d] : s.apps) for (const auto& n : d.notes) if (reported.insert(id + ": " + n).second && o.verbose) say(id + ": " + n);
+    for (const auto& [id, d] : s.apps) {
+      for (const auto& n : d.alerts) if (reported.insert(id + ": " + n).second) say(id + ": " + n);
+      for (const auto& n : d.notes) if (reported.insert(id + ": " + n).second && o.verbose) say(id + ": " + n);
+    }
   }
 
   // ---- watching ----
@@ -1190,7 +1206,7 @@ static std::string fields_help() {
   list("  served from the file (read at serve time; binding names are checked against build.json):", 'S');
   list("  taken by the build (the compiled module carries them; serve has nothing to do):", 'B');
   list("  meaningless when self-hosted (accepted quietly):", 'H');
-  list("  no engine here (the build refuses them; serve takes only an app already compiled that names one, and says so at start with --verbose):", 'U');
+  list("  no engine here (the build refuses them; serve takes only an app already compiled that names one, and says so at start: vpc_services and vpc_networks always, the others with --verbose):", 'U');
   out += "  partly served: need --experimental, and an app that uses one without the flag is refused:\n";
   for (const auto& r : sproutd::field_table()) if (r.kind == 'P') out += std::string("    ") + r.name + ": " + r.caveat + "\n";
   for (const auto& r : sproutd::field_table()) if (r.kind == 'S' && r.caveat[0]) out += std::string("  note: ") + r.name + ": " + r.caveat + "\n";
@@ -1254,14 +1270,6 @@ static std::string help_text() {
     "  (and are not applied), and baked assets over the module's static-data budget are refused at build; see docs/operations.md, \"Static assets\".\n"
     "  Apps run with rlimits only\n"
     "  (no uid, cgroup, Landlock or seccomp): run apps you trust.\n";
-}
-
-static bool parse_number(const char* text, long lo, long hi, long& out) {
-  char* end = nullptr;
-  const long v = strtol(text, &end, 10);
-  if (!text[0] || *end || v < lo || v > hi) return false;
-  out = v;
-  return true;
 }
 
 // [HOST:]PORT, [V6]:PORT, HOST, or PORT. HOST is an IP literal.
@@ -1356,7 +1364,7 @@ static int serve_main(int argc, char** argv) {
   if (const char* env = getenv("SPROUTD_VERBOSE")) o.verbose = !strcmp(env, "1");
   for (int i = 2; i < argc; i++) {
     const std::string a = argv[i];
-    auto value = [&](long lo, long hi, long& out) { if (i + 1 >= argc || !parse_number(argv[i + 1], lo, hi, out)) { fprintf(stderr, "sproutd: %s needs a number from %ld to %ld\n", a.c_str(), lo, hi); return false; } i++; return true; };
+    auto value = [&](long lo, long hi, long& out) { std::string why; if (!parse_option_number(a, i + 1 < argc ? argv[i + 1] : nullptr, lo, hi, out, why)) { fprintf(stderr, "sproutd: %s\n", why.c_str()); return false; } i++; return true; };
     if (a == "--listen") {
       std::string error;
       if (i + 1 >= argc || !parse_listen(argv[i + 1], o.listen_host, o.port, error)) { fprintf(stderr, "sproutd: --listen needs [HOST:]PORT (HOST an IP address)%s%s\n", error.empty() ? "" : ": ", error.c_str()); return 2; }
@@ -1378,9 +1386,9 @@ static int serve_main(int argc, char** argv) {
     else if (a == "--shutdown-delay-ms") { if (!value(0, 120000, o.shutdown_delay_ms)) return 2; }
     else if (a == "--runtime" && i + 1 < argc) o.runtime = argv[++i];
     else if (a == "--reap-ms") { if (!value(1, 86400000, o.reap_ms)) return 2; }
-    else if (a == "--memory-mb") { if (!value(1, 65536, o.memory_mb)) return 2; }
-    else if (a == "--cpu-ms") { if (!value(1, 600000, o.cpu_ms)) return 2; }
-    else if (a == "--wall-ms") { if (!value(1, 3600000, o.wall_ms)) return 2; }
+    else if (a == "--memory-mb") { if (!value(LIMIT_MEMORY_MB.lo, LIMIT_MEMORY_MB.hi, o.memory_mb)) return 2; }  // the daemon's ranges (src/limit-ranges.h)
+    else if (a == "--cpu-ms") { if (!value(LIMIT_CPU_MS.lo, LIMIT_CPU_MS.hi, o.cpu_ms)) return 2; }
+    else if (a == "--wall-ms") { if (!value(LIMIT_WALL_MS.lo, LIMIT_WALL_MS.hi, o.wall_ms)) return 2; }
     else if (a == "--rescan-ms") { if (!value(100, 600000, o.rescan_ms)) return 2; }
     else if (a == "--remove-grace-ms") { if (!value(0, 3600000, o.grace_ms)) return 2; }
     else if (!a.empty() && a[0] == '-') { fprintf(stderr, "sproutd: unknown option %s\n", a.c_str()); usage(); return 2; }
@@ -1456,11 +1464,15 @@ static int serve_main(int argc, char** argv) {
     std::map<std::string, Serve::LivePort> opened;
     S.read_ports(opened);
     const std::string shown_host = shown.find(':') != std::string::npos ? "[" + shown + "]" : shown;
+    bool routed = false;
     for (const auto& [id, d] : first.apps) {
       auto p = opened.find(id);
-      say("  " + id + " <- " + Serve::join(d.routes, " ") + (p != opened.end() && p->second.open ? " and http://" + shown_host + ":" + std::to_string(p->second.port) : ""));
+      say("  " + id + " -> " + Serve::urls(d.routes, port) + (p != opened.end() && p->second.open ? " and http://" + shown_host + ":" + std::to_string(p->second.port) + "/" : ""));
+      if (!d.routes.empty()) routed = true;
       if (p != opened.end() && !p->second.open) say("  " + id + ": " + p->second.why + "; the app is served by hostname without its port");
     }
+    // The address above answers 404 on its own: the frontend picks the app from the Host header. Said once, since this was the first thing a new user hit.
+    if (routed) say("apps are routed by host name: open an address listed above; a request to http://" + shown_host + ":" + std::to_string(port) + "/ or with another Host answers 404");
   }
   if (o.listen_host != "127.0.0.1" && o.listen_host != "::1") {
     // The apps' own ports are bound on the same addresses as the main port: each is one more door, with no TLS, to one app.
