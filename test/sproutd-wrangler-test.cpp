@@ -165,6 +165,8 @@ int main() {
       e.clear();
       if (r.kind == 'B' || r.kind == 'H') {
         check(read(doc, c, e) && c.notes.empty(), "B/H field accepted quietly", std::string(r.name) + ": " + e + join(c.notes));
+      } else if (r.kind == 'U' && (!strcmp(r.name, "vpc_services") || !strcmp(r.name, "vpc_networks"))) {
+        check(read(doc, c, e) && c.notes.empty() && c.alerts.size() == 1 && c.alerts[0].find(r.name) != std::string::npos, "U field with no engine accepted with an alert naming it", std::string(r.name) + ": " + e + join(c.alerts) + join(c.notes));
       } else if (r.kind == 'U') {
         check(read(doc, c, e) && c.notes.size() == 1 && c.notes[0].find(r.name) != std::string::npos, "U field accepted with note naming it", std::string(r.name) + ": " + e + join(c.notes));
       } else if (r.kind == 'P') {
