@@ -15,14 +15,16 @@ sandbox, it is not multi-tenant, and apps run as your user.
   [operations.md](operations.md), section 6).
 - **One more port for each `dev.port`.** An app whose wrangler file sets `"dev": {"port": N}` is also served on port N, on
   the same addresses as the main port. With `--listen` on a public address that is another public door, and the firewall
-  is yours.
+  is yours. Ports below 1024 and ports held by another app or another program are refused with a warning (the app stays
+  served by hostname), and a `dev.port` equal to the main listener's port opens no extra listener; see
+  [operations.md](operations.md), section 6 ("An app's own port").
 - **Routing is by host name.** The daemon picks the app from the `Host` header. A request to the bare address answers
   404.
 
 ## Name the public host in `routes`
 
-An app is reached by the names in its wrangler `routes`. Without `routes`, an app is `NAME.localhost` only. Setting
-`routes` turns `NAME.localhost` off (checked: `Host: NAME.localhost` answered 404 once the app had a `routes` entry), so list every name the app should answer to:
+An app is reached by the names in its wrangler `routes`. Without `routes` (or `route`), an app is `NAME.localhost` only, unless the file sets `workers_dev: false`. Setting
+`routes` turns `NAME.localhost` off unless the file sets `workers_dev: true` (checked: `Host: NAME.localhost` answered 404 once the app had a `routes` entry), so list every name the app should answer to:
 
 ```jsonc
 {
@@ -33,8 +35,8 @@ An app is reached by the names in its wrangler `routes`. Without `routes`, an ap
 }
 ```
 
-Each app needs its own host name. A route is `HOST` or `HOST/PREFIX`; wildcard host names, ports, schemes and a `*` in the
-path are refused (operations.md, section 6, "Routing").
+Each app needs its own host name. A route is `HOST` or `HOST/PREFIX`; wildcard host names, ports, schemes and a `*` anywhere in the
+path but at its end are refused (operations.md, section 6, "Routing").
 
 ## The proxy must keep the Host header
 
