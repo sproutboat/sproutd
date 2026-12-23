@@ -90,6 +90,11 @@ The flow, one candidate at a time:
 
 - Cut `v${VERSION}-rc.1`. The workflow builds it and publishes a pre-release, then the gate (below) runs on the published assets.
 - If the gate fails, nothing points at the candidate and nothing needs undoing. Fix on `main`, tag `v${VERSION}-rc.2` on the fixed commit, and read the gate again. A fix is a new commit, so the candidate number goes up; a candidate tag is never moved or re-used.
+- Besides the gate, a candidate passes three checks on a clean Linux machine before its final is tagged:
+  - a fresh install;
+  - an upgrade from the previous release with its installed service: run the installer for the candidate, then `sproutd service install` again, and check the service is back on the new version;
+  - `sproutboat deploy --host` against it with the matching CLI candidate (the latest CLI when there is none), a second deploy, then `sproutboat rollback --host`.
+- The sproutd final and the CLI final go out together, with one set of posts.
 - When a candidate passes, tag the final release, `v${VERSION}`, on **the same commit** as that candidate, and push it:
   `git tag "v${VERSION}" "v${VERSION}-rc.K^{commit}"`. Do not add commits between the candidate and the final.
 - The workflow builds the final release again from that commit (it is not the same files: the version is inside them) and the gate runs again on the final release's assets.
