@@ -94,7 +94,7 @@ The flow, one candidate at a time:
   - a fresh install;
   - an upgrade from the previous release with its installed service: run the installer for the candidate, then `sproutd service install` again, and check the service is back on the new version;
   - `sproutboat deploy --host` against it with the matching CLI candidate (the latest CLI when there is none), a second deploy, then `sproutboat rollback --host`.
-- The docs are part of the candidate, for sproutd and for the CLI. While it is tested, every CHANGELOG entry of the release is recorded with the docs page that covers it, or why none needs to. The docs pull request is written then and is merged together with the release post.
+- The docs are part of the candidate, for sproutd and for the CLI. While it is tested, every CHANGELOG entry of the release is recorded with the docs page that covers it, or why none needs to. The docs pull request is written then and is merged together with the release post. The same pull request adds to the docs' upgrade page what the release needs a user to do (sproutd and CLI, newest first, only actions), and notes "since VERSION" on new features. The docs have one copy, for the newest release.
 - A release is not announced until the docs check passes: a script in the docs repository fails when the docs do not name the latest sproutd and CLI versions, or when a command listed by `--help` is absent from them. Benchmark pages are left out, their versions are historical.
 - The sproutd final and the CLI final go out together, with one set of posts.
 - When a candidate passes, tag the final release, `v${VERSION}`, on **the same commit** as that candidate, and push it:
