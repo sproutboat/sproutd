@@ -13,7 +13,8 @@
 //   3. the pinned Bun's scan is admitted by the kit's generation.
 //   4. a self-test: deliberate differences put into those real outputs (a polyfill offset name one off, another number, one
 //      byte, the generated source) must each be refused, so a pass is never an empty one.
-// The pinned Bun must be the version scripts/install.sh pins. The link (Zig) is not run: it reads only what step 2 compares.
+// After step 2, the pack step (the module source the link reads) runs on each Bun from the pinned Bun's scan: byte for byte the same.
+// The pinned Bun must be the version scripts/install.sh pins. The link itself (Zig and a C toolchain, not Bun) is not run.
 // Exit 0 when the output is the same, 1 on any other difference, 2 on bad arguments.
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -46,6 +47,12 @@ if (mode === "--polyfills") {
     if (typeof value === "string") texts[name] = value;
   }
   await Bun.write(out, JSON.stringify(texts));
+  process.exit(0);
+}
+if (mode === "--pack") {
+  const [kit, scanDir, outDir] = rest as [string, string, string];
+  const { packAdmitted } = await import(join(kit, "vendor/toolchain/a21/compile/index"));
+  packAdmitted({ frozen: join(kit, "generation"), scanDir, outDir, full: false, resume: false });
   process.exit(0);
 }
 if (mode === "--scan") {
@@ -179,6 +186,26 @@ try {
     }
   }
   console.log(`compared ${list.pinned.length} files; ${explained} differ only by the known difference (${allowed} names)`);
+
+  // The pack step (the module source the link reads), on each Bun from the pinned Bun's admitted scan: byte for byte the same.
+  if (status.pinned === "admitted") {
+    const packs: Record<string, string> = {};
+    for (const side of ["pinned", "newest"] as const) {
+      packs[side] = join(work, `pack-${side}`);
+      const r = run(buns[side], ["--pack", kit, scans.pinned!, packs[side]]);
+      if (r.code !== 0) throw new Error(`the ${side} pack failed:\n${r.err.slice(-1500)}`);
+    }
+    const packed = { pinned: files(packs.pinned!), newest: files(packs.newest!) };
+    for (const f of onlyIn(packed.pinned, packed.newest)) fail(`pack: only the pinned Bun wrote ${f}`);
+    for (const f of onlyIn(packed.newest, packed.pinned)) fail(`pack: only the newest Bun wrote ${f}`);
+    let same = 0;
+    for (const f of packed.pinned.filter((x) => packed.newest.includes(x))) {
+      if (readFileSync(join(packs.pinned!, f)).equals(readFileSync(join(packs.newest!, f)))) same++;
+      else fail(`pack: ${f} differs`);
+    }
+    if (packed.pinned.length === 0) fail("the pack wrote no files");
+    else console.log(`ok: the pack step wrote the same ${same} of ${packed.pinned.length} files on both Buns`);
+  }
 
   // 4. The comparison refuses deliberate differences put into these real outputs, so a pass above is not an empty one.
   const main = "app-0/c/porf_main.c";
