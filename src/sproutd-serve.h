@@ -3,7 +3,7 @@
 //
 //   sproutd serve TARGET... [--listen [HOST:]PORT | -s http=[HOST|*]:PORT] [--state DIR | --data-dir DIR] [--runtime DIR] [--reap-ms N] [--memory-mb N]
 //                           [--cpu-ms N] [--wall-ms N] [--rescan-ms N] [--remove-grace-ms N] [--shutdown-delay-ms N] [--experimental] [-w] [-h]
-//   sproutd status | health | list [--verbose | --json] | stats [--no-stream] | isolation | logs ID [LINES] | tail ID... | reload [ID] | token [--state DIR]
+//   sproutd status | health | list [--verbose | --json] | stats [--no-stream] [-w] | isolation | logs ID [LINES] | tail ID... | reload [ID] | token [--state DIR]
 //   sproutd service install [--listen [HOST:]PORT] | uninstall | status
 //
 // TARGET is a wrangler.json, wrangler.jsonc or wrangler.toml (one app; a TOML file is read through the JSON copy the build writes beside the module), a directory holding one (one app), or a directory of such directories (an apps folder, watched). An app is
@@ -1227,7 +1227,7 @@ struct Serve {
 static void usage() {
   fprintf(stderr,
     "usage: sproutd serve [options] TARGET...   (sproutd serve -h lists every option and every wrangler field)\n"
-    "       sproutd status | health | list [--verbose | --json] | stats [--no-stream] | isolation | logs ID [LINES] | tail ID... | reload [ID] | token [--state DIR]\n"
+    "       sproutd status | health | list [--verbose | --json] | stats [--no-stream] [-w] | isolation | logs ID [LINES] | tail ID... | reload [ID] | token [--state DIR]\n"
     "       sproutd service install [--listen [HOST:]PORT] | uninstall | status\n"
     "TARGET: a wrangler.json, wrangler.jsonc or wrangler.toml, a directory with one, or a directory of app directories (watched). Apps are compiled ahead of time (module.so).\n"
     "Listens on 127.0.0.1:8787 unless -s http=ADDR or --listen says otherwise (a public address needs a proxy in front for HTTPS).\n");
@@ -1266,7 +1266,7 @@ static std::string help_text() {
     "\n"
     "Usage:\n"
     "  sproutd serve [options] TARGET...\n"
-    "  sproutd status | health | list [--verbose | --json] | stats [--no-stream] | isolation | logs ID [LINES] | tail ID... | reload [ID] | token [--state DIR]\n"
+    "  sproutd status | health | list [--verbose | --json] | stats [--no-stream] [-w] | isolation | logs ID [LINES] | tail ID... | reload [ID] | token [--state DIR]\n"
     "  sproutd service install [--listen [HOST:]PORT] | uninstall | status\n"
     "\n"
     "TARGET is a wrangler.json, wrangler.jsonc or wrangler.toml, a directory holding one, or a directory of such directories (an apps folder, watched).\n"
@@ -1999,7 +1999,7 @@ static int client_main(const std::string& command, int argc, char** argv) {
   }
   if (command == "stats") {
     bool no_stream = false;
-    for (const auto& r : rest) { if (r == "--no-stream") no_stream = true; else { usage(); return 2; } }
+    for (const auto& r : rest) { if (r == "--no-stream") no_stream = true; else if (r == "-w" || r == "--watch") {} else { usage(); return 2; } }  // -w and --watch: accepted and ignored, as for serve (the live view is the default)
     struct Sample { std::string id, state; long pid=-1, kib=-1; uint64_t req=0, wakes=0; double rate=0; };
     std::map<std::string,uint64_t> previous;std::string previous_epoch;
     auto snapshot = [&](std::vector<Sample>& rows, long& launcher, long& daemon_pid, long& total_kib, int& awake, double elapsed, std::string& why)->bool {
@@ -2031,14 +2031,15 @@ static int client_main(const std::string& command, int argc, char** argv) {
       std::string out;
       const char* eol = clear ? "\033[K\n" : "\n";
       if(clear)out+="\033[H";
-      size_t app_width=3,state_width=5;
-      for(const auto& r:rows){app_width=std::max(app_width,r.id.size());state_width=std::max(state_width,r.state.size());}
+      size_t app_width=3;
+      const int state_width=10;  // fits every state, "restarting" being the longest, so the columns to its right do not move when an app first sleeps
+      for(const auto& r:rows)app_width=std::max(app_width,r.id.size());
       char line[512];
-      snprintf(line,sizeof(line),"%-*s  %-*s  %6s  %8s  %10s  %9s",(int)app_width,"APP",(int)state_width,"STATE","PID","MEMORY","REQUESTS/s","WAKES/min");
+      snprintf(line,sizeof(line),"%-*s  %-*s  %6s  %8s  %10s  %9s",(int)app_width,"APP",state_width,"STATE","PID","MEMORY","REQUESTS/s","WAKES/min");
       out+=line;out+=eol;
       for(const auto& r:rows){
         const std::string rate=appstats::request_rate_text(r.rate);
-        snprintf(line,sizeof(line),"%-*s  %-*s  %6s  %8s  %10s  %9llu",(int)app_width,r.id.c_str(),(int)state_width,r.state.c_str(),r.pid>0?std::to_string(r.pid).c_str():"",r.kib>=0?mib_text(r.kib).c_str():r.pid>0?"n/a":"",rate.c_str(),(unsigned long long)r.wakes);
+        snprintf(line,sizeof(line),"%-*s  %-*s  %6s  %8s  %10s  %9llu",(int)app_width,r.id.c_str(),state_width,r.state.c_str(),r.pid>0?std::to_string(r.pid).c_str():"",r.kib>=0?mib_text(r.kib).c_str():r.pid>0?"n/a":"",rate.c_str(),(unsigned long long)r.wakes);
         out+=line;out+=eol;
       }
       snprintf(line,sizeof(line),"total (launcher + daemon + fork server + %d awake apps): %s",awake,total_kib>=0?mib_text(total_kib).c_str():"unknown");

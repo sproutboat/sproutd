@@ -232,6 +232,13 @@ try {
   check("stats CLI prints one snapshot for TERM=dumb", statsDumbTerm.status === 0 && !statsDumbTerm.stdout.includes("\u001b[") && (statsDumbTerm.stdout.match(/^APP /gm) ?? []).length === 1, statsDumbTerm.stdout.slice(0, 300) + statsDumbTerm.stderr);
   const statsSnapshot = cli(s.state, "stats", "--no-stream");
   check("stats --no-stream prints one clean snapshot and exits", statsSnapshot.status === 0 && /^APP +STATE +PID +MEMORY +REQUESTS\/s +WAKES\/min$/m.test(statsSnapshot.stdout) && (statsSnapshot.stdout.match(/^APP /gm) ?? []).length === 1 && !statsSnapshot.stdout.includes("\u001b["), statsSnapshot.stdout.slice(0, 300) + statsSnapshot.stderr);
+  // The STATE column has one fixed width (the longest state, "restarting"), so a state first shown as "asleep" cannot move the columns to its right.
+  const statsHeader = statsSnapshot.stdout.split("\n").find((l) => /^APP +STATE /.test(l)) ?? "";
+  const stateAt = statsHeader.indexOf("STATE");
+  const statsRows = statsSnapshot.stdout.split("\n").slice(1).filter((l) => l && !l.startsWith("total ("));
+  check("stats STATE column has a fixed width that fits every state", /^APP +STATE {10}PID +MEMORY +REQUESTS\/s +WAKES\/min$/.test(statsHeader) && statsRows.length > 0 && statsRows.every((l) => ["awake", "asleep", "waking", "restarting", "suspended", "dead"].includes(l.slice(stateAt, stateAt + 10).trim()) && l.slice(stateAt + 10, stateAt + 12) === "  "), statsSnapshot.stdout.slice(0, 400));
+  const watchStats = [["-w"], ["--watch"], ["-w", "--no-stream"], ["--no-stream", "--watch"]].map((a) => cli(s.state, "stats", ...a));  // piped, so each prints one snapshot
+  check("stats accepts -w and --watch and ignores them", watchStats.every((r) => r.status === 0 && /^APP +STATE +PID +MEMORY +REQUESTS\/s +WAKES\/min$/m.test(r.stdout) && (r.stdout.match(/^APP /gm) ?? []).length === 1 && !r.stdout.includes("\u001b[")), watchStats.map((r) => r.stdout.slice(0, 200) + r.stderr).join("|"));
   const badStats = cli(s.state, "stats", "--unknown");
   check("stats with an unknown option shows the updated usage", badStats.status === 2 && badStats.stderr.includes("stats [--no-stream]"), badStats.stderr);
   const apiLogs = await api(s.state, "GET", "/logs/hello?lines=5");
