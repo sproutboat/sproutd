@@ -1963,7 +1963,7 @@ static int client_main(const std::string& command, int argc, char** argv) {
   };
   auto call_error = [&](const char* resource) {
     if (status == 401) return "the admin token was refused (" + token_path + " is not the token of the serve on " + socket_path + ")";
-    return "cannot read " + std::string(resource) + " from the serve";
+    return "cannot read " + std::string(resource) + ": no serve answers on " + socket_path;
   };
   auto field = [&](const sproutd::Json& j, const char* name) -> const sproutd::Json* { return j.get(name); };
   auto parse = [&](sproutd::Json& j, bool report = true) { std::string why; if (!sproutd::parse_jsonc(body, j, why)) { if (report) fail("the answer was not JSON: " + why); return false; } return true; };
@@ -2003,18 +2003,18 @@ static int client_main(const std::string& command, int argc, char** argv) {
     struct Sample { std::string id, state; long pid=-1, kib=-1; uint64_t req=0, wakes=0; double rate=0; };
     std::map<std::string,uint64_t> previous;std::string previous_epoch;
     auto snapshot = [&](std::vector<Sample>& rows, long& launcher, long& daemon_pid, long& total_kib, int& awake, double elapsed, std::string& why)->bool {
-      if (!call("GET", "/status", false, true)) { why = call_error("status"); return false; }
+      if (!call("GET", "/status", false, false, true)) { why = call_error("status"); return false; }
       if (status != 200) { why = "the serve answered " + std::to_string(status) + ": " + body; return false; }
       sproutd::Json s; if (!parse(s, false)) { why = "the status answer was not JSON"; return false; }
       const auto* sp=field(s,"pid"); const auto* dp=field(s,"daemon");
       launcher=sp&&sp->type==sproutd::Json::Num?(long)sp->n:-1;
       daemon_pid=dp&&dp->type==sproutd::Json::Num?(long)dp->n:-1;
-      if (!call("GET", "/apps", false, true)) { why = call_error("apps"); return false; }
+      if (!call("GET", "/apps", false, false, true)) { why = call_error("apps"); return false; }
       if (status != 200) { why = "the serve answered " + std::to_string(status) + ": " + body; return false; }
       sproutd::Json apps; if (!parse(apps, false)) { why = "the apps answer was not JSON"; return false; }
       std::map<std::string,Sample> by_id;
       for(const auto& a:apps.a){Sample r;const auto* id=field(a,"id");const auto* st=field(a,"state");const auto* pid=field(a,"pid");r.id=id?id->s:"?";r.state=st?st->s:"?";r.pid=pid&&pid->type==sproutd::Json::Num?(long)pid->n:-1;by_id[r.id]=r;}
-      if (!call("GET", "/stats", false, true)) { why = call_error("stats"); return false; }
+      if (!call("GET", "/stats", false, false, true)) { why = call_error("stats"); return false; }
       if (status != 200) { why = "the serve answered " + std::to_string(status) + ": " + body; return false; }
       sproutd::Json counters; if (!parse(counters, false)) { why = "the stats answer was not JSON"; return false; }
       const auto* epoch=field(counters,"epoch");const std::string current_epoch=epoch?epoch->s:"";if(!previous_epoch.empty()&&previous_epoch!=current_epoch)previous.clear();previous_epoch=current_epoch;
