@@ -2050,8 +2050,6 @@ static int client_main(const std::string& command, int argc, char** argv) {
     std::vector<Sample> rows;long launcher=-1,daemon_pid=-1,total_kib=-1;int awake=0;
     const char* term = getenv("TERM");
     const bool stream = !no_stream && isatty(STDOUT_FILENO) && (!term || std::string(term) != "dumb");
-    std::vector<Sample> rows;long launcher=-1,daemon_pid=-1,total_kib=-1;int awake=0;
-    const bool stream = !no_stream && isatty(STDOUT_FILENO);
     if(!stream){
       std::string why;
       const double first=mono();
