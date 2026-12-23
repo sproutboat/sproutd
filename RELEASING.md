@@ -221,6 +221,14 @@ Delete the tag, the release, the branch and the secret afterwards.
 The install-and-serve part of that is also run on every ready pull request, on both architectures and with no tag: `ci.yml` packs the release files
 (`scripts/stage-release.sh`, `build/kit.ts`), checks them (`scripts/check-release.sh`), and `test/release-pack-smoke.ts` installs them with
 `scripts/install.sh` from a local web server, compiles an app with the installed kit and serves it with the installed daemon, on a runner of the architecture of the files.
+It compiles and serves three times, each from a fresh build cache: with the pinned Bun on `PATH`, with the newest Bun release on `PATH`, and with no `bun` on `PATH`.
+
+`Bun drift` (`test/bun-drift.ts`) compiles one app with the packed x86-64 kit on the pinned Bun and on the newest Bun release and fails when
+the generated source or the Porffor output differs. One difference is allowed, in its exact form: Bun 1.4.5 writes the non-ASCII characters of
+Porffor's String.raw Intl polyfill as `\uXXXX` and later Buns do not, so the names Porffor gives that polyfill's anonymous functions (by
+source offset) differ. The allowance is computed from the polyfill text each Bun produces, and the check proves on every run that it refuses
+deliberate differences. It is not a required check. When it turns red after a Bun release, kits built on the pinned Bun would refuse compiles
+run on that Bun in a new way; read its log before moving the pin.
 
 The release files are also attested: the build records SLSA provenance with
 `actions/attest-build-provenance`, and `gh attestation verify` (GitHub CLI, signed in to GitHub) checks a
