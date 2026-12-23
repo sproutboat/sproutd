@@ -16,6 +16,9 @@ int main(int argc,char** argv){
   using namespace appstats;
   check(request_rate(10,16,2.0)==3.0 && request_rate(16,10,2.0)==0.0 && request_rate(10,12,0.0)==0.0,"request rate uses monotonic sample interval");
   check(request_rate_text(2.26)=="2.3" && request_rate_text(0)=="0.0","request rate formatting");
+  check(cpu_percent(100,150,100.0,1.0)==50.0 && cpu_percent(0,250,100.0,1.0)==250.0 && cpu_percent(100,100,100.0,2.0)==0.0 && cpu_percent(0,50,100.0,2.0)==25.0,"cpu percent is the CPU time gained over the time between two reads");
+  check(cpu_percent(150,100,100.0,1.0)==-1.0 && cpu_percent(-1,100,100.0,1.0)==-1.0 && cpu_percent(0,100,100.0,0.0)==-1.0 && cpu_percent(0,100,0.0,1.0)==-1.0,"cpu percent has no figure without two usable reads");
+  check(cpu_percent_text(12.34)=="12.3%" && cpu_percent_text(0)=="0.0%" && cpu_percent_text(250)=="250.0%" && cpu_percent_text(-1)=="-","cpu percent formatting");
   // Buckets: at or under the bound is in the bucket; 0.5 ms is bucket 0, just over is 1, over 10 s is the last.
   check(bucket(0)==0 && bucket(500)==0 && bucket(501)==1 && bucket(1000)==1 && bucket(2000)==2,"low buckets");
   check(bucket(5000)==3 && bucket(25000)==5 && bucket(10000000)==13 && bucket(10000001)==14,"high buckets");

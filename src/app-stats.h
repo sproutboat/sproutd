@@ -23,6 +23,16 @@ inline std::string request_rate_text(double rate){
   char b[32];snprintf(b,sizeof(b),"%.1f",rate);return b;
 }
 
+// CPU % of one worker between two reads of its CPU time (clock ticks at HZ a second): 100 is one core busy for the whole time, more is possible.
+// -1 when there is no figure: no earlier read, no time between the reads, or a count that went down (another process).
+inline double cpu_percent(long long before,long long after,double hz,double seconds){
+  return hz>0 && seconds>0 && before>=0 && after>=before ? (double)(after-before)/hz/seconds*100.0 : -1.0;
+}
+inline std::string cpu_percent_text(double percent){
+  if(percent<0)return "-";
+  char b[32];snprintf(b,sizeof(b),"%.1f%%",percent);return b;
+}
+
 constexpr int STATUS=6;     // [no status, 1xx, 2xx, 3xx, 4xx, 5xx]; "no status" is a client that left before an answer
 constexpr int OUTCOMES=9;   // [ok, exception, exceededCpu, exceededWallTime, canceled, rateLimited, suspended, unavailable, queueFull]
 constexpr int BUCKETS=15;   // upper bounds 0.5, 1, 2, 5, 10, 25, 50, 100, 250, 500 ms, 1, 2.5, 5, 10 s, and everything above

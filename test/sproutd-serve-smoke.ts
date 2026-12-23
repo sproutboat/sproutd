@@ -225,22 +225,61 @@ try {
   const helloStats = statsAfterWake.json?.apps?.find((a: any) => a.id === "hello");
   check("GET /stats returns per-app counters and request_wakes_60s", statsAfterWake.status === 200 && typeof statsAfterWake.json?.epoch === "string" && typeof statsAfterWake.json?.rev === "number" && Array.isArray(statsAfterWake.json?.apps) && typeof helloStats?.request_wakes_60s === "number", statsAfterWake.text.slice(0, 300));
   check("request_wakes_60s increases after a real HTTP request starts a sleeping worker", helloAsleep && statsWakeResponse.status === 200 && statsWakeCounted && (helloStats?.request_wakes_60s ?? 0) > helloStatsBefore, `${helloAsleep} ${statsWakeResponse.status} ${helloStatsBefore} -> ${helloStats?.request_wakes_60s}`);
+  const STATS_HEADER = /^APP +STATE +PID +CPU % +MEMORY \/ LIMIT +REQUESTS\/s +WAKES\/min$/m;
+  const STATS_USAGE = "stats [APP...] [--no-stream | --json | --format json] [-a] [-w]";
   const statsCli = cli(s.state, "stats");
-  check("stats CLI piped output falls back to one clean snapshot", statsCli.status === 0 && /^APP +STATE +PID +MEMORY +REQUESTS\/s +WAKES\/min$/m.test(statsCli.stdout) && (statsCli.stdout.match(/^APP /gm) ?? []).length === 1 && !statsCli.stdout.includes("\u001b[") && statsCli.stdout.includes("total (launcher + daemon + fork server +"), statsCli.stdout.slice(0, 400) + statsCli.stderr);
+  check("stats CLI piped output falls back to one clean snapshot", statsCli.status === 0 && STATS_HEADER.test(statsCli.stdout) && (statsCli.stdout.match(/^APP /gm) ?? []).length === 1 && !statsCli.stdout.includes("\u001b[") && statsCli.stdout.includes("total (launcher + daemon + fork server +"), statsCli.stdout.slice(0, 400) + statsCli.stderr);
   // This smoke uses captured pipe output; it does not exercise the TTY streaming screen-clear path.
   const statsDumbTerm = spawnSync(sproutd, ["stats", "--state", s.state], { encoding: "utf8", timeout: 20000, env: { ...process.env, TERM: "dumb" } });
   check("stats CLI prints one snapshot for TERM=dumb", statsDumbTerm.status === 0 && !statsDumbTerm.stdout.includes("\u001b[") && (statsDumbTerm.stdout.match(/^APP /gm) ?? []).length === 1, statsDumbTerm.stdout.slice(0, 300) + statsDumbTerm.stderr);
   const statsSnapshot = cli(s.state, "stats", "--no-stream");
-  check("stats --no-stream prints one clean snapshot and exits", statsSnapshot.status === 0 && /^APP +STATE +PID +MEMORY +REQUESTS\/s +WAKES\/min$/m.test(statsSnapshot.stdout) && (statsSnapshot.stdout.match(/^APP /gm) ?? []).length === 1 && !statsSnapshot.stdout.includes("\u001b["), statsSnapshot.stdout.slice(0, 300) + statsSnapshot.stderr);
+  check("stats --no-stream prints one clean snapshot and exits", statsSnapshot.status === 0 && STATS_HEADER.test(statsSnapshot.stdout) && (statsSnapshot.stdout.match(/^APP /gm) ?? []).length === 1 && !statsSnapshot.stdout.includes("\u001b["), statsSnapshot.stdout.slice(0, 300) + statsSnapshot.stderr);
   // The STATE column has one fixed width (the longest state, "restarting"), so a state first shown as "asleep" cannot move the columns to its right.
   const statsHeader = statsSnapshot.stdout.split("\n").find((l) => /^APP +STATE /.test(l)) ?? "";
   const stateAt = statsHeader.indexOf("STATE");
   const statsRows = statsSnapshot.stdout.split("\n").slice(1).filter((l) => l && !l.startsWith("total ("));
-  check("stats STATE column has a fixed width that fits every state", /^APP +STATE {10}PID +MEMORY +REQUESTS\/s +WAKES\/min$/.test(statsHeader) && statsRows.length > 0 && statsRows.every((l) => ["awake", "asleep", "waking", "restarting", "suspended", "dead"].includes(l.slice(stateAt, stateAt + 10).trim()) && l.slice(stateAt + 10, stateAt + 12) === "  "), statsSnapshot.stdout.slice(0, 400));
+  check("stats STATE column has a fixed width that fits every state", /^APP +STATE {10}PID +CPU % +MEMORY \/ LIMIT +REQUESTS\/s +WAKES\/min$/.test(statsHeader) && statsRows.length > 0 && statsRows.every((l) => ["awake", "asleep", "waking", "restarting", "suspended", "dead"].includes(l.slice(stateAt, stateAt + 10).trim()) && l.slice(stateAt + 10, stateAt + 12) === "  "), statsSnapshot.stdout.slice(0, 400));
   const watchStats = [["-w"], ["--watch"], ["-w", "--no-stream"], ["--no-stream", "--watch"]].map((a) => cli(s.state, "stats", ...a));  // piped, so each prints one snapshot
-  check("stats accepts -w and --watch and ignores them", watchStats.every((r) => r.status === 0 && /^APP +STATE +PID +MEMORY +REQUESTS\/s +WAKES\/min$/m.test(r.stdout) && (r.stdout.match(/^APP /gm) ?? []).length === 1 && !r.stdout.includes("\u001b[")), watchStats.map((r) => r.stdout.slice(0, 200) + r.stderr).join("|"));
+  check("stats accepts -w and --watch and ignores them", watchStats.every((r) => r.status === 0 && STATS_HEADER.test(r.stdout) && (r.stdout.match(/^APP /gm) ?? []).length === 1 && !r.stdout.includes("\u001b[")), watchStats.map((r) => r.stdout.slice(0, 200) + r.stderr).join("|"));
   const badStats = cli(s.state, "stats", "--unknown");
-  check("stats with an unknown option shows the updated usage", badStats.status === 2 && badStats.stderr.includes("stats [--no-stream]"), badStats.stderr);
+  check("stats with an unknown option shows the updated usage", badStats.status === 2 && badStats.stderr.includes(STATS_USAGE), badStats.stderr);
+  // CPU %, MEMORY / LIMIT, picking apps, JSON. The stand-in app is woken just before each read and the reap delay is 1.5 s, so it is awake for both of the two reads
+  // (about a second apart); the checks try again when it was reaped in between. An app with no worker has no PID, CPU or memory, whichever way it is shown.
+  const statsRun = async (ok: (out: any) => boolean, ...args: string[]) => {
+    let last: any = null;
+    for (let i = 0; i < 6; i++) {
+      await g("hello.test", "/pid");
+      const r = cli(s.state, "stats", ...args);
+      let json: any = null;
+      try { json = JSON.parse(r.stdout); } catch {}
+      last = { r, json };
+      if (ok(last)) return last;
+    }
+    return last;
+  };
+  const helloAwake = (o: any) => o.json?.apps?.find((a: any) => a.id === "hello")?.state === "awake";
+  const statsText = await statsRun((o) => /^hello +awake /m.test(o.r.stdout), "--no-stream");
+  const textRows = statsText.r.stdout.split("\n").filter((l: string) => l && !/^APP /.test(l) && !l.startsWith("total ("));
+  const awakeRow = /^\S+ +awake +\d+ +\d+\.\d% +\d+\.\d MiB \/ +32 MiB +\d+\.\d +\d+$/;
+  const asleepRow = /^\S+ +asleep +\d+\.\d +\d+$/;
+  check("stats rows: an awake app has PID, CPU % and MEMORY / LIMIT (the --memory-mb limit), an asleep one has none of them, and every app is listed", STATS_HEADER.test(statsText.r.stdout) && textRows.length === 6 && textRows.every((l: string) => / awake /.test(l) ? awakeRow.test(l) : / asleep /.test(l) ? asleepRow.test(l) : true) && textRows.some((l: string) => awakeRow.test(l)), statsText.r.stdout.slice(0, 700) + statsText.r.stderr);
+  const statsJson = await statsRun(helloAwake, "--json");
+  const jsonApps: any[] = statsJson.json?.apps ?? [];
+  const jsonHello = jsonApps.find((a) => a.id === "hello");
+  const jsonKeys = ["id", "state", "pid", "cpu_percent", "pss_kib", "limit_kib", "requests_per_s", "request_wakes_60s"];
+  check("stats --json prints one JSON snapshot and exits: every app, the documented fields, numbers for a worker and null for an app with none (limit_kib is null for an app that never woke)", statsJson.r.status === 0 && statsJson.r.stdout.trim().split("\n").length === 1 && !statsJson.r.stdout.includes("\u001b[") && jsonApps.length === 6 && jsonApps.every((a) => jsonKeys.every((k) => k in a) && Object.keys(a).length === jsonKeys.length && typeof a.requests_per_s === "number" && typeof a.request_wakes_60s === "number" && (a.state === "awake" ? typeof a.pid === "number" && typeof a.cpu_percent === "number" && a.cpu_percent >= 0 && a.pss_kib > 0 && a.limit_kib === 32768 : a.state === "asleep" ? a.pid === null && a.cpu_percent === null && a.pss_kib === null && (a.limit_kib === null || typeof a.limit_kib === "number") : true)) && helloAwake(statsJson) && typeof statsJson.json.awake === "number" && typeof statsJson.json.memory?.pss_kib === "number" && statsJson.json.interval_s >= 0.9, statsJson.r.stdout.slice(0, 500) + statsJson.r.stderr);
+  const statsFormat = await statsRun(helloAwake, "--format", "json");
+  const statsFormatEq = await statsRun(helloAwake, "--format=json", "--no-stream");
+  check("stats --format json and --format=json print the same document shape as --json", [statsFormat, statsFormatEq].every((o) => o.r.status === 0 && o.json?.apps?.length === 6 && jsonKeys.every((k) => k in o.json.apps[0]) && typeof o.json.interval_s === "number"), statsFormat.r.stdout.slice(0, 300) + statsFormatEq.r.stdout.slice(0, 300));
+  const badFormat = cli(s.state, "stats", "--format", "table"), noFormat = cli(s.state, "stats", "--format"), yamlFormat = cli(s.state, "stats", "--format=yaml");
+  check("any --format value but json is an error that prints no table", [badFormat, noFormat, yamlFormat].every((r) => r.status === 2 && r.stdout === "" && r.stderr.includes("--format takes json")) && badFormat.stderr.includes("'table'"), badFormat.stderr + noFormat.stderr + yamlFormat.stderr);
+  const picked = await statsRun((o) => helloAwake(o), "hello", "--json");
+  const pickedTwo = cli(s.state, "stats", "blog", "hello", "--no-stream");
+  check("stats NAME... lists only the apps named, in the usual order", picked.json?.apps?.length === 1 && picked.json.apps[0].id === "hello" && pickedTwo.status === 0 && pickedTwo.stdout.split("\n").filter((l) => /^(blog|hello) /.test(l)).length === 2 && !/^(plain|shared|docs) /m.test(pickedTwo.stdout) && pickedTwo.stdout.includes("total (launcher + daemon + fork server +"), picked.r.stdout.slice(0, 300) + pickedTwo.stdout.slice(0, 400));
+  const unknownStats = cli(s.state, "stats", "hello", "nope"), unknownJson = cli(s.state, "stats", "nope", "--json"), unknownLogs = cli(s.state, "logs", "nope");
+  check("stats with an unknown app name prints the same 'no app named' error and exit code as logs", unknownStats.status === unknownLogs.status && unknownStats.status === 1 && unknownJson.status === 1 && [unknownStats, unknownJson].every((r) => r.stdout === "" && r.stderr.includes("no app named nope") && r.stderr.includes("next: sproutd list")) && unknownLogs.stderr.includes("no app named nope"), unknownStats.stderr + unknownJson.stderr + unknownLogs.stderr);
+  const statsAll = [cli(s.state, "stats", "-a", "--no-stream"), cli(s.state, "stats", "-a", "hello", "--json")];
+  check("stats -a is accepted and does nothing", statsAll[0].status === 0 && STATS_HEADER.test(statsAll[0].stdout) && (statsAll[0].stdout.match(/^APP /gm) ?? []).length === 1 && statsAll[1].status === 0 && JSON.parse(statsAll[1].stdout).apps.length === 1, statsAll.map((r) => r.stdout.slice(0, 200) + r.stderr).join("|"));
   const apiLogs = await api(s.state, "GET", "/logs/hello?lines=5");
   check("GET /logs/ID: a JSON array", apiLogs.status === 200 && Array.isArray(apiLogs.json), apiLogs.text.slice(0, 200));
   check("an unknown app is 404, a malformed id 400, lines out of range 400", (await api(s.state, "GET", "/logs/nope")).status === 404 && (await api(s.state, "GET", "/logs/a%20b")).status === 400 && (await api(s.state, "GET", "/logs/hello?lines=5000")).status === 400);
@@ -493,7 +532,7 @@ try {
   const help = spawnSync(sproutd, ["serve", "-h"], { encoding: "utf8", timeout: 20000 });
   const helpAll = spawnSync(sproutd, ["serve", "--help"], { encoding: "utf8", timeout: 20000 }).stdout === help.stdout && spawnSync(sproutd, ["-h"], { encoding: "utf8", timeout: 20000 }).stdout === help.stdout;
   const fieldsInHelp = ["Static assets", "kv_namespaces", "d1_databases", "r2_buckets", "durable_objects", "queues", "triggers", "compatibility_date", "observability", "assets", "workflows", "services", "analytics_engine_datasets"];
-  check("serve -h (and --help, and sproutd -h) prints the stats command, options, readiness and stopping, every wrangler field and the caveats, and exits 0", help.status === 0 && helpAll && fieldsInHelp.every((n) => help.stdout.includes(n)) && ["stats [--no-stream]", "--experimental", "--socket-addr", "--data-dir", "--shutdown-delay-ms", "GET /ready", "SIGTERM", "Binding caveats", "any other field is an error"].every((n) => help.stdout.includes(n)), help.stdout.slice(0, 300) + help.stderr);
+  check("serve -h (and --help, and sproutd -h) prints the stats command, options, readiness and stopping, every wrangler field and the caveats, and exits 0", help.status === 0 && helpAll && fieldsInHelp.every((n) => help.stdout.includes(n)) && ["stats [APP...] [--no-stream | --json | --format json] [-a] [-w]", "--experimental", "--socket-addr", "--data-dir", "--shutdown-delay-ms", "GET /ready", "SIGTERM", "Binding caveats", "any other field is an error"].every((n) => help.stdout.includes(n)), help.stdout.slice(0, 300) + help.stderr);
   check("serve -h does not need a TARGET or a runtime, and writes nothing to stderr", help.stderr === "");
 
   const root = join(scratch, "apps-f");

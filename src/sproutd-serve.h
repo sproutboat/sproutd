@@ -3,7 +3,7 @@
 //
 //   sproutd serve TARGET... [--listen [HOST:]PORT | -s http=[HOST|*]:PORT] [--state DIR | --data-dir DIR] [--runtime DIR] [--reap-ms N] [--memory-mb N]
 //                           [--cpu-ms N] [--wall-ms N] [--rescan-ms N] [--remove-grace-ms N] [--shutdown-delay-ms N] [--experimental] [-w] [-h]
-//   sproutd status | health | list [--verbose | --json] | stats [--no-stream] [-w] | isolation | logs ID [LINES] | tail ID... | reload [ID] | token [--state DIR]
+//   sproutd status | health | list [--verbose | --json] | stats [APP...] [--no-stream | --json | --format json] [-a] [-w] | isolation | logs ID [LINES] | tail ID... | reload [ID] | token [--state DIR]
 //   sproutd service install [--listen [HOST:]PORT] | uninstall | status
 //
 // TARGET is a wrangler.json, wrangler.jsonc or wrangler.toml (one app; a TOML file is read through the JSON copy the build writes beside the module), a directory holding one (one app), or a directory of such directories (an apps folder, watched). An app is
@@ -1227,7 +1227,7 @@ struct Serve {
 static void usage() {
   fprintf(stderr,
     "usage: sproutd serve [options] TARGET...   (sproutd serve -h lists every option and every wrangler field)\n"
-    "       sproutd status | health | list [--verbose | --json] | stats [--no-stream] [-w] | isolation | logs ID [LINES] | tail ID... | reload [ID] | token [--state DIR]\n"
+    "       sproutd status | health | list [--verbose | --json] | stats [APP...] [--no-stream | --json | --format json] [-a] [-w] | isolation | logs ID [LINES] | tail ID... | reload [ID] | token [--state DIR]\n"
     "       sproutd service install [--listen [HOST:]PORT] | uninstall | status\n"
     "TARGET: a wrangler.json, wrangler.jsonc or wrangler.toml, a directory with one, or a directory of app directories (watched). Apps are compiled ahead of time (module.so).\n"
     "Listens on 127.0.0.1:8787 unless -s http=ADDR or --listen says otherwise (a public address needs a proxy in front for HTTPS).\n");
@@ -1266,7 +1266,7 @@ static std::string help_text() {
     "\n"
     "Usage:\n"
     "  sproutd serve [options] TARGET...\n"
-    "  sproutd status | health | list [--verbose | --json] | stats [--no-stream] [-w] | isolation | logs ID [LINES] | tail ID... | reload [ID] | token [--state DIR]\n"
+    "  sproutd status | health | list [--verbose | --json] | stats [APP...] [--no-stream | --json | --format json] [-a] [-w] | isolation | logs ID [LINES] | tail ID... | reload [ID] | token [--state DIR]\n"
     "  sproutd service install [--listen [HOST:]PORT] | uninstall | status\n"
     "\n"
     "TARGET is a wrangler.json, wrangler.jsonc or wrangler.toml, a directory holding one, or a directory of such directories (an apps folder, watched).\n"
@@ -1278,6 +1278,10 @@ static std::string help_text() {
     "\n"
     "sproutd list prints APP, STATE, PID and MEMORY (PSS in MiB) for each app and a total. --verbose adds each app's version, its own port (dev.port) and hostnames and a closing\n"
     "'ok N' line (SPROUTD_VERBOSE=1 does the same); --json prints one JSON document with every field.\n"
+    "\n"
+    "sproutd stats shows one row for each app (or for the APPs named): STATE, PID, CPU %, MEMORY / LIMIT (PSS in MiB over the app's memory limit), REQUESTS/s and WAKES/min (worker starts\n"
+    "that a request caused in the last 60 seconds), and a total. On a terminal it refreshes every second until Ctrl-C; --no-stream, output that is not a terminal, --json and --format json\n"
+    "read twice, one second apart, print one snapshot and exit. An app with no worker has no PID, CPU or memory. -a and -w (--watch) are accepted and do nothing.\n"
     "\n"
     "Options:\n"
     "  -s, --socket-addr http=ADDR        Serve on ADDR, as in -s http=*:8080: HOST:PORT, :PORT or PORT, '*' for every interface\n"
@@ -1873,6 +1877,26 @@ static long pss_kib(long pid) {
   return -1;
 }
 
+// The CPU time a process has used (utime + stime, in clock ticks, every thread of it) from /proc/PID/stat; -1 when it cannot be read.
+static long long cpu_ticks(long pid) {
+  std::string st;
+  if (pid <= 0 || !read_file("/proc/" + std::to_string(pid) + "/stat", st, 16384)) return -1;
+  const size_t close_paren = st.rfind(')');  // the name in parentheses may hold anything; the fields follow the last one
+  if (close_paren == std::string::npos) return -1;
+  const char* p = st.c_str() + close_paren + 1;  // " S PPID ..." : state is field 3, utime and stime are fields 14 and 15
+  for (int field = 3; field < 14; field++) {
+    while (*p == ' ') p++;
+    while (*p && *p != ' ') p++;
+  }
+  char* end = nullptr;
+  const long long user = strtoll(p, &end, 10);
+  if (end == p) return -1;
+  const char* q = end;
+  const long long sys = strtoll(q, &end, 10);
+  if (end == q) return -1;
+  return user + sys;
+}
+
 // ROOT and every process under it (the launcher, the daemon, the fork server, the workers), by the parent links in /proc/*/stat.
 static std::vector<long> process_tree(long root) {
   std::map<long, std::vector<long>> kids;
@@ -1998,10 +2022,29 @@ static int client_main(const std::string& command, int argc, char** argv) {
     return 0;
   }
   if (command == "stats") {
-    bool no_stream = false;
-    for (const auto& r : rest) { if (r == "--no-stream") no_stream = true; else if (r == "-w" || r == "--watch") {} else { usage(); return 2; } }  // -w and --watch: accepted and ignored, as for serve (the live view is the default)
-    struct Sample { std::string id, state; long pid=-1, kib=-1; uint64_t req=0, wakes=0; double rate=0; };
+    // sproutd stats [APP...] [--no-stream | --json | --format json] [-a] [-w]
+    bool no_stream = false, json = as_json;
+    std::vector<std::string> names;
+    for (size_t i = 0; i < rest.size(); i++) {
+      const std::string& r = rest[i];
+      if (r == "--no-stream") no_stream = true;
+      else if (r == "-w" || r == "--watch" || r == "-a") {}  // accepted and ignored: the live view is the default, and every app is always listed
+      else if (r == "--format" || !r.compare(0, 9, "--format=")) {
+        const std::string value = r == "--format" ? (i + 1 < rest.size() ? rest[++i] : "") : r.substr(9);
+        if (value != "json") { fprintf(stderr, "sproutd: --format takes json (the only format stats prints besides the table), not '%s'\n", value.c_str()); return 2; }
+        json = true;
+      }
+      else if (!r.empty() && r[0] != '-') names.push_back(r);
+      else { usage(); return 2; }
+    }
+    if (json) no_stream = true;  // JSON is one snapshot
+    const std::set<std::string> wanted(names.begin(), names.end());
+    struct Sample { std::string id, state; long pid=-1, kib=-1, limit_kib=-1; uint64_t req=0, wakes=0; double rate=0, cpu=-1; };
+    struct CpuMark { long pid; long long ticks; double at; };
+    const double hz = (double)sysconf(_SC_CLK_TCK);
     std::map<std::string,uint64_t> previous;std::string previous_epoch;
+    std::map<std::string,CpuMark> cpu_marks;
+    bool names_checked = false;std::string unknown;
     auto snapshot = [&](std::vector<Sample>& rows, long& launcher, long& daemon_pid, long& total_kib, int& awake, double elapsed, std::string& why)->bool {
       if (!call("GET", "/status", false, false, true)) { why = call_error("status"); return false; }
       if (status != 200) { why = "the serve answered " + std::to_string(status) + ": " + body; return false; }
@@ -2014,32 +2057,63 @@ static int client_main(const std::string& command, int argc, char** argv) {
       sproutd::Json apps; if (!parse(apps, false)) { why = "the apps answer was not JSON"; return false; }
       std::map<std::string,Sample> by_id;
       for(const auto& a:apps.a){Sample r;const auto* id=field(a,"id");const auto* st=field(a,"state");const auto* pid=field(a,"pid");r.id=id?id->s:"?";r.state=st?st->s:"?";r.pid=pid&&pid->type==sproutd::Json::Num?(long)pid->n:-1;by_id[r.id]=r;}
+      // The names asked for are checked once, against the first answer; an app removed later just leaves the table.
+      if(!names_checked){for(const auto& n:names)if(!by_id.count(n)){unknown=n;why="no app named "+n;return false;}names_checked=true;}
       if (!call("GET", "/stats", false, false, true)) { why = call_error("stats"); return false; }
       if (status != 200) { why = "the serve answered " + std::to_string(status) + ": " + body; return false; }
       sproutd::Json counters; if (!parse(counters, false)) { why = "the stats answer was not JSON"; return false; }
       const auto* epoch=field(counters,"epoch");const std::string current_epoch=epoch?epoch->s:"";if(!previous_epoch.empty()&&previous_epoch!=current_epoch)previous.clear();previous_epoch=current_epoch;
       const auto* stat_apps=field(counters,"apps");
-      if(stat_apps)for(const auto& a:stat_apps->a){const auto* id=field(a,"id");const auto* c=field(a,"c");const auto* req=c?field(*c,"req"):nullptr;const auto* wakes=field(a,"request_wakes_60s");if(!id)continue;auto it=by_id.find(id->s);if(it==by_id.end())continue;Sample& r=it->second;r.req=req&&req->type==sproutd::Json::Num?(uint64_t)req->n:0;r.wakes=wakes&&wakes->type==sproutd::Json::Num?(uint64_t)wakes->n:0;auto old=previous.find(r.id);r.rate=old!=previous.end()?appstats::request_rate(old->second,r.req,elapsed):0;}
+      if(stat_apps)for(const auto& a:stat_apps->a){
+        const auto* id=field(a,"id");const auto* c=field(a,"c");const auto* req=c?field(*c,"req"):nullptr;const auto* wakes=field(a,"request_wakes_60s");const auto* lim=field(a,"lim");
+        if(!id)continue;auto it=by_id.find(id->s);if(it==by_id.end())continue;Sample& r=it->second;
+        r.req=req&&req->type==sproutd::Json::Num?(uint64_t)req->n:0;r.wakes=wakes&&wakes->type==sproutd::Json::Num?(uint64_t)wakes->n:0;
+        r.limit_kib=lim&&lim->type==sproutd::Json::Num&&lim->n>0?(long)((uint64_t)lim->n>>10):-1;  // the app's memory limit, in bytes in the answer
+        auto old=previous.find(r.id);r.rate=old!=previous.end()?appstats::request_rate(old->second,r.req,elapsed):0;
+      }
       rows.clear();for(auto& kv:by_id)rows.push_back(kv.second);
       for(const auto& r:rows)previous[r.id]=r.req;
       std::set<long> pids;if(launcher>0)for(long p:process_tree(launcher))pids.insert(p);if(daemon_pid>0)pids.insert(daemon_pid);for(const auto& r:rows)if(r.pid>0)pids.insert(r.pid);
       total_kib=-1;for(long p:pids){long k=pss_kib(p);if(k>=0){if(total_kib<0)total_kib=0;total_kib+=k;}}
-      awake=0;for(auto& r:rows){if(r.state=="awake")awake++;if(r.pid>0)r.kib=pss_kib(r.pid);}
+      awake=0;
+      for(auto& r:rows){
+        if(r.state=="awake")awake++;
+        if(r.pid<=0){cpu_marks.erase(r.id);continue;}
+        r.kib=pss_kib(r.pid);
+        // CPU % is the change in the worker's CPU time (utime + stime in /proc) over the time between two reads of the same worker. No earlier read of this
+        // worker (the first read, or it woke or restarted in between) means no figure, not 0.
+        const long long ticks=cpu_ticks(r.pid);const double at=mono();
+        auto m=cpu_marks.find(r.id);
+        if(ticks>=0&&m!=cpu_marks.end()&&m->second.pid==r.pid)r.cpu=appstats::cpu_percent(m->second.ticks,ticks,hz,at-m->second.at);
+        if(ticks>=0)cpu_marks[r.id]=CpuMark{r.pid,ticks,at};else cpu_marks.erase(r.id);
+      }
+      // The total and the awake count are the serve's; only the rows are picked.
+      if(!wanted.empty())rows.erase(std::remove_if(rows.begin(),rows.end(),[&](const Sample& r){return !wanted.count(r.id);}),rows.end());
       return true;
     };
+    auto failed = [&](const std::string& why) {
+      if (!unknown.empty()) { client_error(why, "", "sproutd list"); return 1; }
+      return fail(why);
+    };
+    auto limit_text = [](long kib) { return std::to_string(kib >> 10) + " MiB"; };
     auto render = [&](const std::vector<Sample>& rows,long launcher,long daemon_pid,long total_kib,int awake,bool clear){
+      (void)launcher;(void)daemon_pid;
       std::string out;
       const char* eol = clear ? "\033[K\n" : "\n";
       if(clear)out+="\033[H";
       size_t app_width=3;
       const int state_width=10;  // fits every state, "restarting" being the longest, so the columns to its right do not move when an app first sleeps
       for(const auto& r:rows)app_width=std::max(app_width,r.id.size());
-      char line[512];
-      snprintf(line,sizeof(line),"%-*s  %-*s  %6s  %8s  %10s  %9s",(int)app_width,"APP",state_width,"STATE","PID","MEMORY","REQUESTS/s","WAKES/min");
+      char line[1024];
+      snprintf(line,sizeof(line),"%-*s  %-*s  %6s  %7s  %21s  %10s  %9s",(int)app_width,"APP",state_width,"STATE","PID","CPU %","MEMORY / LIMIT","REQUESTS/s","WAKES/min");
       out+=line;out+=eol;
       for(const auto& r:rows){
         const std::string rate=appstats::request_rate_text(r.rate);
-        snprintf(line,sizeof(line),"%-*s  %-*s  %6s  %8s  %10s  %9llu",(int)app_width,r.id.c_str(),state_width,r.state.c_str(),r.pid>0?std::to_string(r.pid).c_str():"",r.kib>=0?mib_text(r.kib).c_str():r.pid>0?"n/a":"",rate.c_str(),(unsigned long long)r.wakes);
+        // An app with no worker has no PID, CPU or memory to show: those cells stay empty, as in `sproutd list`.
+        const std::string cpu=r.pid>0?appstats::cpu_percent_text(r.cpu):"";
+        char mem[96]="";
+        if(r.pid>0){const std::string used=r.kib>=0?mib_text(r.kib):"n/a";if(r.limit_kib>=0)snprintf(mem,sizeof(mem),"%10s / %-8s",used.c_str(),limit_text(r.limit_kib).c_str());else snprintf(mem,sizeof(mem),"%10s",used.c_str());}
+        snprintf(line,sizeof(line),"%-*s  %-*s  %6s  %7s  %-21s  %10s  %9llu",(int)app_width,r.id.c_str(),state_width,r.state.c_str(),r.pid>0?std::to_string(r.pid).c_str():"",cpu.c_str(),mem,rate.c_str(),(unsigned long long)r.wakes);
         out+=line;out+=eol;
       }
       snprintf(line,sizeof(line),"total (launcher + daemon + fork server + %d awake apps): %s",awake,total_kib>=0?mib_text(total_kib).c_str():"unknown");
@@ -2048,20 +2122,36 @@ static int client_main(const std::string& command, int argc, char** argv) {
       fwrite(out.data(),1,out.size(),stdout);
       fflush(stdout);
     };
+    // One JSON document: {"apps":[{"id","state","pid","cpu_percent","pss_kib","limit_kib","requests_per_s","request_wakes_60s"}],"awake":N,"memory":{"pss_kib":N},"interval_s":S}.
+    // pid, cpu_percent and pss_kib are null for an app with no worker; limit_kib is null when the serve did not give one.
+    auto render_json = [&](const std::vector<Sample>& rows,long total_kib,int awake,double interval){
+      std::string out="{\"apps\":[";
+      for(size_t i=0;i<rows.size();i++){
+        const Sample& r=rows[i];
+        out+=std::string(i?",":"")+"{\"id\":"+Serve::jstr(r.id)+",\"state\":"+Serve::jstr(r.state)+",\"pid\":"+(r.pid>0?std::to_string(r.pid):"null")+
+          ",\"cpu_percent\":"+(r.pid>0&&r.cpu>=0?appstats::request_rate_text(r.cpu):"null")+",\"pss_kib\":"+(r.pid>0&&r.kib>=0?std::to_string(r.kib):"null")+
+          ",\"limit_kib\":"+(r.limit_kib>=0?std::to_string(r.limit_kib):"null")+",\"requests_per_s\":"+appstats::request_rate_text(r.rate)+",\"request_wakes_60s\":"+std::to_string((unsigned long long)r.wakes)+"}";
+      }
+      char tail[96];snprintf(tail,sizeof(tail),",\"interval_s\":%.3f}",interval);
+      out+="],\"awake\":"+std::to_string(awake)+",\"memory\":{\"pss_kib\":"+(total_kib>=0?std::to_string(total_kib):"null")+"}"+tail;
+      printf("%s\n",out.c_str());
+    };
     std::vector<Sample> rows;long launcher=-1,daemon_pid=-1,total_kib=-1;int awake=0;
     const char* term = getenv("TERM");
     const bool stream = !no_stream && isatty(STDOUT_FILENO) && (!term || std::string(term) != "dumb");
     if(!stream){
+      // Rate and CPU need two reads: the first is a baseline, the figures come from the second, one second later. Nothing is guessed from one read.
       std::string why;
       const double first=mono();
-      if(!snapshot(rows,launcher,daemon_pid,total_kib,awake,0,why))return fail(why);
+      if(!snapshot(rows,launcher,daemon_pid,total_kib,awake,0,why))return failed(why);
       usleep(1000000);
       const double second=mono();
-      if(!snapshot(rows,launcher,daemon_pid,total_kib,awake,second-first,why))return fail(why);
-      render(rows,launcher,daemon_pid,total_kib,awake,false);return 0;
+      if(!snapshot(rows,launcher,daemon_pid,total_kib,awake,second-first,why))return failed(why);
+      if(json)render_json(rows,total_kib,awake,second-first);else render(rows,launcher,daemon_pid,total_kib,awake,false);
+      return 0;
     }
     double last=mono();
-    for(;;){std::string why;if(!snapshot(rows,launcher,daemon_pid,total_kib,awake,mono()-last,why))return fail(why);last=mono();render(rows,launcher,daemon_pid,total_kib,awake,true);usleep(1000000);}
+    for(;;){std::string why;if(!snapshot(rows,launcher,daemon_pid,total_kib,awake,mono()-last,why))return failed(why);last=mono();render(rows,launcher,daemon_pid,total_kib,awake,true);usleep(1000000);}
   }
   if (command == "list") {
     // Default: APP, STATE, PID and MEMORY (PSS in MiB), and one total line. --verbose adds the version and the hostnames and the closing `ok N`
