@@ -20,7 +20,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Ent
 
 ## [Unreleased]
 
-Upgrading from 2026.12.23 or older: this release has a new runtime generation, so every app compiled by an earlier sproutd needs a rebuild (`sproutd build`, or `sproutboat deploy --host` for a deployed release). Until it is rebuilt, the daemon does not start an app built for the old generation.
+Upgrading from 2026.12.23 or older: this release has a new runtime generation, so every app compiled by an earlier sproutd needs a rebuild. `sproutd serve` on a project folder compiles it again by itself when it starts. An app deployed with `sproutboat deploy --host` is not compiled again: once `sproutd service install` has restarted the service onto this release, the daemon skips it (the journal says `... was built for runtime ABI 95408437; this sproutd runs ABI 21a7f794, so it cannot start here: deploy it again (sproutboat deploy --host)`) and it answers 404 `app not found` until you deploy it again with `sproutboat deploy --host`, which compiles it on the server with this release. An app built with `sproutd build` needs `sproutd build` again.
 
 ### Changed
 
