@@ -661,8 +661,8 @@ cmd_serve() {
   TARGET may also be a project (its wrangler.json, wrangler.jsonc or wrangler.toml, and its source) or a folder of projects: each one whose
   source changed is compiled first (with sproutd's own Bun), into PROJECT/.sproutboat/build/sproutd/. Apps compiled
   already (module.so, wrangler.jsonc, build.json) are served as they are.
-  A project that does not compile is named, and the others are served; a previous build of it is served if it has one. serve
-  exits 1 only when nothing can be served.
+  A project that does not compile is named, and the others are served; a previous build of it is served if it has one. When
+  nothing can be served, serve exits 1, except for a folder of projects: there the daemon starts and waits, as for an empty folder.
   -w, --watch                    Recompile a project when its source changes; a failed compile keeps the last build serving.
                                  A save while a project compiles stops that compile and starts again from the newest
                                  source (other projects keep compiling). Projects compile one at a time, or two when 2.5 GiB of
@@ -714,8 +714,16 @@ EOF
     IFS=$nl
     for t in $targets; do IFS=$IFS_SAVE; if has_prebuilt "$t"; then served=1; fi; IFS=$nl; done
     IFS=$IFS_SAVE
-    # Nothing to serve at all: the errors above say why, and the exit says it to a service manager.
-    [ "$served" = 1 ] || exit 1
+    # Nothing to serve at all. For a project or a wrangler file the errors above say why, and the exit says it to a service manager.
+    # A folder of projects (the service's apps folder) starts the daemon anyway and waits, as an empty folder does: an exit would
+    # have the service manager start serve again and compile the same failing projects every few seconds (sproutd#206).
+    if [ "$served" != 1 ]; then
+      folder=0
+      IFS=$nl
+      for t in $targets; do IFS=$IFS_SAVE; if [ -d "$t" ] && [ "$(kind_of "$t")" = other ]; then folder=1; fi; IFS=$nl; done
+      IFS=$IFS_SAVE
+      [ "$folder" = 1 ] || exit 1
+    fi
     # With no compile kit nothing compiles on a save either: the watch loop is not started, and the line says to serve again.
     if [ -z "$KIT" ]; then watch=0; fi
     if [ "$watch" = 1 ]; then again="it compiles again on the next save"; else again="then run sproutd serve again"; fi

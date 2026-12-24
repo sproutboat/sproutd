@@ -436,16 +436,32 @@ test("a broken project beside a deployed release (current -> releases/TS): the r
   expect(r.err).toContain("sproutd: visits is not served: it did not compile.");
 });
 
-test("nothing to serve: every project broken and none built before exits 1, and the daemon is not started", () => {
+// sproutd#206: a folder where nothing compiled starts the daemon and waits, as an empty folder does. An exit had the service
+// (Restart=on-failure, RestartSec=2) start serve again and compile the same broken projects every 2 s.
+test("a folder where every project is broken and none built before: the daemon starts, and each project is named", () => {
   const l = layout();
   project(join(l.dir, "apps"), "one", "BROKEN");
   project(join(l.dir, "apps"), "two", "BROKEN");
   const r = run(l, ["serve", "./apps"]);
-  expect(r.code).toBe(1);
-  expect(r.out).toBe("");
+  expect(r.code).toBe(0);
+  expect(r.out).toBe("DAEMON sproutd serve ./apps\n");
   expect(r.err).toContain("sproutd: one did not compile:");
   expect(r.err).toContain("sproutd: two did not compile:");
-  expect(r.err).not.toContain("is not served"); // the errors say it, and the exit says it to a service manager
+  expect(r.err).toContain("sproutd: one is not served: it did not compile. Fix the error above; then run sproutd serve again.");
+  expect(r.err).toContain("sproutd: two is not served: it did not compile. Fix the error above; then run sproutd serve again.");
+});
+
+test("nothing to serve from a project or a wrangler file target: exit 1, and the daemon is not started", () => {
+  const l = layout();
+  project(join(l.dir, "apps"), "one", "BROKEN");
+  project(join(l.dir, "apps"), "two", "BROKEN");
+  for (const args of [["serve", "./apps/one"], ["serve", "./apps/one/wrangler.jsonc"], ["serve", "./apps/one", "./apps/two"]]) {
+    const r = run(l, args);
+    expect(r.code).toBe(1);
+    expect(r.out).toBe("");
+    expect(r.err).toContain("sproutd: one did not compile:");
+    expect(r.err).not.toContain("is not served"); // the errors say it, and the exit says it to a service manager
+  }
 });
 
 test("a project with no compile kit is named; a prebuilt app beside it is still served", () => {

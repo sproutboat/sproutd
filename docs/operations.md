@@ -487,7 +487,7 @@ sproutd service status
 - writes `~/.config/systemd/user/sproutd.service`, enables it and starts it;
 - waits until `/ready` answers on the listen address, and prints the paths and the commands below.
 
-The service serves what the install has: with the compiler (the installer's default; `--no-bun` leaves it out), a project folder in `apps` is compiled when the service starts; without it, `apps` holds apps compiled already (`sproutd build` elsewhere, then copy the output).
+The service serves what the install has: with the compiler (the installer's default; `--no-bun` leaves it out), a project folder in `apps` is compiled when the service starts; without it, `apps` holds apps compiled already (`sproutd build` elsewhere, then copy the output). A project that does not compile is named in the journal and not served, and the service keeps running, also when no project compiled. Once it is fixed, `sproutd build` it in `apps` (the running service serves the new build) or restart the service (`systemctl --user restart sproutd`), which compiles it.
 
 The unit (with `%PREFIX%` the absolute prefix):
 
