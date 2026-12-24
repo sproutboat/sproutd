@@ -376,7 +376,8 @@ place() {
 # inside DEST and renamed over the target, and it carries a .sproutd-assets-copy marker: an earlier copy (or an empty
 # folder) is replaced, so a deleted asset does not linger, but a folder sproutd did not make (or a symlink/non-directory
 # parent) is refused, never deleted (with --out . an assets folder named src or dist must not take the user's folder of
-# that name with it). Dot-names and symlinks are skipped, as the compile kit skips them when it bakes the same directory.
+# that name with it). Dot-names and symlinks are skipped, as the compile kit skips them when it bakes the same directory,
+# except a .well-known folder and an .assetsignore file at the root, so DEST is served, or refused, as the project is.
 # Returns 0 when there is nothing to copy (including --out pointing at the project itself) or the copy is in place, 1 when
 # the directory is left for the caller to note (the project folder itself ".", missing, overlapping DEST, or no Bun to read
 # the wrangler file with: a cached build on a serve-only install), and 2 when a copy or the rewrite was tried and failed, or
@@ -462,12 +463,16 @@ copy_assets() {
         } else {
           tmp = fs.mkdtempSync(path.join(destReal, ".sproutd-assets-"));
           const staged = path.join(tmp, "assets");
-          // The kit walk (kit/compile.ts walkAssets): no dot-names at any level, regular files and folders only,
-          // so a .env, a .git or a symlink out of the assets folder is never copied into the output.
+          // The kit walk (kit/compile.ts walkAssets): no dot-names, regular files and folders only, so a .env, a .git or
+          // a symlink out of the assets folder is never copied into the output. Two names at the root are kept, because
+          // the daemon reads them: the .well-known folder, which it serves, and .assetsignore, which it refuses.
           fs.cpSync(source, staged, { recursive: true, filter: (from) => {
             if (from === source) return true;
-            if (path.basename(from).startsWith(".")) return false;
             const st = fs.lstatSync(from);
+            const rootName = path.dirname(from) === source ? path.basename(from) : "";
+            if (rootName === ".well-known") return st.isDirectory();
+            if (rootName === ".assetsignore") return st.isFile();
+            if (path.basename(from).startsWith(".")) return false;
             return st.isDirectory() || st.isFile();
           } });
           fs.writeFileSync(path.join(staged, ".sproutd-assets-copy"), "copied by sproutd build; a rebuild replaces this folder\n");

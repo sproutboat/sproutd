@@ -1601,6 +1601,18 @@ test("root _headers and _redirects directories in an outside assets directory ar
   expect(compiles(l)).toBe(1);
 });
 
+/** The dot-names a copy keeps (a root .well-known folder and .assetsignore file) beside ones it must not. */
+function dotNames(assets: string): { kept: string[]; skipped: string[] } {
+  mkdirSync(join(assets, ".well-known/.private"), { recursive: true });
+  writeFileSync(join(assets, ".well-known/a.txt"), "a");
+  writeFileSync(join(assets, ".well-known/.private/b.txt"), "b");
+  writeFileSync(join(assets, ".assetsignore"), "*.map\n");
+  writeFileSync(join(assets, "css/.assetsignore"), "*.map\n");
+  mkdirSync(join(assets, "css/.well-known"));
+  writeFileSync(join(assets, "css/.well-known/c.txt"), "c");
+  return { kept: [".well-known/a.txt", ".assetsignore"], skipped: [".well-known/.private", "css/.assetsignore", "css/.well-known"] };
+}
+
 test("build --out copies an assets.directory outside the project and rewrites the output wrangler file to name the copy", () => {
   const l = layout();
   const a = sharedAssets(l);
@@ -1612,14 +1624,17 @@ test("build --out copies an assets.directory outside the project and rewrites th
   writeFileSync(join(a.dir, ".git/config"), "[core]\n");
   writeFileSync(join(a.dir, "css/.hidden"), "h");
   symlinkSync(join(a.dir, "css"), join(a.dir, "img/linked-css"));
+  const dots = dotNames(a.dir);
   const r = run(l, ["build", "./mono/app", "--out", "./release/app"]);
   expect(r.code).toBe(0);
   expect(r.err).not.toContain("has static assets");
   expect(readFileSync(join(l.dir, "release/app/shared-assets/index.html"), "utf8")).toBe("<h1>one</h1>");
   expect(readFileSync(join(l.dir, "release/app/shared-assets/_headers"), "utf8")).toContain("X-A: 1");
-  for (const skipped of [".env", ".git", ".hidden", "css/.hidden", "link.html", "img/linked-css"]) {
+  for (const skipped of [".env", ".git", ".hidden", "css/.hidden", "link.html", "img/linked-css", ...dots.skipped]) {
     expect(existsSync(join(l.dir, "release/app/shared-assets", skipped))).toBe(false);
   }
+  // The two dot-names the daemon reads are kept, so the output folder is served, or refused, as the project is.
+  for (const kept of dots.kept) expect(existsSync(join(l.dir, "release/app/shared-assets", kept))).toBe(true);
   // The copy carries the marker that lets a rebuild replace it (and only it).
   expect(existsSync(join(l.dir, "release/app/shared-assets/.sproutd-assets-copy"))).toBe(true);
   expect(readFileSync(join(l.dir, "release/app/shared-assets/css/site.css"), "utf8")).toBe("body{}");
@@ -1687,6 +1702,7 @@ test("build --out copies an assets.directory inside the project at the same rela
   writeFileSync(join(app, "public/css/.hidden"), "h");
   symlinkSync(join(app, "public/index.html"), join(app, "public/link.html"));
   symlinkSync(join(app, "public/css"), join(app, "public/img/linked-css"));
+  const dots = dotNames(join(app, "public"));
   const wranglerText = `{\n  // assets inside the project\n  "name": "app", "main": "src/index.js",\n  "assets": { "directory": "./public", "binding": "ASSETS", },\n}\n`;
   writeFileSync(join(app, "wrangler.jsonc"), wranglerText);
 
@@ -1698,9 +1714,10 @@ test("build --out copies an assets.directory inside the project at the same rela
   expect(readFileSync(join(l.dir, "release/app/public/img/icons/a b.txt"), "utf8")).toBe("icon");
   expect(readFileSync(join(l.dir, "release/app/public/_headers"), "utf8")).toContain("X-A: 1");
   expect(existsSync(join(l.dir, "release/app/public/.sproutd-assets-copy"))).toBe(true);
-  for (const skipped of [".env", ".git", "css/.hidden", "link.html", "img/linked-css"]) {
+  for (const skipped of [".env", ".git", "css/.hidden", "link.html", "img/linked-css", ...dots.skipped]) {
     expect(existsSync(join(l.dir, "release/app/public", skipped))).toBe(false);
   }
+  for (const kept of dots.kept) expect(existsSync(join(l.dir, "release/app/public", kept))).toBe(true);
   // Relative inside path needs no rewrite: the output wrangler file keeps its exact text.
   expect(readFileSync(join(l.dir, "release/app/wrangler.jsonc"), "utf8")).toBe(wranglerText);
 
@@ -1712,6 +1729,14 @@ test("build --out copies an assets.directory inside the project at the same rela
   expect(again.err).not.toContain("has static assets");
   expect(existsSync(join(l.dir, "release/app/public/css/site.css"))).toBe(false);
   expect(readFileSync(join(l.dir, "release/app/public/index.html"), "utf8")).toBe("<h1>two</h1>");
+
+  // A .well-known or .assetsignore that is a symlink is skipped like any other symlink.
+  rmSync(join(app, "public/.well-known"), { recursive: true });
+  rmSync(join(app, "public/.assetsignore"));
+  symlinkSync(join(app, "public/css"), join(app, "public/.well-known"));
+  symlinkSync(join(app, "public/index.html"), join(app, "public/.assetsignore"));
+  expect(run(l, ["build", "./app", "--out", "./release/links"]).code).toBe(0);
+  for (const name of [".well-known", ".assetsignore"]) expect(existsSync(join(l.dir, "release/links/public", name))).toBe(false);
 
   // A nested relative path (./dist/public) is copied to the same nested path under --out.
   mkdirSync(join(app, "dist/public"), { recursive: true });

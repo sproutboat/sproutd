@@ -20,6 +20,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Ent
 
 ## [Unreleased]
 
+### Fixed
+
+- The copy of `assets.directory` that `sproutd build --out DIR` makes now keeps a `.well-known` folder and an `.assetsignore` file at its root (#188). Before, it skipped every dot-name, so `/.well-known/...` answered 404 from the output folder, and an app that `sproutd serve` refuses for its `.assetsignore` was served from there. Other dot-names and symlinks are still left out.
+
 ## [2026.12.23] - 2026-12-23
 
 Upgrading from 2026.12.14 or older: apps compiled by those versions need a rebuild (`sproutd build`, or `sproutboat deploy --host` for a deployed release). If you installed the service, run `sproutd service install` again to get its new memory setting (`OOMPolicy=continue`, under Fixed).
