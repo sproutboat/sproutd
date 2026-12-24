@@ -11,10 +11,11 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PORFFOR_PACKAGES_COMMIT } from "../build/deps";
-import { FORBIDDEN, RUNTIME_WRAP, expectedFileFor, kitName, pack, generationFile, generationFiles, buildPathsIn, normaliseBuildDetail } from "../build/kit";
+import { FORBIDDEN, RUNTIME_WRAP, expectedFileFor, kitBun, kitName, pack, generationFile, generationFiles, buildPathsIn, normaliseBuildDetail } from "../build/kit";
 import {
   CompileRefusal,
   buildInfo,
+  checkBun,
   checkKit,
   kitTarget,
   contentType,
@@ -959,5 +960,33 @@ describe("the kit's target", () => {
     expect(r.refusals[0]!.reason).toContain("this kit is for aarch64-linux-gnu.2.31");
     const x64 = { ...arm, target: undefined };
     expect(refusal(() => kitTarget(x64, { SPROUTD_TARGET: "aarch64-linux-gnu.2.31" })).refusals[0]!.reason).toContain("sproutd-kit-VERSION-linux-arm64.tar.gz");
+  });
+});
+
+describe("the Bun the kit compiles on", () => {
+  const manifest = (bun?: string) => ({ version: "2026.12.24", abi: "a".repeat(64), generationDigests: {}, runtime: "bun>=1.3", hostTargets: ["linux-x64"], files: {}, ...(bun === undefined ? {} : { bun }) });
+
+  test("the packer records the installer's Bun pin", () => {
+    const pin = /^BUN_VERSION=(\S+)$/m.exec(readFileSync(join(import.meta.dir, "../scripts/install.sh"), "utf8"))?.[1];
+    expect(kitBun()).toBe(pin!);
+    const dir = scratch();
+    writeFileSync(join(dir, "install.sh"), "#!/bin/sh\n");
+    expect(() => kitBun(join(dir, "install.sh"))).toThrow(/no BUN_VERSION/);
+  });
+
+  test("another Bun is refused before anything compiles, with the version the kit needs", () => {
+    const r = refusal(() => checkBun(manifest("1.4.5"), "1.5.0", {}));
+    expect(r.refusals[0]!.field).toBe("bun");
+    expect(r.refusals[0]!.reason).toContain("this compile kit needs Bun 1.4.5");
+    expect(r.refusals[0]!.reason).toContain("runs on Bun 1.5.0");
+    expect(r.refusals[0]!.reason).toContain("refuse every app");
+  });
+
+  test("the kit's own Bun, a kit from before the field, and SPROUTD_KIT_ANY_BUN=1 pass", () => {
+    checkBun(manifest("1.4.5"), "1.4.5", {});
+    checkBun(manifest(), "1.5.0", {});
+    checkBun(manifest("1.4.5"), "1.5.0", { SPROUTD_KIT_ANY_BUN: "1" });
+    expect(refusal(() => checkBun(manifest("1.4.5"), "1.5.0", { SPROUTD_KIT_ANY_BUN: "yes" })).refusals[0]!.field).toBe("bun");
+    expect(refusal(() => checkBun(manifest("latest"), "1.4.5", {})).refusals[0]!.field).toBe("kit");
   });
 });

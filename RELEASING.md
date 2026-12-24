@@ -196,7 +196,7 @@ checks it against the SHA-256 pinned in the script (`BUN_SHA256`, as Bun's
 `BUN_SHA256` together, after checking the hash against that release's
 `SHASUMS256.txt`, and the `bun-version` the workflows build the kit with.
 `--no-bun` installs serve-only; `--use-system-bun` compiles with the `bun` on
-`PATH` (1.4.5 or later). The installer needs `curl`, `tar` and `unzip` (`unzip` unpacks
+`PATH`, which must be the pinned Bun (the kit's manifest names it as `bun`). The installer needs `curl`, `tar` and `unzip` (`unzip` unpacks
 Bun's zip, so `--no-bun` does without it; busybox's `unzip` also works). With no `unzip`, it
 stops before downloading anything and names the install command for the distribution
 (`/etc/os-release`).

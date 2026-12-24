@@ -53,7 +53,8 @@ curl http://hello.localhost:8787/
 
 `sproutd` compiles the project first, with its own Bun (the first compile also downloads Zig).
 A later start with unchanged source compiles nothing. `--use-system-bun` compiles with the
-`bun` on your `PATH` instead (1.4.5 or later).
+`bun` on your `PATH` instead; it must be the Bun the release pins (1.4.5), because another Bun
+compiles the shared runtime differently and every app would be refused.
 
 To run sproutd as a service on a server, install it, then:
 
@@ -85,7 +86,7 @@ sproutd-VERSION-linux-x64/bin/sproutd serve --use-system-bun ./hello
 
 `bin/sproutd` finds the daemon beside it and the kit in `sproutd-kit-VERSION` next to the
 daemon's directory. A hand install has no Bun of its own, so it compiles with
-`--use-system-bun` (Bun 1.4.5 or later on `PATH`).
+`--use-system-bun` (Bun 1.4.5, the Bun the release pins, on `PATH`).
 
 [RELEASING.md](RELEASING.md) shows how to verify a release's provenance.
 

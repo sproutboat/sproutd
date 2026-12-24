@@ -34,9 +34,15 @@ bun ./compile --wrangler ./my-app/wrangler.jsonc --out ./my-app/dist
 sproutd serve ./my-app/dist
 ```
 
-`bun` (1.3 or later; the release builds with 1.4.5) must be on `PATH`: the
-kit runs its compile driver and the Porffor compiler on it. Nothing else is
-needed; Zig is fetched on first use (below).
+`bun` must be on `PATH`, at the version the kit's `manifest.json` names as `bun` (1.4.5: the Bun
+the release's generation was built with): the kit runs its compile driver and the Porffor compiler
+on it. Nothing else is needed; Zig is fetched on first use (below).
+
+Another Bun is refused before anything compiles (exit 2, field `bun`, "this compile kit needs Bun
+1.4.5"): Porffor names some shared runtime functions by their place in a source text that Bun
+writes differently from one version to the next, so on another Bun the generation would refuse
+every app. `SPROUTD_KIT_ANY_BUN=1` skips the check, to try a kit on another Bun on purpose. Kits
+of earlier releases name no Bun and run on 1.3 or later.
 
 ```
 compile --wrangler <file> --out <dir> [--cache <dir>]

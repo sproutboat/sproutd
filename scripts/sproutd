@@ -27,8 +27,9 @@
 #
 # The real daemon is the `sproutd` beside this script's directory (it must be run under the name `sproutd`), and the
 # compile kit is the release's kit directory. SPROUTD_DAEMON and SPROUTD_KIT override both. A compile runs on sproutd's
-# own Bun (<version>/bun/bun, from the installer); --use-system-bun or SPROUTD_USE_SYSTEM_BUN=1 takes the bun on PATH
-# (1.4.5 or later), SPROUTD_BUN names one. Serving apps compiled already needs no Bun at all.
+# own Bun (<version>/bun/bun, from the installer); --use-system-bun or SPROUTD_USE_SYSTEM_BUN=1 takes the bun on PATH,
+# SPROUTD_BUN names one. Either must be the Bun the kit names (its manifest's "bun", the release's pinned Bun), or, for a kit
+# that names none, 1.4.5 or later. Serving apps compiled already needs no Bun at all.
 set -eu
 
 COMPAT_URL=https://github.com/sproutboat/sproutd/blob/main/COMPATIBILITY.md
@@ -216,7 +217,7 @@ source_hash() {
 
 # The Bun a compile runs on. By default sproutd's own, which the installer puts in <version>/bun/bun (never on PATH).
 # --use-system-bun (or SPROUTD_USE_SYSTEM_BUN=1) takes the bun on PATH instead, and SPROUTD_BUN names one; either must be
-# at least BUN_MIN.
+# the Bun the kit names (kit_bun), or at least BUN_MIN for a kit that names none.
 BUN=
 USE_SYSTEM_BUN=${SPROUTD_USE_SYSTEM_BUN:-0}
 # What the Bun is for the hash (BUN_ID) and a build kept inside a project (EXCLUDE): see source_hash. set_build_mode fills them
@@ -247,10 +248,25 @@ need_bun() {
   fi
   [ -x "$b" ] || die "compiling $1: $b is not an executable Bun"
   v=$("$b" --version 2>/dev/null) || v=
-  if ! version_at_least "$v" "$BUN_MIN"; then
+  # A kit that names its Bun (manifest "bun") compiles on that Bun only: another one compiles the shared runtime differently
+  # and the generation refuses every app. Older kits name none, and any Bun from BUN_MIN up is taken.
+  kb=$(kit_bun)
+  if [ -n "$kb" ]; then
+    if [ "$v" != "$kb" ]; then
+      if [ -x "$private" ]; then hint="drop --use-system-bun (and SPROUTD_BUN) to compile with sproutd's own Bun $kb"
+      else hint="re-run the installer without --no-bun to get sproutd's own Bun $kb, or point SPROUTD_BUN at a Bun $kb"; fi
+      die "compiling $1 needs Bun $kb, the Bun this release's compile kit was built with, and $b is ${v:-of unknown version}. Another Bun compiles the shared runtime differently, so every app would be refused. To fix it, $hint."
+    fi
+  elif ! version_at_least "$v" "$BUN_MIN"; then
     die "compiling $1 needs Bun $BUN_MIN or later, and $b is ${v:-of unknown version}. Upgrade it (bun upgrade), or drop --use-system-bun to compile with sproutd's own Bun."
   fi
   BUN=$b
+}
+
+# The Bun the compile kit names in its manifest ("bun": "X.Y.Z", written by build/kit.ts), or nothing for an older kit.
+kit_bun() {
+  [ -n "$KIT" ] && [ -f "$KIT/manifest.json" ] || return 0
+  tr -d '\n' < "$KIT/manifest.json" | sed -n 's/.*"bun"[[:space:]]*:[[:space:]]*"\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)".*/\1/p'
 }
 
 # version_at_least 1.4.10 1.4.5 -> true. Numeric fields; a suffix after a '-' or '+' is ignored.
