@@ -460,6 +460,9 @@ jobs:
           test -n "$seed" || { echo "::error::the verified Zig archive is missing"; exit 1; }
           SPROUTD_ZIG_ARCHIVE="$PWD/$seed" bash test/container-smoke.sh sproutd-release:full sproutd-release:slim
 
+      # File times in the layers are clamped to docker/build.sh's SOURCE_DATE_EPOCH (rewrite-timestamp), so a layer whose files did not change
+      # keeps its digest from one release to the next. The media types and the compression are left at BuildKit's defaults, which is what the
+      # earlier releases were pushed with (Docker manifests, gzip layers), so every Docker and Podman that pulled those still pulls these.
       - name: Push full and slim images by digest
         run: |
           set -eu
@@ -468,7 +471,7 @@ jobs:
           mkdir -p digests
           for variant in full slim; do
             docker/build.sh "$variant" dist "$VERSION" "$ARCH" --provenance=false --sbom=false \
-              --output "type=image,name=${IMAGE},push-by-digest=true,name-canonical=true,push=true" --metadata-file "meta-${variant}.json"
+              --output "type=image,name=${IMAGE},push-by-digest=true,name-canonical=true,push=true,rewrite-timestamp=true" --metadata-file "meta-${variant}.json"
             digest="$(jq -r '."containerimage.digest"' "meta-${variant}.json")"
             case "$digest" in sha256:[0-9a-f]*) ;; *) echo "::error::no digest for the ${variant} image"; exit 1 ;; esac
             printf '%s\n' "$digest" > "digests/${variant}-${ARCH}"

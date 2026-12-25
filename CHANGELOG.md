@@ -20,6 +20,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Ent
 
 ## [Unreleased]
 
+### Changed
+
+- Container images: the full image has separate layers for Bun, the compile kit and the daemon, and file times in the layers are fixed, so a layer whose files did not change keeps its digest from one release to the next. Upgrading the full image to a release that keeps the same Bun no longer fetches the Bun layer again. The images hold the same files as before, and the layers are compressed as before. Every release image now shows the same "created" time (the version and commit stay in the labels). See docs/container.md, "Layers".
+
 ## [2026.12.25] - 2026-12-25
 
 Upgrading from 2026.12.23 or older: this release has a new runtime generation, so every app compiled by an earlier sproutd needs a rebuild. `sproutd serve` on a project folder compiles it again by itself when it starts. An app deployed with `sproutboat deploy --host` is not compiled again: once `sproutd service install` has restarted the service onto this release, the daemon skips it (the journal says it was built for an earlier generation and to deploy it again) and it answers 404 `app not found` until you deploy it again with `sproutboat deploy --host`, which compiles it on the server with this release. An app built with `sproutd build` needs `sproutd build` again.

@@ -13,6 +13,11 @@
 # Everything after ARCH goes to `docker buildx build` as it is: --tag NAME, --load, --output type=image,push-by-digest=true,..., and so on.
 # The build downloads Bun for the full image (from Bun's GitHub release, checked against the SHA-256 that scripts/install.sh pins).
 # On a machine of the other architecture the full image's package step runs under emulation (CI builds each architecture on its own runner).
+#
+# Layer digests: the build passes SOURCE_DATE_EPOCH, a fixed time. With `rewrite-timestamp=true` on the image output (release.yml sets it) every file
+# time later than it is set to it, so the same files make the same layer in every build and an upgrade pulls only the layers whose files changed.
+# Without that output option the build still works and the layers just carry the build's own times. Keep the value as it is: a new one changes every
+# layer that holds a file newer than it, once.
 set -eu
 
 [ $# -ge 4 ] || { echo "usage: docker/build.sh slim|full DIST VERSION x64|arm64 [docker build options...]" >&2; exit 2; }
@@ -30,13 +35,14 @@ case $variant in slim | full) ;; *) echo "docker/build.sh: VARIANT is slim or fu
 [ -f "$dist/$tarball" ] || { echo "docker/build.sh: $dist/$tarball is missing" >&2; exit 1; }
 if [ "$variant" = full ]; then [ -f "$dist/$kit" ] || { echo "docker/build.sh: $dist/$kit is missing" >&2; exit 1; }; fi
 
+epoch=1795392000
 revision=${GITHUB_SHA:-$(git -C "$root" rev-parse HEAD 2>/dev/null || echo unknown)}
 ctx=$(mktemp -d "${TMPDIR:-/tmp}/sproutd-image.XXXXXX")
 trap 'rm -rf "$ctx"' EXIT
 cp "$dist/$tarball" "$ctx/$tarball"
 
 set -- --platform "$platform" --file "$root/docker/$variant.Dockerfile" \
-  --build-arg "SPROUTD_TARBALL=$tarball" --build-arg "VERSION=$version" --build-arg "REVISION=$revision" "$@"
+  --build-arg "SPROUTD_TARBALL=$tarball" --build-arg "VERSION=$version" --build-arg "REVISION=$revision" --build-arg "SOURCE_DATE_EPOCH=$epoch" "$@"
 if [ "$variant" = full ]; then
   cp "$dist/$kit" "$ctx/$kit"
   # The Bun pin is read from the installer, so the image and the installer can never use different Bun builds.
