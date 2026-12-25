@@ -32,6 +32,25 @@ RUN set -eu; \
     test -x /out/opt/sproutd/daemon/sproutd; test -f /out/opt/sproutd/kit/compile
 
 FROM ${DEBIAN}
+# xz-utils unpacks the Zig archive, ca-certificates lets the first compile fetch it. The front command and the kit's driver need
+# only what Debian slim has (sh, tar, sed, find, sha256sum, mktemp).
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates xz-utils \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd --system --gid 65532 nonroot \
+ && useradd --system --uid 65532 --gid 65532 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin nonroot \
+ && ln -s /opt/sproutd/daemon/bin/sproutd /usr/local/bin/sproutd
+# One layer each for Bun, the kit and the daemon, so an upgrade that keeps the Bun pin does not pull Bun again. Each is a --link
+# copy (its digest depends on its files and not on the layers below it), and none has --chmod (that would defeat --link): the modes come from prep.
+# docker/build.sh clamps file times (SOURCE_DATE_EPOCH), so the same files give the same layer in every build.
+COPY --link --from=prep /out/opt/sproutd/bun/ /opt/sproutd/bun/
+COPY --link --from=prep /out/opt/sproutd/kit/ /opt/sproutd/kit/
+COPY --link --from=prep /out/opt/sproutd/daemon/ /opt/sproutd/daemon/
+COPY --link --from=prep --chown=65532:65532 /out/apps/ /apps/
+COPY --link --from=prep --chown=65532:65532 /out/data/ /data/
+COPY --link --from=prep --chown=65532:65532 /out/cache/ /cache/
+# The release's version and commit come after every layer-making step above: a build argument is part of the cache key of every RUN that follows
+# it, so placed before the apt-get step it would make a new apt layer in every release.
 ARG VERSION=unknown
 ARG REVISION=unknown
 LABEL org.opencontainers.image.title="sproutd" \
@@ -42,18 +61,6 @@ LABEL org.opencontainers.image.title="sproutd" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}"
-# xz-utils unpacks the Zig archive, ca-certificates lets the first compile fetch it. The front command and the kit's driver need
-# only what Debian slim has (sh, tar, sed, find, sha256sum, mktemp).
-RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates xz-utils \
- && rm -rf /var/lib/apt/lists/* \
- && groupadd --system --gid 65532 nonroot \
- && useradd --system --uid 65532 --gid 65532 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin nonroot \
- && ln -s /opt/sproutd/daemon/bin/sproutd /usr/local/bin/sproutd
-COPY --from=prep /out/opt/ /opt/
-COPY --from=prep --chown=65532:65532 /out/apps/ /apps/
-COPY --from=prep --chown=65532:65532 /out/data/ /data/
-COPY --from=prep --chown=65532:65532 /out/cache/ /cache/
 # XDG_CACHE_HOME is where the front command keeps the compiled builds and the kit's cache (Zig); SPROUTD_STATE is where the client
 # commands (sproutd list, status, health) look for the daemon's state.
 ENV XDG_CACHE_HOME=/cache \

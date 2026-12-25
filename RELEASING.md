@@ -142,6 +142,11 @@ Each release publishes two images to `ghcr.io/sproutboat/sproutd` (docs/containe
   with `test/container-smoke.sh` (the full image compiles an app, both images serve it, the slim one on a read-only root file system as uid 65532, a clean
   `docker stop`, state kept across a restart), and only then pushed, by digest. `images-manifest` joins the two digests under the version tags.
 - The image gate pulls the published tags on a runner of each architecture and runs the same smoke test against them.
+- The pushed layers keep BuildKit's defaults (Docker manifests, gzip layers, as before), with file times clamped to `SOURCE_DATE_EPOCH` (set in `docker/build.sh`, never changed
+  without a reason: a new value changes every layer that holds a newer file, once). The full image has separate Bun, kit and daemon layers, and its
+  `ARG VERSION` and `ARG REVISION` come after every step that makes a layer. The `--load` builds the smoke test uses have none of this, so the
+  image gate is what tests the pushed layers. Compare layer digests of two releases with `docker buildx imagetools inspect --raw IMAGE:TAG` (or the
+  manifest from the registry): the Bun layer should be equal when the Bun pin did not change.
 - `:latest` and `:slim` move in `mark-latest-images`, only for a final release and only after both gates passed. A release candidate has its version tags only.
 - A package GitHub creates is private until it is made public: after the first release that publishes it, set `sproutd` public as an org owner
   with `gh api --method PATCH /orgs/sproutboat/packages/container/sproutd -f visibility=public` (or open

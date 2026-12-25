@@ -173,3 +173,10 @@ images hold the release's own files, unpacked: `/opt/sproutd/daemon` has the dae
 `ca-certificates` and `xz-utils`. Both bases are pinned by digest in `docker/slim.Dockerfile` and `docker/full.Dockerfile`.
 
 Build an image from a release's files with `docker/build.sh` (see its header); the Dockerfiles are the whole recipe.
+
+## Layers
+
+The full image has one layer each for Bun, the compile kit and the daemon, on top of the Debian base and the package layer. A release that
+keeps the same Bun changes the kit and the daemon layers (and the package layer, which is built again with each release), so
+`docker pull` of a new version fetches those and reuses the Bun layer you already have. File times in the layers are set to one fixed
+time, which is why `docker image ls` shows the same "created" time for every release; the version and commit are in the labels (see above).
