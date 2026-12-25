@@ -3,7 +3,7 @@
   "generation": {
     "abi": "21a7f7946f3f4414cf02f607bf1d6853305f8634696dd835d4f6cfca21fc778a",
     "module-a.so": "997c40660f477971dab6b97d44b1e63e7e61da08efa9adfa7a0f4f5a8a5dd14b",
-    "libsprout-native.so": "3bb188a670881db85b2c91a0eb009d63c16670b6b1f9c5899ff3f26cf1f677b2",
+    "libsprout-native.so": "6384694dc09425044bb66bcea65dc4e098340906f4639d007e67bb7f4972fbd3",
     "native-host": "8c6da6e8dde317fc92a1bd182f074099e385e6cbbd4e6ee3124829cf2408fc25"
   },
   "native-host-open": "cd42b948da32c446885f504c49c52359d1bc3c7e951d5f5f422d7c44aeceec28"
