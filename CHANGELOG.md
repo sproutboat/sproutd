@@ -20,9 +20,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Ent
 
 ## [Unreleased]
 
+## [2026.12.25] - 2026-12-25
+
+Upgrading from 2026.12.23 or older: this release has a new runtime generation, so every app compiled by an earlier sproutd needs a rebuild. `sproutd serve` on a project folder compiles it again by itself when it starts. An app deployed with `sproutboat deploy --host` is not compiled again: once `sproutd service install` has restarted the service onto this release, the daemon skips it (the journal says it was built for an earlier generation and to deploy it again) and it answers 404 `app not found` until you deploy it again with `sproutboat deploy --host`, which compiles it on the server with this release. An app built with `sproutd build` needs `sproutd build` again.
+
+### Changed
+
+- New runtime generation: the shared runtime now keeps every member of the built-in Node.js modules that an app can name, so an app compiles the shared part the same way whatever names it uses. Apps compiled by an earlier sproutd must be rebuilt (see above).
+- `sproutd serve` and `sproutd build` with `--use-system-bun` or `SPROUTD_BUN` now need the Bun the release's compile kit was built with (1.4.5), not any Bun from 1.4.5 up. Another Bun is refused before anything compiles, with a message that names the Bun needed and how to use sproutd's own. The compile kit does the same check itself (`this compile kit needs Bun 1.4.5`, field `bun`), and its `manifest.json` names that Bun as `bun`. `SPROUTD_KIT_ANY_BUN=1` skips the kit's check.
+
 ### Fixed
 
-- The copy of `assets.directory` that `sproutd build --out DIR` makes now keeps a `.well-known` folder and an `.assetsignore` file at its root (#188). Before, it skipped every dot-name, so `/.well-known/...` answered 404 from the output folder, and an app that `sproutd serve` refuses for its `.assetsignore` was served from there. Other dot-names and symlinks are still left out.
+- An app that used one of a few names was refused at compile time with `the app compiles the shared runtime differently from this generation`, though it did nothing wrong. The names were `scheduler`, `yield`, `variables`, `target_defaults`, `getgroups`, `used_heap_size`, `total_physical_size` and eleven V8 CallSite method names such as `getLineNumber`, `isNative` and `isEval`, as a property read, a string literal or a destructuring key. Effect reads `globalThis.scheduler`, so every Effect Worker was refused. They now compile.
+- With a system Bun 1.5.0 chosen on purpose, every compile was refused with the message above. Bun 1.5.0 writes a source text of the compiler differently from Bun 1.4.5, so the shared runtime compiled differently. It is now refused at once with the Bun it needs (see Changed).
+- `sproutd status`, `stats` and the other small commands failed with `cannot read the admin token` when run from the folder that holds the apps folder (`sproutd serve ./apps` started there) or from a folder inside it. They now find that serve: in the working directory, then in the folders right below it, then in the folders above it. When none is found, the error says where serve keeps its state and how to name it with `--state` (#212).
+- The admission check's hint (`build/admission-check.ts`) called a name an app used, which switched on part of the shared runtime, a write to `globalThis`, and named a real write by the compiler's two internal names. It now tells the two apart.
+- `sproutd build --out DIR` now keeps a `.well-known` folder and an `.assetsignore` file at the root of the copy of `assets.directory`, the two names `sproutd serve` reads (#188). Before, the copy dropped every dot-name, so `/.well-known/...` was not served from the output folder, and an app that `sproutd serve` refuses for its root `.assetsignore` was served from the output folder without the refusal. The output folder is now refused too: remove the `.assetsignore`, or start `sproutd serve --experimental`. Other dot-names and symlinks are still left out.
+- When no project in the service's apps folder compiled and none had an earlier build, the service restarted every 2 seconds and compiled the same projects each time (#206). `sproutd serve` on a folder of projects now starts and waits, as it does for an empty folder, and names each project that did not compile. Once a project is fixed, `sproutd build` it (the running serve picks the build up) or restart the service. A single project or wrangler file that does not compile still makes `sproutd serve` exit 1.
 
 ## [2026.12.23] - 2026-12-23
 

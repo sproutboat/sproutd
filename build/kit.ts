@@ -25,7 +25,7 @@
 //   compile      kit/compile.ts, the entry (run it with bun);
 //   LICENSE      sproutd's Apache-2.0 text;  NOTICE  the third-party notices of what is inside;
 //   THIRD-PARTY.md  the long form of NOTICE (copyright lines, licence texts, pins);
-//   manifest.json  { version, abi, target, generationDigests, runtime, hostTargets, files }.
+//   manifest.json  { version, abi, target, generationDigests, runtime, bun, hostTargets, files }.
 //
 // The generation's app-0 files and native-host/manifest.json are copied with the build machine
 // taken out (absolute paths become placeholders, createdUTC becomes a fixed value), so the pack is
@@ -59,6 +59,17 @@ export const HOST_TARGETS = ["linux-x64", "linux-arm64", "macos-arm64", "macos-x
 
 /** The lane the entry runs in: Bun, at the version the compiler and Bun.build need (release.yml pins 1.4.5). */
 export const RUNTIME = "bun>=1.3";
+
+/**
+ * The Bun the generation is built with and the kit compiles on (manifest `bun`; kit/compile.ts `checkBun` refuses any other):
+ * scripts/install.sh's BUN_VERSION, the Bun sproutd installs for compiling and the one the workflows build with. Another Bun
+ * builds another generation, which inputs/expected.json would not match.
+ */
+export function kitBun(installer = join(ROOT, "scripts/install.sh")): string {
+  const pin = /^BUN_VERSION=(\d+\.\d+\.\d+)$/m.exec(readFileSync(installer, "utf8"))?.[1];
+  if (!pin) throw new Error(`${installer} has no BUN_VERSION=X.Y.Z line`);
+  return pin;
+}
 
 /** The compile driver, copied into the kit as it is in this repo (no fork of the logic, see docs/kit.md). */
 export const DRIVER_FILES = [
@@ -550,6 +561,7 @@ export async function pack(options: PackOptions) {
       target: TARGET,
       generationDigests: got,
       runtime: RUNTIME,
+      bun: kitBun(),
       hostTargets: HOST_TARGETS,
       files: Object.fromEntries(copied.map((rel) => [rel, sha256(readFileSync(join(kit, rel)))])),
     };

@@ -570,6 +570,16 @@ try {
     const inCwd = spawnSync(sproutd, ["health"], { encoding: "utf8", timeout: 20000, cwd: proj });
     check("the default state is PROJECT/.wrangler/state/sproutd (0700), and 'sproutd health' in PROJECT finds it", f3.up && existsSync(join(dflt, "admin.token")) && (lstatSync(dflt).mode & 0o077) === 0 && inCwd.status === 0 && /^✓ healthy\s+/m.test(inCwd.stdout), f3.stderr().slice(0, 300) + inCwd.stdout + inCwd.stderr);
     check("no .sproutd is made beside it", !existsSync(join(proj, ".sproutd")));
+    // #212: the small commands find that serve from the folder that holds PROJECT and from a folder inside PROJECT, and say where to look when there is none.
+    mkdirSync(join(proj, "inside/deeper"), { recursive: true });
+    mkdirSync(join(scratch, "nowhere"), { recursive: true });
+    const fromAbove = spawnSync(sproutd, ["status"], { encoding: "utf8", timeout: 20000, cwd: scratch });
+    const statsAbove = spawnSync(sproutd, ["stats", "--no-stream"], { encoding: "utf8", timeout: 20000, cwd: scratch });
+    const fromInside = spawnSync(sproutd, ["health"], { encoding: "utf8", timeout: 20000, cwd: join(proj, "inside/deeper") });
+    const fromNowhere = spawnSync(sproutd, ["status"], { encoding: "utf8", timeout: 20000, cwd: join(scratch, "nowhere") });
+    check("#212: 'sproutd status' and 'stats' in the folder that holds PROJECT find its serve", fromAbove.status === 0 && fromAbove.stdout.includes(dflt) && statsAbove.status === 0 && /\bone\b/.test(statsAbove.stdout), fromAbove.stdout + fromAbove.stderr + statsAbove.stdout + statsAbove.stderr);
+    check("#212: and a folder inside PROJECT finds it too", fromInside.status === 0 && /^✓ healthy\s+/m.test(fromInside.stdout), fromInside.stdout + fromInside.stderr);
+    check("#212: with no serve around, the error says where serve keeps its state and how to name it", fromNowhere.status !== 0 && fromNowhere.stderr.includes("no serve found from here") && fromNowhere.stderr.includes("--state DIR/.wrangler/state/sproutd"), fromNowhere.stderr);
   } finally { f3.child.kill("SIGTERM"); await f3.child.exited; }
   const old = join(scratch, "oldproj");
   app(old, "x", "old v1");

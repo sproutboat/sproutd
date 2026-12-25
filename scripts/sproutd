@@ -27,8 +27,9 @@
 #
 # The real daemon is the `sproutd` beside this script's directory (it must be run under the name `sproutd`), and the
 # compile kit is the release's kit directory. SPROUTD_DAEMON and SPROUTD_KIT override both. A compile runs on sproutd's
-# own Bun (<version>/bun/bun, from the installer); --use-system-bun or SPROUTD_USE_SYSTEM_BUN=1 takes the bun on PATH
-# (1.4.5 or later), SPROUTD_BUN names one. Serving apps compiled already needs no Bun at all.
+# own Bun (<version>/bun/bun, from the installer); --use-system-bun or SPROUTD_USE_SYSTEM_BUN=1 takes the bun on PATH,
+# SPROUTD_BUN names one. Either must be the Bun the kit names (its manifest's "bun", the release's pinned Bun), or, for a kit
+# that names none, 1.4.5 or later. Serving apps compiled already needs no Bun at all.
 set -eu
 
 COMPAT_URL=https://github.com/sproutboat/sproutd/blob/main/COMPATIBILITY.md
@@ -216,7 +217,7 @@ source_hash() {
 
 # The Bun a compile runs on. By default sproutd's own, which the installer puts in <version>/bun/bun (never on PATH).
 # --use-system-bun (or SPROUTD_USE_SYSTEM_BUN=1) takes the bun on PATH instead, and SPROUTD_BUN names one; either must be
-# at least BUN_MIN.
+# the Bun the kit names (kit_bun), or at least BUN_MIN for a kit that names none.
 BUN=
 USE_SYSTEM_BUN=${SPROUTD_USE_SYSTEM_BUN:-0}
 # What the Bun is for the hash (BUN_ID) and a build kept inside a project (EXCLUDE): see source_hash. set_build_mode fills them
@@ -247,10 +248,25 @@ need_bun() {
   fi
   [ -x "$b" ] || die "compiling $1: $b is not an executable Bun"
   v=$("$b" --version 2>/dev/null) || v=
-  if ! version_at_least "$v" "$BUN_MIN"; then
+  # A kit that names its Bun (manifest "bun") compiles on that Bun only: another one compiles the shared runtime differently
+  # and the generation refuses every app. Older kits name none, and any Bun from BUN_MIN up is taken.
+  kb=$(kit_bun)
+  if [ -n "$kb" ]; then
+    if [ "$v" != "$kb" ]; then
+      if [ -x "$private" ]; then hint="drop --use-system-bun (and SPROUTD_BUN) to compile with sproutd's own Bun $kb"
+      else hint="re-run the installer without --no-bun to get sproutd's own Bun $kb, or point SPROUTD_BUN at a Bun $kb"; fi
+      die "compiling $1 needs Bun $kb, the Bun this release's compile kit was built with, and $b is ${v:-of unknown version}. Another Bun compiles the shared runtime differently, so every app would be refused. To fix it, $hint."
+    fi
+  elif ! version_at_least "$v" "$BUN_MIN"; then
     die "compiling $1 needs Bun $BUN_MIN or later, and $b is ${v:-of unknown version}. Upgrade it (bun upgrade), or drop --use-system-bun to compile with sproutd's own Bun."
   fi
   BUN=$b
+}
+
+# The Bun the compile kit names in its manifest ("bun": "X.Y.Z", written by build/kit.ts), or nothing for an older kit.
+kit_bun() {
+  [ -n "$KIT" ] && [ -f "$KIT/manifest.json" ] || return 0
+  tr -d '\n' < "$KIT/manifest.json" | sed -n 's/.*"bun"[[:space:]]*:[[:space:]]*"\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)".*/\1/p'
 }
 
 # version_at_least 1.4.10 1.4.5 -> true. Numeric fields; a suffix after a '-' or '+' is ignored.
@@ -645,8 +661,8 @@ cmd_serve() {
   TARGET may also be a project (its wrangler.json, wrangler.jsonc or wrangler.toml, and its source) or a folder of projects: each one whose
   source changed is compiled first (with sproutd's own Bun), into PROJECT/.sproutboat/build/sproutd/. Apps compiled
   already (module.so, wrangler.jsonc, build.json) are served as they are.
-  A project that does not compile is named, and the others are served; a previous build of it is served if it has one. serve
-  exits 1 only when nothing can be served.
+  A project that does not compile is named, and the others are served; a previous build of it is served if it has one. When
+  nothing can be served, serve exits 1, except for a folder of projects: there the daemon starts and waits, as for an empty folder.
   -w, --watch                    Recompile a project when its source changes; a failed compile keeps the last build serving.
                                  A save while a project compiles stops that compile and starts again from the newest
                                  source (other projects keep compiling). Projects compile one at a time, or two when 2.5 GiB of
@@ -698,8 +714,16 @@ EOF
     IFS=$nl
     for t in $targets; do IFS=$IFS_SAVE; if has_prebuilt "$t"; then served=1; fi; IFS=$nl; done
     IFS=$IFS_SAVE
-    # Nothing to serve at all: the errors above say why, and the exit says it to a service manager.
-    [ "$served" = 1 ] || exit 1
+    # Nothing to serve at all. For a project or a wrangler file the errors above say why, and the exit says it to a service manager.
+    # A folder of projects (the service's apps folder) starts the daemon anyway and waits, as an empty folder does: an exit would
+    # have the service manager start serve again and compile the same failing projects every few seconds (sproutd#206).
+    if [ "$served" != 1 ]; then
+      folder=0
+      IFS=$nl
+      for t in $targets; do IFS=$IFS_SAVE; if [ -d "$t" ] && [ "$(kind_of "$t")" = other ]; then folder=1; fi; IFS=$nl; done
+      IFS=$IFS_SAVE
+      [ "$folder" = 1 ] || exit 1
+    fi
     # With no compile kit nothing compiles on a save either: the watch loop is not started, and the line says to serve again.
     if [ -z "$KIT" ]; then watch=0; fi
     if [ "$watch" = 1 ]; then again="it compiles again on the next save"; else again="then run sproutd serve again"; fi

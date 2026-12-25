@@ -293,6 +293,42 @@ test("--use-system-bun (or SPROUTD_USE_SYSTEM_BUN=1): the bun on PATH, refused b
   expect(r.err).toContain("bun is not on PATH");
 }, 30_000); // nine runs of the front command: about 4 s alone, more than bun's default 5 s on a busy machine
 
+test("a kit that names its Bun compiles only on that Bun: a system Bun 1.5.0 is refused with the version it needs, before any compile", () => {
+  const kitBun = (l: ReturnType<typeof layout>) => writeFileSync(join(l.kit, "manifest.json"), `{\n  "version": "2026.12.10",\n  "runtime": "bun>=1.3",\n  "bun": "1.4.5",\n  "files": {}\n}\n`);
+  // With sproutd's own Bun installed: the hint is to drop the flag.
+  const own = layout(true, "1.5.0");
+  kitBun(own);
+  project(own.dir, "visits");
+  const r = run(own, ["serve", "--use-system-bun", "./visits"]);
+  expect(r.code).toBe(1);
+  expect(r.out).toBe("");
+  expect(r.err).toContain(`compiling visits needs Bun 1.4.5, the Bun this release's compile kit was built with, and ${join(own.dir, "tools/bun")} is 1.5.0`);
+  expect(r.err).toContain("drop --use-system-bun");
+  expect(compiles(own)).toBe(0);
+  // SPROUTD_BUN is held to the same Bun.
+  expect(run(own, ["build", "./visits"], { SPROUTD_BUN: join(own.dir, "tools/bun") }).err).toContain("needs Bun 1.4.5");
+  // Without the flag, sproutd's own Bun compiles, whatever bun is on PATH.
+  expect(run(own, ["serve", "./visits"]).code).toBe(0);
+  expect(compiles(own)).toBe(1);
+  // A serve-only install: the hint is to get sproutd's own Bun, or name a Bun 1.4.5.
+  const none = layout(false, "1.5.0");
+  kitBun(none);
+  project(none.dir, "visits");
+  const n = run(none, ["serve", "--use-system-bun", "./visits"]);
+  expect(n.code).toBe(1);
+  expect(n.err).toContain("needs Bun 1.4.5");
+  expect(n.err).toContain("re-run the installer without --no-bun");
+  // The Bun the kit names passes, and a later 1.4.x does not.
+  const same = layout(false, "1.4.5");
+  kitBun(same);
+  project(same.dir, "visits");
+  expect(run(same, ["serve", "--use-system-bun", "./visits"]).out).toBe("DAEMON sproutd serve ./visits\n");
+  const later = layout(false, "1.4.6");
+  kitBun(later);
+  project(later.dir, "visits");
+  expect(run(later, ["serve", "--use-system-bun", "./visits"]).err).toContain("is 1.4.6");
+}, 30_000);
+
 test("prebuilt apps (module.so, as the kit writes them) are served as they are, with no bun and no kit", () => {
   const l = layout(false);
   rmSync(l.kit, { recursive: true });
@@ -400,16 +436,32 @@ test("a broken project beside a deployed release (current -> releases/TS): the r
   expect(r.err).toContain("sproutd: visits is not served: it did not compile.");
 });
 
-test("nothing to serve: every project broken and none built before exits 1, and the daemon is not started", () => {
+// sproutd#206: a folder where nothing compiled starts the daemon and waits, as an empty folder does. An exit had the service
+// (Restart=on-failure, RestartSec=2) start serve again and compile the same broken projects every 2 s.
+test("a folder where every project is broken and none built before: the daemon starts, and each project is named", () => {
   const l = layout();
   project(join(l.dir, "apps"), "one", "BROKEN");
   project(join(l.dir, "apps"), "two", "BROKEN");
   const r = run(l, ["serve", "./apps"]);
-  expect(r.code).toBe(1);
-  expect(r.out).toBe("");
+  expect(r.code).toBe(0);
+  expect(r.out).toBe("DAEMON sproutd serve ./apps\n");
   expect(r.err).toContain("sproutd: one did not compile:");
   expect(r.err).toContain("sproutd: two did not compile:");
-  expect(r.err).not.toContain("is not served"); // the errors say it, and the exit says it to a service manager
+  expect(r.err).toContain("sproutd: one is not served: it did not compile. Fix the error above; then run sproutd serve again.");
+  expect(r.err).toContain("sproutd: two is not served: it did not compile. Fix the error above; then run sproutd serve again.");
+});
+
+test("nothing to serve from a project or a wrangler file target: exit 1, and the daemon is not started", () => {
+  const l = layout();
+  project(join(l.dir, "apps"), "one", "BROKEN");
+  project(join(l.dir, "apps"), "two", "BROKEN");
+  for (const args of [["serve", "./apps/one"], ["serve", "./apps/one/wrangler.jsonc"], ["serve", "./apps/one", "./apps/two"]]) {
+    const r = run(l, args);
+    expect(r.code).toBe(1);
+    expect(r.out).toBe("");
+    expect(r.err).toContain("sproutd: one did not compile:");
+    expect(r.err).not.toContain("is not served"); // the errors say it, and the exit says it to a service manager
+  }
 });
 
 test("a project with no compile kit is named; a prebuilt app beside it is still served", () => {

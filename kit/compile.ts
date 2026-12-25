@@ -58,11 +58,33 @@ export type KitManifest = {
   generationDigests: Record<string, string>;
   /** The lane the entry runs in: bun, >= the version it needs. */
   runtime: string;
+  /**
+   * The Bun the kit's generation was built with, and so the only one it compiles on: Porffor names some shared runtime
+   * functions by their offset in a source text that Bun's transpiler writes differently from one Bun to the next (the
+   * String.raw Intl polyfill), so another Bun compiles the shared runtime differently and the generation refuses every app.
+   * Kits from before this field have none, and are not checked.
+   */
+  bun?: string;
   /** Deploy machines this one tarball serves (Zig is fetched per host at first use). */
   hostTargets: string[];
   /** Every file in the tarball by relative path: its SHA-256. */
   files: Record<string, string>;
 };
+
+/**
+ * Refuse a Bun other than the kit's own (manifest `bun`) before anything compiles, instead of a refusal of every app by the
+ * admission check. SPROUTD_KIT_ANY_BUN=1 skips it, to try a kit on another Bun on purpose (the compile is then refused at
+ * admission unless that Bun writes the compiler's sources as the kit's does).
+ */
+export function checkBun(manifest: KitManifest, running: string = Bun.version, env: Record<string, string | undefined> = process.env): void {
+  if (manifest.bun === undefined || env.SPROUTD_KIT_ANY_BUN === "1") return;
+  if (!isString(manifest.bun) || !/^\d+\.\d+\.\d+$/.test(manifest.bun)) refuse("kit", `manifest.json: bun is not a Bun version`);
+  if (running === manifest.bun) return;
+  refuse(
+    "bun",
+    `this compile kit needs Bun ${manifest.bun}, the Bun its runtime generation was built with, and it runs on Bun ${running}. Another Bun compiles the shared runtime differently, so the generation would refuse every app. Run it with Bun ${manifest.bun} (\`sproutd\` compiles with its own Bun ${manifest.bun} unless --use-system-bun or SPROUTD_BUN says otherwise)`,
+  );
+}
 
 /** The Zig targets a kit can be for (build/deps.ts TARGETS), and the one a kit without a `target` field is for. */
 export const KIT_TARGETS = ["x86_64-linux-gnu.2.31", "aarch64-linux-gnu.2.31"];
@@ -1054,6 +1076,7 @@ export function parseArgs(argv: string[]): CompileArgs {
 export async function compile(argv: string[], kitRoot: string = import.meta.dir): Promise<ReturnType<typeof writeLayout>> {
   const args = parseArgs(argv);
   const manifest = checkKit(kitRoot);
+  checkBun(manifest);
   // The CLI's rule for a Wrangler file's date: an older or missing one is raised to WORKERS_COMPAT_FLOOR,
   // and the compile says so on stderr with the CLI's wording.
   const project = applyCompatFloor(readProject(args.wrangler), await loadCompatFloor(kitRoot), (line) => console.error(line), args.wrangler);

@@ -1957,9 +1957,52 @@ static bool client_reload_row(const sproutd::Json& row, const std::string& fallb
   return ok;
 }
 
+// The state directory of a serve kept for PROJECT (`sproutd serve PROJECT`), when it holds an admin token: the default,
+// PROJECT/.wrangler/state/sproutd, or the PROJECT/.sproutd an earlier sproutd made. Empty when neither has one.
+static std::string serve_state_in(const std::string& project) {
+  const std::string base = project == "/" ? "" : project;
+  for (const std::string& s : {base + "/.wrangler/state/sproutd", base + "/.sproutd"})
+    if (is_file(s + "/admin.token")) return s;
+  return "";
+}
+
+// Where the small commands (status, stats, list, ...) find a serve when neither --state nor SPROUTD_STATE names its state
+// directory. `sproutd serve TARGET` keeps it beside its first TARGET, so a command run from the folder that holds the apps
+// folder (`sproutd serve ./apps` started here) or from inside one app's folder would otherwise miss it (#212). In order:
+//   1. the working directory's own;
+//   2. the folders right below it: the one serve there, or the one of them that answers when there are several;
+//   3. the folders above it, nearest first.
+// `several` lists the candidates below when none of them can be picked; `state` is empty when nothing was found.
+struct ServeStateSearch { std::string state; std::vector<std::string> several; };
+static ServeStateSearch find_serve_state(const std::string& cwd) {
+  ServeStateSearch r;
+  if (!(r.state = serve_state_in(cwd)).empty()) return r;
+  std::vector<std::string> names, below, live;
+  if (DIR* d = opendir(cwd.c_str())) {
+    while (dirent* e = readdir(d)) if (e->d_name[0] != '.') names.push_back(e->d_name);
+    closedir(d);
+  }
+  std::sort(names.begin(), names.end());
+  for (const auto& n : names) {
+    const std::string dir = (cwd == "/" ? "" : cwd) + "/" + n;
+    if (!is_dir(dir)) continue;
+    const std::string s = serve_state_in(dir);
+    if (s.empty()) continue;
+    below.push_back(s);
+    if (socket_alive(find_admin(s))) live.push_back(s);
+  }
+  if (below.size() == 1) { r.state = below[0]; return r; }
+  if (live.size() == 1) { r.state = live[0]; return r; }
+  if (!below.empty()) { r.several = live.empty() ? below : live; return r; }
+  for (std::string d = cwd; d != "/" && !d.empty();) {
+    d = dirname_of(d);
+    if (!(r.state = serve_state_in(d)).empty()) return r;
+  }
+  return r;
+}
+
 static int client_main(const std::string& command, int argc, char** argv) {
-  // The state of the serve in the working directory: the new default, or the one an earlier sproutd made (whichever has a token).
-  std::string state = getenv("SPROUTD_STATE") ? getenv("SPROUTD_STATE") : is_file("./.wrangler/state/sproutd/admin.token") || !is_file("./.sproutd/admin.token") ? "./.wrangler/state/sproutd" : "./.sproutd";
+  std::string state = getenv("SPROUTD_STATE") ? getenv("SPROUTD_STATE") : "";
   std::vector<std::string> rest;
   bool as_json = false;
   for (int i = 2; i < argc; i++) {
@@ -1967,16 +2010,34 @@ static int client_main(const std::string& command, int argc, char** argv) {
     else if (!strcmp(argv[i], "--json")) as_json = true;
     else rest.push_back(argv[i]);
   }
+  auto fail = [&](const std::string& why) { client_error(why); return 1; };
+  // No state named: find the serve (find_serve_state). Not found: the working directory's default, and the error below says
+  // where serve keeps its state and how to name it.
+  bool searched = false;
+  if (state.empty()) {
+    const std::string cwd = absolute(".");
+    const ServeStateSearch found = find_serve_state(cwd);
+    if (!found.several.empty()) {
+      std::string list;
+      for (const auto& s : found.several) list += "\n    --state " + s;
+      return fail("more than one serve keeps its state in a folder below " + cwd + ": run this in the folder you passed to `sproutd serve`, or name one:" + list);
+    }
+    state = found.state.empty() ? cwd + "/.wrangler/state/sproutd" : found.state;
+    searched = found.state.empty();
+  }
   state = absolute(state);
   const std::string socket_path = find_admin(state), token_path = state + "/admin.token";
-  auto fail = [&](const std::string& why) { client_error(why); return 1; };
+  const std::string where = searched
+    ? "no serve found from here: `sproutd serve DIR` keeps its state in DIR/.wrangler/state/sproutd, and none is in " + absolute(".") +
+        ", the folders right below it or the folders above it. Run this in DIR, or name it with --state DIR/.wrangler/state/sproutd (the installed service's is shown by `sproutd service status`)"
+    : "";
   if (command == "token" && rest.empty() && !as_json) {
-    if (!is_file(token_path)) return fail("no admin token yet: start `sproutd serve` in this folder first");
+    if (!is_file(token_path)) return fail(searched ? where : "no admin token yet in " + state + ": start `sproutd serve` with this state first");
     printf("%s\n", token_path.c_str());  // the path only: the token is not printed
     return 0;
   }
   std::string token;
-  if (!read_file(token_path, token, 256)) return fail("cannot read the admin token " + token_path + " (start `sproutd serve` in this folder first, and run this as the same user)");
+  if (!read_file(token_path, token, 256)) return fail(searched ? where : "cannot read the admin token " + token_path + " (start `sproutd serve` with this state first, and run this as the same user)");
   while (!token.empty() && (token.back() == '\n' || token.back() == '\r')) token.pop_back();
   int status = 0;
   std::string body;

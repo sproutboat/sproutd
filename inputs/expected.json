@@ -1,10 +1,10 @@
 {
-  "note": "Generation 95408437: Porffor alpha 28 adoption with the audit drop of P13 and P16 (upstream 728a70c, packages #377 / CLI #348 / sproutd audit, 2026-12-17); history in inputs/PROVENANCE.md. Hardened native-host is the archive pin; the public open build was reproduced locally with SPROUTD_PROVIDER=open.",
+  "note": "Generation 21a7f794: the alpha 28 generation 95408437 with the anchor demand list read with the compiler's parser (build/a21/gen-names.ts), so no member name of the node:* runtime is left out; history in inputs/PROVENANCE.md. Hardened native-host is the archive pin, kept: this repository does not build it. The public open build was built on a Linux x86-64 boat VM with Bun 1.4.5, twice (the second from an empty HOME and empty caches).",
   "generation": {
-    "abi": "95408437be09598b7ccb922fb686b156374848f9668fe43b5b309179a72989e2",
-    "module-a.so": "5ae611f2f4e577a37402a126cec3cdd793bcf47532a3ea14bcb9fc6cdecc2bf0",
-    "libsprout-native.so": "5d480231aed317c0ee44ed205894270c069abc7d367c6a20dcef450d4ecc4455",
+    "abi": "21a7f7946f3f4414cf02f607bf1d6853305f8634696dd835d4f6cfca21fc778a",
+    "module-a.so": "997c40660f477971dab6b97d44b1e63e7e61da08efa9adfa7a0f4f5a8a5dd14b",
+    "libsprout-native.so": "3bb188a670881db85b2c91a0eb009d63c16670b6b1f9c5899ff3f26cf1f677b2",
     "native-host": "8c6da6e8dde317fc92a1bd182f074099e385e6cbbd4e6ee3124829cf2408fc25"
   },
-  "native-host-open": "c61b5c1b426c8d44f4aa672d591cd579d9d9a38defee1292d7abdbd7b957899f"
+  "native-host-open": "cd42b948da32c446885f504c49c52359d1bc3c7e951d5f5f422d7c44aeceec28"
 }
