@@ -420,7 +420,7 @@ Gaps against workerd and Cloudflare (the experimental parts above, plus document
 PREFIX/share/sproutd/<version>/ and current   the sproutd release, as install.sh writes it (PREFIX is ~/.local by default)
 PREFIX/share/sproutd/apps/                    the folder `sproutd serve` watches
   NAME/                                       one app (its id is the wrangler `name`; without one, the folder's name)
-    releases/TS/                              one release: module.so, the wrangler file, build.json, assets/
+    releases/TS/                              one release: module.so, the wrangler file, build.json, assets/ (TS: see "Release names")
     current                                   a symbolic link to one release, switched by rename
     secrets.env                               0600, outside the releases (and .dev.vars, if a tool writes one)
     .owner                                    who manages the app (below)
@@ -428,6 +428,14 @@ PREFIX/share/sproutd/state/                   the state directory: the apps' dat
 ```
 
 An app folder that holds a `current` **symbolic link** to a directory with a `module.so` in it is served from that release: the module, the wrangler file, `build.json` and the assets directory come from `current/`, while `secrets.env` and `.dev.vars` are read from the app folder itself, so a code deploy never drops the secrets. A folder with no such link is served as it always was (the flat layout: `module.so` and the wrangler file in the folder), and both layouts can sit side by side in one apps folder. `current` has to be a link: a real directory of that name is an app of its own. To deploy, write `releases/TS/` complete (a temporary name, then `rename`), make a link beside `current` and `rename` it over `current`; serve takes the new release up within a scan, or at once with `POST /reload/ID` (below). The release that serves must stay on disk: an `assets` directory is read from it. serve watches the app folder, not the releases, since a release is complete before the link moves. `sproutd status` (`GET /status`) reports the folders serve was started with, in `targets`, and the state directory.
+
+**Release names.** `sproutd serve` follows `current` to the folder it names, so a release may have any name. The Sproutboat CLI is stricter. From CLI 0.81.0, `sproutboat deploy --host` and `rollback --host` read only releases named by the UTC time they were made, written `YYYYMMDDTHHMMSSZ`, such as `releases/20261213T100000Z`, with `.1`, `.2` and so on for more releases in the same second, and `current` must be a link to one of them. If you make releases by hand and may later deploy the same app with the CLI, name them this way. What the CLI does with anything else:
+
+- If `current` points at another name or outside `releases/`, or `current` is a file or a folder, or there is no `current` and `releases/` holds only other names, `deploy --host` and `rollback --host` stop and change nothing, also with `--force` or `--dry-run`.
+- A release with another name that sits beside releases the CLI can read is left alone: the CLI does not list it, roll back to it or remove it. Names ending in `.tmp` are the exception: a deploy removes them.
+- To move an app made by hand to the CLI, copy the release that serves to a folder named by time, point `current` at the copy with a rename, and run `sproutboat deploy --host` with `--force`. From then on the CLI keeps the newest five releases, and the one that served before, and removes older ones named by time.
+
+CLI 0.80.1 and earlier do not stop on other names. On such a folder, a run that ends before the new release is live, `--dry-run` included, can remove `current` and `releases/`. Update the CLI before you use `--host` on a folder made by hand.
 
 **`.owner`, the owner marker.** The file `NAME/.owner` holds one line that says which tool manages the app: `cli` (the Sproutboat CLI's `deploy --host`) or `alchemy:STACK/STAGE/ID` (an Alchemy resource). The tools write it and read it; `sproutd serve` ignores it. A tool changes or deletes an app only when the line names it, and takes an app over (rewriting the line) only when it is told to. No file means no owner is recorded.
 

@@ -20,6 +20,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Ent
 
 ## [Unreleased]
 
+## [2026.12.27] - 2026-12-27
+
 ### Fixed
 
 - A worker could keep part of its previous request's data alive. The collector scans the C stack conservatively, and a stack slot the next request had not written yet still pointed at that data. Under a per-app memory limit, an app that allocates a lot per request could then be killed on its second request. The runtime now clears the unused stack before it runs JavaScript for a request, a timer or an I/O event. Apps need no rebuild: the generation's ABI is unchanged, only `libsprout-native.so` changes.
