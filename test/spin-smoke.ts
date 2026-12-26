@@ -9,7 +9,10 @@
 // What it pins, and what it did before the fix (the run to compare with is the unfixed native-host: the checks that fail are the fix):
 //   spinning handler   the request answers 503 at its CPU budget; the spinner's pid is gone within 3 s; the other apps wake and deploy
 //                      in milliseconds (before: the spinner ran on at 100% of a core and every wake and deploy hung)
-//   spinning init      the wake fails at the ready timeout and nothing of it is left running; the other apps wake afterwards
+//   spinning init      the wake fails at the ready budget and nothing of it is left running; the other apps wake afterwards. The budget is
+//                      CPU, not wall clock (wait_ready in src/native-host.cpp: INIT_CPU_S = 5 s of the worker's CPU, INIT_WALL_S = 30 s of wall
+//                      clock). With `cgroup on` the worker's cgroup has cpu.max = app-cpu-max percent of one core (50 by default), so a spinning init
+//                      spends its 5 s of CPU in 10 s of wall clock: the limit is derived from both, not a fixed 9 s
 //   a wall-time guard  every wait is bounded and the whole run is killed at 120 s, so a regression fails instead of hanging CI or a terminal
 // Modes:
 //   uids        the Cloud's configuration: `uids` and `cgroup on`, the daemon as a systemd unit with only those three capabilities (sudo, systemd-run)
@@ -36,6 +39,10 @@ const now = () => performance.now();
 const secs = (ms: number) => Math.round(ms / 100) / 10;
 const withUids = mode !== "plain", withCgroup = mode === "uids";
 const BASE = 165536, CPU_MS = 1000, REAP_MS = 1500;
+// The ready budget of a spawn (src/native-host.cpp wait_ready) and the per-app CPU share a worker's cgroup gets with `cgroup on` (DEFAULT_APP_CPU_PERCENT;
+// this config sets no app-cpu-max). Without a cgroup a spinning init has a whole core. A spinning init is given up on after READY_MS of wall clock.
+const INIT_CPU_S = 5, INIT_WALL_S = 30, APP_CPU_PERCENT = withCgroup ? 50 : 100;
+const READY_MS = Math.min(INIT_WALL_S, INIT_CPU_S * 100 / APP_CPU_PERCENT) * 1000;
 
 // The wall-time guard: nothing below waits without a limit, and this ends the run if something does.
 const guard = setTimeout(() => { console.error("FAIL wall-time guard: the run took more than 120 s"); cleanup(); process.exit(1); }, 120_000);
@@ -179,8 +186,9 @@ try {
   // ---- an init that never returns
   await sleep(REAP_MS + 1200);
   const before = new Set(descendants(host));
-  const init = await get("spininit1", "/fast", 15_000);
-  check("a wake whose init never returns fails at the ready timeout", init.status >= 500 && init.ms < 9000, `status ${init.status} ${init.err} after ${Math.round(init.ms)} ms`);
+  const init = await get("spininit1", "/fast", READY_MS + 10_000);
+  check(`a wake whose init never returns fails at the ready budget (${INIT_CPU_S} s of CPU at ${APP_CPU_PERCENT}% of a core: ${READY_MS / 1000} s)`,
+    init.status >= 500 && init.ms >= READY_MS * 0.9 && init.ms < READY_MS + 3000, `status ${init.status} ${init.err} after ${Math.round(init.ms)} ms`);
   const hostLog = () => (existsSync(join(scratch, "stderr.log")) ? readFileSync(join(scratch, "stderr.log"), "utf8") : "");
   check("the fork server tried the init, and gave up on it", /app \d+ initialization failed/.test(hostLog()), hostLog().split("\n").filter((l) => l.includes("initialization")).join(" | "));
   const stray = () => descendants(host).filter((p) => !before.has(p) && alive(p));

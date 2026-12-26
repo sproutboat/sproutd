@@ -20,6 +20,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Ent
 
 ## [Unreleased]
 
+### Fixed
+
+- A worker could keep part of its previous request's data alive. The collector scans the C stack conservatively, and a stack slot the next request had not written yet still pointed at that data. Under a per-app memory limit, an app that allocates a lot per request could then be killed on its second request. The runtime now clears the unused stack before it runs JavaScript for a request, a timer or an I/O event. Apps need no rebuild: the generation's ABI is unchanged, only `libsprout-native.so` changes.
+
 ## [2026.12.25] - 2026-12-25
 
 Upgrading from 2026.12.23 or older: this release has a new runtime generation, so every app compiled by an earlier sproutd needs a rebuild. `sproutd serve` on a project folder compiles it again by itself when it starts. An app deployed with `sproutboat deploy --host` is not compiled again: once `sproutd service install` has restarted the service onto this release, the daemon skips it (the journal says it was built for an earlier generation and to deploy it again) and it answers 404 `app not found` until you deploy it again with `sproutboat deploy --host`, which compiles it on the server with this release. An app built with `sproutd build` needs `sproutd build` again.

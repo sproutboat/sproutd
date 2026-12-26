@@ -69,7 +69,18 @@ extern void sb_async_drain(void);
 extern void porf_gc_quiet(void);
 // Every entry from the host anchors the conservative stack scan at its own frame (the collector
 // scans from the current stack pointer up to porf_c_stack_top); nested entries keep the outer one.
-#define SB_ENTER volatile int sb_anchor=0;void* sb_prev_top=porf_c_stack_top;if(!sb_prev_top)porf_c_stack_top=(void*)&sb_anchor;
+// The outermost entry first zeroes unused stack below its frame: the conservative scan otherwise keeps a previous
+// request's data alive through a slot not yet written, and a per-app memory limit can then kill the next request.
+// Every outermost entry does it: only zeroing after a long entry was not enough.
+#ifndef SB_STACK_SCRUB
+#define SB_STACK_SCRUB 65536
+#endif
+static __attribute__((noinline)) void sb_scrub_stack(void) {
+  char pad[SB_STACK_SCRUB];
+  memset(pad,0,sizeof pad);
+  __asm__ volatile("" : : "r"(pad) : "memory");  // the zeroing is the point: keep it
+}
+#define SB_ENTER volatile int sb_anchor=0;void* sb_prev_top=porf_c_stack_top;if(!sb_prev_top){sb_scrub_stack();porf_c_stack_top=(void*)&sb_anchor;}
 #define SB_LEAVE porf_c_stack_top=sb_prev_top;
 static void drain(void) { jsbits none[1]={0}; (void)porf_call_dynamic(sb_drain_fn,JV_UNDEFINED,JV_UNDEFINED,0,none); }
 static void fire_js(uint32_t id) { jsbits argv[1]={porf_pack(porf_box_num((f64)id))}; (void)porf_call_dynamic(sb_fire_timer_fn,JV_UNDEFINED,JV_UNDEFINED,1,argv); }
